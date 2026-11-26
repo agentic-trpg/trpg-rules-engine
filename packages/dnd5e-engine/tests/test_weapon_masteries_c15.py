@@ -1066,15 +1066,8 @@ def test_c_cleave_chain_honors_three_quarters_cover_on_the_candidate() -> None:
     assert _chain(run_async(_run(covered=True))).is_hit is False
 
 
-def test_f3_heavy_plus_sap_disadvantage_trait_source_is_not_duplicated() -> None:
-    """F3 — Heavy (``_weapon_heavy_disadvantage``) and Sap
-    (``ctx.attacker_sapped``) both reuse the SAME ``"trait"``
-    ``AdvantageSource`` token (no dedicated token exists for either,
-    controller ruling). When both are simultaneously active on one attack
-    roll, ``"trait"`` must appear at most once in ``AttackRolled.sources``
-    — the docstring on ``AdvantageSources``/``sources`` promises a
-    set-like list, and a duplicate is a latent bug even though the roll
-    mode (``disadvantage``) is unaffected either way."""
+def test_f3_heavy_plus_sap_retain_distinct_disadvantage_reasons() -> None:
+    """Heavy and Sap both apply without losing either source or stacking dice."""
     greataxe = _LOADER.get_weapon("greataxe")
     assert greataxe is not None
     assert greataxe.mastery == "cleave"
@@ -1095,7 +1088,8 @@ def test_f3_heavy_plus_sap_disadvantage_trait_source_is_not_duplicated() -> None
     resolve_activity(activity, ctx, weapon=greataxe)
 
     rolled = next(e for e in events if isinstance(e, AttackRolled))
-    assert rolled.sources.count("trait") == 1
+    assert rolled.disadvantage_sources == ["weapon:Heavy", "trait"]
+    assert rolled.sources == ["trait"]
     assert rolled.advantage == "disadvantage"
 
 

@@ -417,6 +417,7 @@ def build_activity_context(
     passive_save_adv: dict[str, list[str]] = {}
     passive_save_dis: dict[str, list[str]] = {}
     passive_save_auto_fail: dict[str, list[str]] = {}
+    dodge_save_advantage: dict[str, bool] = {}
     # Per-target flat AC bonus (Shield's +5). The orchestrator fold lands it on
     # ``save_modifiers[id]["passive_ac_bonus"]`` as a signed numeric/dice
     # STRING (mirroring the other passive_* sidecar keys on this same wide
@@ -426,6 +427,8 @@ def build_activity_context(
     # this cluster needs it for).
     passive_ac_bonus: dict[str, int] = {}
     for entity_id, entry in save_modifiers.items():
+        if entry.get("dodge_save_advantage") is True:
+            dodge_save_advantage[entity_id] = True
         saves = entry.get("saves")
         if isinstance(saves, dict):
             passive_save_modifiers[entity_id] = {a: int(v) for a, v in saves.items()}
@@ -518,6 +521,7 @@ def build_activity_context(
         passive_melee_spell_damage_bonus=passive_melee_spell_damage_bonus,
         passive_ranged_spell_damage_bonus=passive_ranged_spell_damage_bonus,
         passive_save_adv=passive_save_adv,
+        dodge_save_advantage=dodge_save_advantage,
         passive_save_dis=passive_save_dis,
         passive_save_auto_fail=passive_save_auto_fail,
         passive_ac_bonus=passive_ac_bonus,

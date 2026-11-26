@@ -5649,18 +5649,11 @@ def _build_hydration_payload(live: _LiveCombat, caster: Combatant | None = None)
         save_modifiers[c.entity_id] = per_target_entry
         check_modifiers[c.entity_id] = check_entry
 
-    # SRD 5.2 §Actions in Combat — Dodge: "you make Dexterity saving throws
-    # with Advantage" while the benefit is active. Folded onto the SAME
-    # per-target ``passive_save_adv`` list ``build_context.py`` reshapes
-    # into ``ActivityResolutionContext.passive_save_adv`` — no separate
-    # sidecar. SRD 5.2 gives this DEX-save half no "can see" conjunct at
-    # all — unlike the sibling attack-disadvantage half, whose "if you can
-    # see the attacker" conjunct is applied at the ``target_dodging`` ctx
-    # sites (C16b, ``_combatant_can_see``), this half stays unconditioned
-    # on vision.
+    # The save benefit is distinct from condition-derived passive advantage.
+    # It also lacks the sight requirement of Dodge's attack-roll benefit.
     for c in live.initiative:
         if _dodge_benefit_active(live, c):
-            save_modifiers[c.entity_id]["passive_save_adv"].append("DEX")
+            save_modifiers[c.entity_id]["dodge_save_advantage"] = True
 
     # ── C12 — SRD 5.2 Exhaustion ``-2 x level`` on every D20 Test, per entity ─
     # Only exhausted entities get a row, so an unexhausted combat hands the

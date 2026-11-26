@@ -277,10 +277,9 @@ def invocation_context(
                 projection = project_passive_save_modifiers(
                     active_condition_names(target.conditions)
                 )
-                if dodging:
-                    projection["passive_save_adv"].append("DEX")
                 save_modifiers[target.entity_id] = {
                     "saves": {ab: save_modifier(target, ab).total for ab in ABILITY_CODES},
+                    "dodge_save_advantage": dodging,
                     **projection,
                 }
     context = build_activity_context(

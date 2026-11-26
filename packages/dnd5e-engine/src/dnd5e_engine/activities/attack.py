@@ -662,11 +662,10 @@ def _attack_roll_sources(
         and _is_ranged_spell_attack(activity, weapon)
     ):
         dis_sources.append("ranged_in_melee")
-    # SRD 5.2 Heavy — no dedicated ``AdvantageSource`` exists (controller
-    # ruling, C15 task-3 brief): reuses ``"trait"``. Ability-invariant
-    # per attack, computed once above.
+    # SRD 5.2 Heavy is an equipment property, not a creature trait.
+    # Ability-invariant per attack, computed once above.
     if heavy_disadvantage:
-        dis_sources.append("trait")
+        dis_sources.append("weapon:Heavy")
     # SRD 5.2 §Actions in Combat — Help, Assist an Attack Roll: "giving
     # Advantage to the next attack roll by one of your allies against
     # that enemy". ``target_help_advantage`` is already gated to an
@@ -677,8 +676,8 @@ def _attack_roll_sources(
         adv_sources.append("help")
     # SRD 5.2 §Weapon Mastery — Vex (C15 Task 6): "you have Advantage on
     # your next attack roll against that creature". No dedicated
-    # ``AdvantageSource`` exists for mastery riders (controller ruling,
-    # same "trait" reuse as Heavy below) — the Literal is closed.
+    # ``AdvantageSource`` exists for this mastery rider, so it retains the
+    # shared ``trait`` label. Heavy uses its distinct equipment label.
     # ``target_attacker_has_advantage`` (below) folds this into the SAME
     # boolean ``sneak_attack_triggers`` reads, so a vex-advantaged Rogue
     # swing can Sneak Attack.
@@ -687,7 +686,7 @@ def _attack_roll_sources(
         adv_sources.append("trait")
     # SRD 5.2 §Weapon Mastery — Sap (C15 Task 6): "that creature has
     # Disadvantage on its next attack roll". Per-ATTACKER (the acting
-    # caster may itself be sapped); reuses the SAME "trait" token.
+    # caster may itself be sapped); reuses the existing trait source.
     if ctx.attacker_sapped:
         dis_sources.append("trait")
     # C18 §Monster action economy — SRD 5.2 stat-block trait "Pack
@@ -697,8 +696,8 @@ def _attack_roll_sources(
     # The geometry/Incapacitated predicate is PRE-RESOLVED per-target by
     # the orchestrator (``_pack_tactics_map``); this pure resolver only
     # gates it on the attacker actually carrying the trait. Reuses the
-    # SAME "trait" token as Heavy/Sap/Vex (no dedicated
-    # ``AdvantageSource`` for mastery/trait riders).
+    # SAME "trait" token as Sap/Vex (no dedicated
+    # ``AdvantageSource`` for this trait).
     if (
         MonsterTraitMechanic.PACK_TACTICS in ctx.caster.trait_mechanics
         and ctx.pack_tactics_ally_adjacent.get(target.entity_id)
@@ -715,12 +714,8 @@ def _attack_roll_sources(
         and ctx.attacker_in_sunlight
     ):
         dis_sources.append("trait")
-    # F3 — Heavy and Sap (and, on the advantage side, Vex) all reuse the
-    # SAME "trait" token (no dedicated ``AdvantageSource`` exists for any
-    # of the three). When two of them are simultaneously active on one
-    # attack roll, "trait" would otherwise be appended twice; dedupe here
-    # (order-preserving) so ``AttackRolled.sources`` stays set-like, as its
-    # docstring promises.
+    # Sources remain set-like when multiple causes share a label (for example
+    # Sap and Sunlight Sensitivity); Heavy now has its own equipment label.
     return (
         AdvantageSources(
             advantage=tuple(_dedupe_preserve_order(adv_sources)),
@@ -733,8 +728,8 @@ def _attack_roll_sources(
 def _dedupe_preserve_order(sources: list[AdvantageSource]) -> list[AdvantageSource]:
     """Drop repeated entries from ``sources`` while preserving first-seen
     order (F3) — used because multiple advantage/disadvantage causes can
-    share the same closed ``AdvantageSource`` token (e.g. Heavy and Sap
-    both reuse ``"trait"``)."""
+    share a closed ``AdvantageSource`` token (e.g. Sap and Sunlight
+    Sensitivity both reuse ``"trait"``)."""
     seen: set[AdvantageSource] = set()
     deduped: list[AdvantageSource] = []
     for source in sources:
@@ -955,9 +950,8 @@ def _weapon_heavy_disadvantage(weapon: Weapon | None, caster: Combatant) -> bool
     Ability-score-invariant per attack (unlike ``_attack_is_effectively_
     ranged``, this does not vary per target): a melee weapon with Thrown
     stays STR-gated even when thrown at range (SRD §Thrown — same ability
-    as a melee attack with that weapon). No dedicated ``AdvantageSource``
-    exists for Heavy (controller ruling, C15 task-3 brief): the caller
-    appends the existing ``"trait"`` source.
+    as a melee attack with that weapon). The caller records
+    ``weapon:Heavy`` as its source.
     """
     if weapon is None or WeaponProperty.HEAVY not in weapon.properties:
         return False

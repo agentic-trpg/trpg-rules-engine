@@ -33,13 +33,13 @@ MIRRORS, does not import from, ``effects/save.py``:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, Literal
 
 import d20
 from dnd5e_srd_data.schema.monster import MonsterTraitMechanic
 
-from dnd5e_engine.activities.d20 import AdvantageSources, D20Result, roll_d20_test
+from dnd5e_engine.activities.d20 import AdvantageSources, D20Result, legacy_sources, roll_d20_test
 from dnd5e_engine.events import (
     AdvantageMode,
     AdvantageSource,
@@ -345,15 +345,10 @@ def _roll_save_d20(
     Advantage / disadvantage are sourced from ``ctx.passive_save_adv`` /
     ``ctx.passive_save_dis`` (UPPER-case ability codes); an ability present in
     both cancels to normal (SRD 5.2 §Advantage and Disadvantage — the primitive
-    owns that reconciliation now). Both sidecars are typed as the
-    ``"condition:target"`` ``AdvantageSource``: their sole in-engine producer is
-    ``rules/conditions.py::project_passive_save_modifiers`` (SRD §Conditions —
-    Restrained ⇒ disadvantage on DEX saves, and so on), i.e. always a condition
-    on the SAVING creature. ``_fold_active_effect_changes`` never writes these
-    keys, so an ``"effect"`` tag would be wrong for every entry the engine
-    itself hydrates. A host hand-building the sidecar from a non-condition
-    source is the only way to make the tag inexact. Magic Resistance has a
-    distinct directional trait label while flattened evidence remains legacy.
+    owns that reconciliation now). Condition projection supplies these sidecars;
+    the distinct Dodge benefit comes from ``ctx.dodge_save_advantage`` on DEX saves.
+    Magic Resistance has a separate trait label. Flattened evidence remains
+    readable for older receipts.
     """
     forced = ctx.variables.get(FORCE_SAVE_D20)
     forced_natural = int(forced) if forced is not None and target_index == 0 else None
@@ -368,6 +363,8 @@ def _roll_save_d20(
     # additionally supports captured repeat saves and other magical effects;
     # a feature's SaveActivity kind alone is never evidence of magic.
     advantage: tuple[AdvantageSource, ...] = ("condition:target",) if has_adv else ()
+    if ability_upper == "DEX" and ctx.dodge_save_advantage.get(target.entity_id):
+        advantage = (*advantage, "dodge")
     if (
         ctx.base_spell_level is not None or ctx.save_is_magical
     ) and MonsterTraitMechanic.MAGIC_RESISTANCE in target.trait_mechanics:
@@ -388,7 +385,23 @@ def _roll_save_d20(
         advantage = (*advantage, *additional_sources.advantage)
         disadvantage = (*disadvantage, *additional_sources.disadvantage)
     sources = AdvantageSources(advantage=advantage, disadvantage=disadvantage)
-    return roll_d20_test(ctx.rng, modifier, sources, forced_natural=forced_natural)
+    roll = roll_d20_test(ctx.rng, modifier, sources, forced_natural=forced_natural)
+    if "dodge" not in sources.advantage:
+        return roll
+    # Dodge's save contribution formerly occupied the condition sidecar.
+    # Keep that coarse event token while directional evidence says Dodge;
+    # attack-roll Dodge still keeps its own historical token.
+    legacy_advantage: list[AdvantageSource] = []
+    for source in sources.advantage:
+        if source == "dodge":
+            if "condition:target" not in legacy_advantage:
+                legacy_advantage.append("condition:target")
+        else:
+            legacy_advantage.append(source)
+    return replace(
+        roll,
+        sources=legacy_sources(AdvantageSources(tuple(legacy_advantage), sources.disadvantage)),
+    )
 
 
 def _passive_save_bonus(

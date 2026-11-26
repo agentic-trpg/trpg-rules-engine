@@ -385,6 +385,7 @@ def test_heavy_melee_weapon_disadvantaged_below_str_13():
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:near")
     assert rolled.advantage == "disadvantage"
     assert "trait" in rolled.sources
+    assert rolled.disadvantage_sources == ["weapon:Heavy"]
 
 
 def test_heavy_melee_weapon_normal_at_str_13():
@@ -399,6 +400,7 @@ def test_heavy_melee_weapon_normal_at_str_13():
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:near")
     assert rolled.advantage == "normal"
     assert "trait" not in rolled.sources
+    assert rolled.disadvantage_sources == []
 
 
 def test_heavy_ranged_weapon_disadvantaged_below_dex_13():
@@ -413,6 +415,7 @@ def test_heavy_ranged_weapon_disadvantaged_below_dex_13():
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:far")
     assert rolled.advantage == "disadvantage"
     assert "trait" in rolled.sources
+    assert rolled.disadvantage_sources == ["weapon:Heavy"]
 
 
 def test_heavy_ranged_weapon_normal_at_dex_13():
@@ -427,3 +430,4 @@ def test_heavy_ranged_weapon_normal_at_dex_13():
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:far")
     assert rolled.advantage == "normal"
     assert "trait" not in rolled.sources
+    assert rolled.disadvantage_sources == []

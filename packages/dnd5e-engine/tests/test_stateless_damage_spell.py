@@ -325,6 +325,9 @@ def test_cantrip_costs_no_slot_and_dodge_uses_shared_save(monkeypatch):
     result, after = parity(request, handle, live, loader, monkeypatch)
     save = next(e for e in result.proposed_events if isinstance(e, SaveRolled))
     assert save.advantage == "advantage"
+    assert save.advantage_sources == ["dodge"]
+    assert save.disadvantage_sources == []
+    assert save.sources == ["condition:target"]
     assert after.resource_state == request.state_snapshot.resource_state
 
 

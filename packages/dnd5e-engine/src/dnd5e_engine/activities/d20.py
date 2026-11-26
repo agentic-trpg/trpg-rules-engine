@@ -69,7 +69,7 @@ def legacy_sources(sources: AdvantageSources) -> tuple[AdvantageSource, ...]:
     """Keep flattened event tokens stable while directional evidence names each rule."""
 
     def collapse(values: tuple[AdvantageSource, ...]) -> tuple[AdvantageSource, ...]:
-        """Coalesce detailed condition names without dropping legacy contributions."""
+        """Fold condition and Heavy detail without dropping unrelated repeats."""
         result: list[AdvantageSource] = []
         seen_condition_sides: set[AdvantageSource] = set()
         for value in values:
@@ -84,7 +84,13 @@ def legacy_sources(sources: AdvantageSources) -> tuple[AdvantageSource, ...]:
             else:
                 if value in ("condition:attacker", "condition:target"):
                     seen_condition_sides.add(value)
-                result.append("trait" if value == "trait:MagicResistance" else value)
+                if value == "weapon:Heavy":
+                    # Heavy and another trait shared one attack token before
+                    # directional evidence distinguished the weapon property.
+                    if "trait" not in values:
+                        result.append("trait")
+                else:
+                    result.append("trait" if value == "trait:MagicResistance" else value)
         return tuple(result)
 
     return collapse(sources.advantage) + collapse(sources.disadvantage)

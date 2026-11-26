@@ -76,3 +76,14 @@ def test_legacy_sources_keep_repeated_effects_and_traits_but_coalesce_named_cond
     )
     assert result.advantage_sources == sources.advantage
     assert result.disadvantage_sources == sources.disadvantage
+
+
+def test_heavy_directional_label_keeps_one_legacy_trait_without_erasing_other_repeats():
+    sources = AdvantageSources(disadvantage=("effect", "effect", "weapon:Heavy", "trait", "effect"))
+    result = roll_d20_test(random.Random(3), 0, sources)
+    assert result.disadvantage_sources == sources.disadvantage
+    assert result.sources == ("effect", "effect", "trait", "effect")
+    heavy_only = roll_d20_test(
+        random.Random(3), 0, AdvantageSources(disadvantage=("weapon:Heavy",))
+    )
+    assert heavy_only.sources == ("trait",)

@@ -96,6 +96,7 @@ AdvantageSource = Literal[
     "target:Grappled",
     "target:Poisoned",
     "trait:MagicResistance",
+    "weapon:Heavy",
     "cover",
     "range:long",
     "ranged_in_melee",

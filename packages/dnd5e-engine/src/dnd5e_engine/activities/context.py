@@ -369,6 +369,9 @@ class ActivityResolutionContext:
     # Restrained, etc.). An ability present in both cancels to normal
     # (the legacy evaluator ``reconcile_adv``). Empty defaults keep the golden corpus identical.
     passive_save_adv: dict[str, list[str]] = field(default_factory=dict)
+    # Dodge's DEX-save benefit is already gated on active Dodge and speed.
+    # Unlike attack-roll Dodge, it does not depend on seeing the attacker.
+    dodge_save_advantage: dict[str, bool] = field(default_factory=dict)
     passive_save_dis: dict[str, list[str]] = field(default_factory=dict)
     # Per-target auto-fail ability-code list (UPPER-case), keyed entity_id ->
     # list[ability]. SRD §Conditions: Paralyzed / Stunned / Petrified /
@@ -438,8 +441,8 @@ class ActivityResolutionContext:
     # of Dodge on "if you can see the attacker" — this map's value is now
     # "dodging AND the dodger can see this attacker" (C16b: computed
     # orchestrator-side via ``_combatant_can_see`` before the map is built);
-    # the DEX-save advantage half has no such conjunct and is folded
-    # separately via ``passive_save_adv`` in the hydration payload. Empty
+    # the DEX-save advantage half has no such conjunct and is carried by
+    # ``dodge_save_advantage``. Empty
     # default keeps the golden corpus identical (no dodge geometry).
     target_dodging: dict[str, bool] = field(default_factory=dict)
     # C16b — SRD 5.2 Invisible "can somehow see you" carve-out (plan ruling

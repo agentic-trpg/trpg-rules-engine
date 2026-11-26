@@ -23,7 +23,7 @@ from dnd5e_engine.evaluation_preflight import snapshot_support_failure, template
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
 from dnd5e_engine.evaluation_ruleset import _canonical
 from dnd5e_engine.evaluation_saves import resolve_snapshot_save, save_actor_failure
-from dnd5e_engine.evaluation_state import CombatSnapshot, LifecycleRecord
+from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot, LifecycleRecord
 from dnd5e_engine.events import (
     CombatEvent,
     ConditionRemoved,
@@ -130,6 +130,26 @@ def _clock_failure(snapshot: CombatSnapshot, effect: EffectState) -> str | None:
     return None
 
 
+def _poison_condition_failure(effect: EffectState, actor: CharacterStateV2) -> str | None:
+    """Check the exact captured Poison attachment on its save target."""
+    if len(actor.conditions) != 1:
+        return "exactly one linked Poison condition is required"
+    condition = actor.conditions[0]
+    if (
+        condition.condition != "poisoned"
+        or condition.source_effect_id != effect.id
+        or condition.source_entity_id != "implied:effect"
+        or condition.scope != "combat"
+        or condition.duration_rounds is not None
+        or condition.save_dc is not None
+        or condition.applied_round != 0
+        or condition.exhaustion_level != 1
+        or "poisoned" in actor.condition_immunities
+    ):
+        return "Poison condition provenance differs from the captured attachment"
+    return None
+
+
 def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
     """Check effect/clock dependencies before candidate turn resolution."""
     if len(snapshot.effect_states) != 1:
@@ -147,20 +167,8 @@ def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -
             return "effect turn excludes dying/dead and concentration cleanup branches"
         expected_conditions = actor.conditions
         if actor.entity_id == effect.target_id:
-            if len(expected_conditions) != 1:
-                return "exactly one linked Poison condition is required"
-            condition = expected_conditions[0]
-            if (
-                condition.condition != "poisoned"
-                or condition.source_effect_id != effect.id
-                or condition.source_entity_id != "implied:effect"
-                or condition.scope != "combat"
-                or condition.duration_rounds is not None
-                or condition.save_dc is not None
-                or condition.applied_round != 0
-                or condition.exhaustion_level != 1
-            ):
-                return "Poison condition provenance differs from the captured attachment"
+            if failure := _poison_condition_failure(effect, actor):
+                return failure
         elif expected_conditions:
             return "other conditions are not admitted in this effect slice"
         failure = save_actor_failure(actor, loader)

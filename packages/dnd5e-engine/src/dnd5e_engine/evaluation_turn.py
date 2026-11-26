@@ -98,6 +98,12 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
         haste_delta,
         haste_support_failure,
     )
+    from dnd5e_engine.evaluation_hold_poison_turn import (
+        HoldPoisonTurnComputation,
+        hold_poison_delta,
+        hold_poison_pair,
+        hold_poison_support_failure,
+    )
     from dnd5e_engine.evaluation_hold_turn import HoldTurnComputation, hold_turn_support_failure
     from dnd5e_engine.evaluation_opportunity import opportunity_dependencies
     from dnd5e_engine.evaluation_region_effect import supports_fixed_combat_regions
@@ -196,8 +202,11 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
     reviewed_regions = supports_fixed_combat_regions(snapshot, loader)
     has_effect = bool(dependencies.effect_states) and not reviewed_regions
     has_concentration = bool(state.concentration_chain)
+    hold_poison = hold_poison_pair(snapshot) is not None
     failure = (
-        hold_turn_support_failure(snapshot, loader)
+        hold_poison_support_failure(snapshot, loader)
+        if hold_poison
+        else hold_turn_support_failure(snapshot, loader)
         if has_concentration
         else effect_turn_support_failure(snapshot, loader)
         if has_effect
@@ -221,7 +230,9 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
         return _refuse("unsupported", "turn.capability", failure)
     rng = request.rng_context.state.restore()
     computation_type = (
-        HoldTurnComputation
+        HoldPoisonTurnComputation
+        if hold_poison
+        else HoldTurnComputation
         if has_concentration
         else EffectTurnComputation
         if has_effect
@@ -242,7 +253,9 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
     return dict(
         status="accepted",
         state_delta=(
-            concentration_delta
+            hold_poison_delta
+            if hold_poison
+            else concentration_delta
             if has_concentration
             else effect_turn_delta
             if has_effect

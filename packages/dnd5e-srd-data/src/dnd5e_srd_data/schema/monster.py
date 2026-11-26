@@ -140,7 +140,9 @@ class MonsterAction(BaseModel):
 
     slug: str
     name: str
-    range: Range | None = None  # Embedded item's typed range, including its long band.
+    range: Range | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )  # Embedded item's typed range, including its long band.
     kind: MonsterActionKind
     description: str
     activities: list[Activity] = Field(default_factory=list)

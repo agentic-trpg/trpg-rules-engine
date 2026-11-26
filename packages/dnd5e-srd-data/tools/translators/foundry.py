@@ -1658,9 +1658,9 @@ def _embedded_attack_item_range(system: dict[str, Any], activities: list[Activit
             isinstance(a, AttackActivity) and a.attack.type.value == "ranged" for a in activities
         )
         or raw_range.get("units") != "ft"
-        or not isinstance(raw_range.get("value"), int)
+        or type(raw_range.get("value")) is not int
         or raw_range["value"] <= 0
-        or not isinstance(raw_range.get("long"), int)
+        or type(raw_range.get("long")) is not int
         or raw_range["long"] < raw_range["value"]
     ):
         return None

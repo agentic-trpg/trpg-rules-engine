@@ -62,3 +62,22 @@ def test_all_shipped_parent_long_ranges_are_typed():
         )
     }
     assert actual == expected
+
+
+def test_absent_item_range_stays_absent_on_regeneration():
+    action = next(
+        a for a in BundledAssetLoader().get_monster("bandit").actions if a.slug == "scimitar"
+    )
+    assert action.range is None
+    assert "range" not in action.model_dump(mode="json")
+    assert (
+        _embedded_attack_item_range(
+            {"range": {"value": True, "long": 320, "units": "ft"}},
+            next(
+                a
+                for a in BundledAssetLoader().get_monster("bandit").actions
+                if a.slug == "light-crossbow"
+            ).activities,
+        )
+        is None
+    )

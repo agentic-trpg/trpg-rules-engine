@@ -84,6 +84,7 @@ def snapshot_support_failure(
     reviewed_closure: bool = False,
     reviewed_dying: bool = False,
     reviewed_linked_hold_conditions: bool = False,
+    reviewed_fear_presence: bool = False,
 ) -> str | None:
     """Return a reason when snapshot mechanics exceed the supported operation profile.
 
@@ -100,7 +101,9 @@ def snapshot_support_failure(
         and not reviewed_linked_hold_conditions
     ):
         failure = turn_lifecycle_support_failure(
-            snapshot, reviewed_region_conditions=reviewed_region_conditions
+            snapshot,
+            reviewed_region_conditions=reviewed_region_conditions,
+            reviewed_fear_presence=reviewed_fear_presence,
         )
     if failure:
         return failure
@@ -670,7 +673,7 @@ def _attack_dependencies(
                 for pending in snapshot.combat_state.pending_reactions
             ),
             reviewed_sap=True,
-            reviewed_fear_attack=True,
+            reviewed_fear_presence=True,
             allow_difficult_terrain=True,
             reviewed_world_effects=reviewed_world_effects,
             reviewed_region_conditions=reviewed_regions,

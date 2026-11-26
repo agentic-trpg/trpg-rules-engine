@@ -200,6 +200,7 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
             attack=bool(state.pending_reactions),
             equipped=True,
             reviewed_sap=not bool(state.pending_reactions),
+            reviewed_fear_presence=True,
             allow_stowed_healing_potions=not (state.pending_reactions or state.sap_marks),
             reviewed_class_lifecycle=not (state.pending_reactions or state.sap_marks),
             reviewed_region_conditions=reviewed_regions,

@@ -67,19 +67,19 @@ def turn_lifecycle_support_failure(
     snapshot: CombatSnapshot,
     *,
     reviewed_region_conditions: bool = False,
-    reviewed_fear_actor_id: str | None = None,
+    reviewed_fear_presence: bool = False,
 ) -> str | None:
-    """Admit implied life conditions and narrowly reviewed attack fear on its actor.
+    """Admit implied life conditions and direct durable fear in the reviewed slice.
 
-    The optional fear identity only applies to this ordinary attack. It cannot
-    introduce expiry, save hooks or effect lineage into turn processing.
+    The optional fear profile carries no expiry, save hooks or effect lineage
+    through ordinary attack or explicit Pass processing.
     """
     for actor in snapshot.character_states:
         for condition in actor.conditions:
             if reviewed_region_conditions and is_fixed_combat_poisoned_condition(condition):
                 continue
             if (
-                actor.entity_id == reviewed_fear_actor_id
+                reviewed_fear_presence
                 and condition.condition == "frightened"
                 and condition.scope == "combat"
                 and condition.duration_rounds is None

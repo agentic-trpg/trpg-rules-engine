@@ -304,7 +304,7 @@ def operation_dependencies(
     reviewed_reactions: bool = False,
     equipped: bool = False,
     reviewed_sap: bool = False,
-    reviewed_fear_attack: bool = False,
+    reviewed_fear_presence: bool = False,
     reviewed_world_effects: bool = False,
     reviewed_region_conditions: bool = False,
     allow_stowed_healing_potions: bool = False,
@@ -374,14 +374,7 @@ def operation_dependencies(
 
             if not reviewed_region_conditions and any(
                 c.condition != "prone"
-                and not (
-                    reviewed_fear_attack
-                    and a.entity_id
-                    == snapshot.combat_state.initiative_ids[
-                        snapshot.combat_state.current_turn_index
-                    ]
-                    and c.condition == "frightened"
-                )
+                and not (reviewed_fear_presence and c.condition == "frightened")
                 for a in snapshot.character_states
                 for c in a.conditions
             ):
@@ -391,7 +384,7 @@ def operation_dependencies(
             ) and loader.get_condition("prone") != canonical.get_condition("prone"):
                 return "Prone condition differs from reviewed canonical clauses"
             if (
-                reviewed_fear_attack
+                reviewed_fear_presence
                 and any(
                     c.condition == "frightened"
                     for a in snapshot.character_states
@@ -404,11 +397,7 @@ def operation_dependencies(
             if failure := turn_lifecycle_support_failure(
                 snapshot,
                 reviewed_region_conditions=reviewed_region_conditions,
-                reviewed_fear_actor_id=snapshot.combat_state.initiative_ids[
-                    snapshot.combat_state.current_turn_index
-                ]
-                if reviewed_fear_attack
-                else None,
+                reviewed_fear_presence=reviewed_fear_presence,
             ):
                 return failure
         actors = {a.entity_id: a for a in snapshot.character_states}
@@ -433,4 +422,5 @@ def operation_dependencies(
         reviewed_region_conditions=reviewed_region_conditions,
         reviewed_closure=reviewed_closure,
         reviewed_dying=reviewed_dying,
+        reviewed_fear_presence=reviewed_fear_presence,
     )

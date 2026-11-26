@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from random import Random
 from typing import Literal, Protocol, cast
 
@@ -16,6 +17,7 @@ from dnd5e_engine.effect_lifecycle import (
 )
 from dnd5e_engine.evaluation_actor import actor_state
 from dnd5e_engine.evaluation_computation import CombatComputation
+from dnd5e_engine.evaluation_concentration import concentration_identity_failure
 from dnd5e_engine.evaluation_contracts import SavePayload
 from dnd5e_engine.evaluation_delta import EffectLifecycleUpdate, StateDelta
 from dnd5e_engine.evaluation_effects import EffectState, effect_state
@@ -162,19 +164,6 @@ def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -
     actors = {a.entity_id: a for a in snapshot.character_states}
     if effect.target_id not in actors or effect.lifecycle.source_id not in actors:
         return "effect source and target must be explicit actors"
-    for actor in actors.values():
-        if not actor.is_alive or actor.hp_current <= 0:
-            return "effect turn excludes dying/dead and concentration cleanup branches"
-        expected_conditions = actor.conditions
-        if actor.entity_id == effect.target_id:
-            if failure := _poison_condition_failure(effect, actor):
-                return failure
-        elif expected_conditions:
-            return "other conditions are not admitted in this effect slice"
-        failure = save_actor_failure(actor, loader)
-        if failure:
-            return failure
-    # Remove only the completely validated slice to reuse existing conservative gates.
     plain = snapshot.model_copy(
         update={
             "effect_states": (),
@@ -189,8 +178,26 @@ def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -
             ),
         }
     )
+    identity_failure = partial(
+        concentration_identity_failure, snapshot=plain, loader=loader, composed=True
+    )
+    for actor in actors.values():
+        if not actor.is_alive or actor.hp_current <= 0:
+            return "effect turn excludes dying/dead and concentration cleanup branches"
+        expected_conditions = actor.conditions
+        if actor.entity_id == effect.target_id:
+            if failure := _poison_condition_failure(effect, actor):
+                return failure
+        elif expected_conditions:
+            return "other conditions are not admitted in this effect slice"
+        failure = identity_failure(actor) or save_actor_failure(
+            actor, loader, reviewed_identity=True
+        )
+        if failure:
+            return failure
+    # Remove only the completely validated slice to reuse existing conservative gates.
     return snapshot_support_failure(
-        plain, turn_lifecycle=True, movement=True
+        plain, turn_lifecycle=True, movement=True, actor_dependencies=identity_failure
     ) or template_support_failure(plain, loader)
 
 

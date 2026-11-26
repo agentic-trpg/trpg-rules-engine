@@ -7,13 +7,14 @@ import pytest
 from dnd5e_srd_data.loader import BundledAssetLoader, MemoryAssetLoader
 
 from dnd5e_engine import evaluation_effect_turn
+from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_delta import EffectLifecycleUpdate
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.events import SaveRolled
-from tests.test_stateless_attack import execute
+from tests.test_stateless_attack import execute, next_request
 from tests.test_stateless_effect_lifecycle import effect_case
-from tests.test_stateless_hold_turn import hold_case
+from tests.test_stateless_hold_turn import apply_hold, hold_case
 
 
 def paired_case(*, poison_first: bool, seed: int = 0):
@@ -118,6 +119,31 @@ def test_second_save_reads_candidate_after_first_expiry(monkeypatch, poison_firs
     assert second.id in observed[0]
     assert first.id not in observed[1]
     assert second.id in observed[1]
+
+
+def test_hold_expiry_leaves_poison_for_next_public_pass():
+    """A canonical Wizard remains admitted after Hold's chain has ended."""
+    request, loader = paired_case(poison_first=False, seed=5)
+    first = execute(request, loader)
+    assert first.status == "accepted", first.error
+    assert [e.succeeded for e in first.proposed_events if isinstance(e, SaveRolled)] == [
+        True,
+        False,
+    ]
+    after = apply_hold(request.state_snapshot, first)
+    assert len(after.effect_states) == 1
+    assert after.effect_states[0].lifecycle.source_slug == "cunning-strike"
+    assert not after.combat_state.concentration_chain
+    next_actor = after.combat_state.initiative_ids[after.combat_state.current_turn_index]
+    continuation = next_request(
+        request,
+        first,
+        after,
+        command_id=f"{request.command_id}:next",
+        payload=CombatIntentPayload(intent_type="pass"),
+    ).model_copy(update={"actor_id": next_actor})
+    second = execute(continuation, loader)
+    assert second.status == "accepted", second.error
 
 
 @pytest.mark.parametrize("case", ["poison_source", "clock", "condition", "immunity", "dying"])

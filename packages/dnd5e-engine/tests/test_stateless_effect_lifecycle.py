@@ -8,19 +8,21 @@ from random import Random
 
 import pytest
 from dnd5e_srd_data.loader import BundledAssetLoader, MemoryAssetLoader
+from dnd5e_srd_data.schema.lifecycle import EffectLifecycleSpec
 from pydantic import ValidationError
 from pydantic_core import to_json
 
 from dnd5e_engine import evaluation_effect_turn
 from dnd5e_engine import orchestrator as orch
 from dnd5e_engine.activities.effects import bind_effect_lifecycle, passive_effect_to_active_effect
+from dnd5e_engine.effect_lifecycle import OngoingEffectLifecycle
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationResult
 from dnd5e_engine.evaluation_delta import EffectLifecycleUpdate
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
 from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
 from dnd5e_engine.evaluation_ruleset import RulesetBindingError, ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_evaluation_snapshot
-from dnd5e_engine.evaluation_state import CombatSnapshot
+from dnd5e_engine.evaluation_state import CombatSnapshot, ConditionLink, LifecycleRecord
 from dnd5e_engine.events import (
     EffectApplied,
     EffectExpired,
@@ -217,6 +219,85 @@ def test_repeat_precedes_duration_cap_at_real_boundary(monkeypatch, round_number
     assert [e.reason for e in expired] == ([reason] if reason else [])
     assert len([e for e in result.proposed_events if isinstance(e, SaveRolled)]) == 1
     parity(request, handle, live, loader, result)
+
+
+@pytest.mark.parametrize("expiry_first", [True, False])
+def test_stateless_boundary_reads_each_prior_effect_result_in_list_order(expiry_first):
+    """Two typed records show candidate removal before a later shared save.
+
+    This is a scheduler-level composition: public admission still permits only
+    one Poison effect and does not claim this mixed source as a legal intent.
+    """
+    request, _, _, _ = effect_case(seed=0)
+    snapshot = request.state_snapshot
+    target_id = request.actor_id
+    base = snapshot.effect_states[0]
+    base_clock = snapshot.combat_state.effect_lifecycles[0].state
+    repeat_app = base.lifecycle.model_copy(update={"save_ability": "dex", "save_dc": 30})
+    repeating = base.model_copy(update={"lifecycle": repeat_app})
+    repeat_clock = replace(base_clock, application=repeat_app)
+    expiry_app = repeat_app.model_copy(
+        update={"spec": EffectLifecycleSpec(expiry_boundary="target_next_turn_end")}
+    )
+    expiring = base.model_copy(
+        update={
+            "id": "effect:restrained",
+            "origin": "source:restraining-effect",
+            "statuses": {"restrained"},
+            "lifecycle": expiry_app,
+        }
+    )
+    expiry_id = (target_id, expiring.id, expiring.origin)
+    expiry_clock = OngoingEffectLifecycle.from_application(
+        expiry_id,
+        expiry_app,
+        snapshot.combat_state.turn_serial - 1,
+        snapshot.combat_state.round_number,
+    )
+    records = (
+        LifecycleRecord(identity=expiry_id, state=expiry_clock),
+        LifecycleRecord(identity=base_clock.identity, state=repeat_clock),
+    )
+    actor = next(a for a in snapshot.character_states if a.entity_id == target_id)
+    restrained = actor.conditions[0].model_copy(
+        update={"condition": "restrained", "source_effect_id": expiring.id}
+    )
+    snapshot = snapshot.model_copy(
+        update={
+            "effect_states": (expiring, repeating) if expiry_first else (repeating, expiring),
+            "character_states": tuple(
+                a.model_copy(update={"conditions": [*a.conditions, restrained]})
+                if a.entity_id == target_id
+                else a
+                for a in snapshot.character_states
+            ),
+            "combat_state": snapshot.combat_state.model_copy(
+                update={
+                    "effect_lifecycles": records,
+                    "conditions_by_effect": (
+                        ConditionLink(identity=expiry_id, statuses=["restrained"]),
+                        snapshot.combat_state.conditions_by_effect[0],
+                    ),
+                }
+            ),
+        }
+    )
+    candidate = evaluation_effect_turn.EffectTurnComputation(snapshot, Random(0))
+    candidate.effect_boundary(target_id)
+    save = next(e for e in candidate.events if isinstance(e, SaveRolled))
+    expiry = next(e for e in candidate.events if isinstance(e, EffectExpired))
+    assert (candidate.events.index(expiry) < candidate.events.index(save)) == expiry_first
+    assert save.advantage == ("normal" if expiry_first else "disadvantage")
+    expected_rng = Random(0)
+    expected_faces = [expected_rng.randint(1, 20) for _ in range(1 if expiry_first else 2)]
+    assert save.roll_detail.d20.faces == expected_faces
+    assert candidate.rng.getstate() == expected_rng.getstate()
+    assert [r.identity for r in candidate.state.effect_lifecycles] == [base_clock.identity]
+    assert candidate.effects == [repeating]
+    assert [r.identity for r in candidate.state.conditions_by_effect] == [base_clock.identity]
+    assert candidate.state.effect_lifecycles[0].state.last_repeat_turn_serial == (
+        snapshot.combat_state.turn_serial
+    )
 
 
 def test_source_turn_and_already_processed_target_boundary_do_not_draw(monkeypatch):

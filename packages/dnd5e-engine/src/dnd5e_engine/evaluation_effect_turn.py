@@ -2,7 +2,8 @@
 
 from collections.abc import Callable
 from dataclasses import replace
-from typing import Literal
+from random import Random
+from typing import Literal, cast
 
 from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_srd_data.schema.lifecycle import EffectLifecycleSpec
@@ -23,7 +24,13 @@ from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_
 from dnd5e_engine.evaluation_ruleset import _canonical
 from dnd5e_engine.evaluation_saves import resolve_snapshot_save, save_actor_failure
 from dnd5e_engine.evaluation_state import CombatSnapshot, LifecycleRecord
-from dnd5e_engine.events import CombatEvent, ConditionRemoved, EffectExpired, TurnPhase
+from dnd5e_engine.events import (
+    CombatEvent,
+    ConditionRemoved,
+    ConditionType,
+    EffectExpired,
+    TurnPhase,
+)
 
 POISON_FEATURE = "cunning-strike"
 POISON_ACTIVITY = "n64fvJMT9fPUy7DH"
@@ -178,53 +185,81 @@ def run_snapshot_effect_boundary(
     actor_id: str,
     expire: Callable[[EffectIdentity, Literal["duration", "save_succeeded"]], None],
 ) -> None:
-    """R17's repeat/expiry scheduler over reviewed clocks, shared by both slices."""
+    """Settle reviewed effects in the fixed snapshot's authority-list order.
+
+    Each repeat or expiry changes only this candidate before the next entry.
+    A source's repeat precedes its own expiry, per its captured rule. The
+    admitted Poison and Hold Person slices each contain one effect today.
+    """
     if actor_id in computation.state.dead_ids:
         return
-    for record in tuple(computation.state.effect_lifecycles):
-        clock = record.state
-        if not clock.repeats_at(actor_id, computation.state.turn_serial):
+    for effect in computation.snapshot.effect_states:
+        identity = (effect.target_id, effect.id, effect.origin)
+        if not any(
+            (current.target_id, current.id, current.origin) == identity
+            for current in computation.effects
+        ):
             continue
-        clock = clock.repeated(computation.state.turn_serial)
-        computation.state = computation.state.model_copy(
-            update={
-                "effect_lifecycles": tuple(
-                    LifecycleRecord(identity=clock.identity, state=clock)
-                    if r.identity == clock.identity
-                    else r
-                    for r in computation.state.effect_lifecycles
-                )
-            }
-        )
-        app = clock.application
-        assert app.save_ability is not None
-        assert app.save_dc is not None
-        original = next(a for a in computation.snapshot.character_states if a.entity_id == actor_id)
-        event = resolve_snapshot_save(
-            actor_state(computation.actors[actor_id], original),
-            SavePayload(
-                kind="rules.save",
-                target_id=actor_id,
-                ability=app.save_ability,
-                dc=app.save_dc,
-                advantage=(),
-                disadvantage=(),
-                is_magical=app.is_magical,
+        record = next(
+            (
+                record
+                for record in computation.state.effect_lifecycles
+                if record.identity == identity
             ),
-            computation.rng,
+            None,
         )
-        computation.emit(event)
-        if event.succeeded:
-            expire(clock.identity, "save_succeeded")
-    for record in tuple(computation.state.effect_lifecycles):
-        if record.state.expires_at(
+        if record is None:
+            continue
+        clock = record.state
+        if clock.repeats_at(actor_id, computation.state.turn_serial):
+            clock = clock.repeated(computation.state.turn_serial)
+            computation.state = computation.state.model_copy(
+                update={
+                    "effect_lifecycles": tuple(
+                        LifecycleRecord(identity=clock.identity, state=clock)
+                        if r.identity == clock.identity
+                        else r
+                        for r in computation.state.effect_lifecycles
+                    )
+                }
+            )
+            app = clock.application
+            assert app.save_ability is not None
+            assert app.save_dc is not None
+            original = next(
+                a for a in computation.snapshot.character_states if a.entity_id == actor_id
+            )
+            event = resolve_snapshot_save(
+                actor_state(computation.actors[actor_id], original),
+                SavePayload(
+                    kind="rules.save",
+                    target_id=actor_id,
+                    ability=app.save_ability,
+                    dc=app.save_dc,
+                    advantage=(),
+                    disadvantage=(),
+                    is_magical=app.is_magical,
+                ),
+                computation.rng,
+            )
+            computation.emit(event)
+            if event.succeeded:
+                expire(clock.identity, "save_succeeded")
+        if any(
+            r.identity == identity for r in computation.state.effect_lifecycles
+        ) and clock.expires_at(
             actor_id, "end", computation.state.turn_serial, computation.state.round_number
         ):
-            expire(record.identity, "duration")
+            expire(clock.identity, "duration")
 
 
 class EffectTurnComputation(CombatComputation):
     """Per-call selected effect record; all other turn calculations are R11's core."""
+
+    def __init__(self, snapshot: CombatSnapshot, rng: Random) -> None:
+        """Keep the fixed input and an isolated working effect list."""
+        super().__init__(snapshot, rng)
+        self.effects = list(snapshot.effect_states)
 
     def emit(self, event: CombatEvent) -> None:
         """Append mechanical event evidence and fold its consequences into this candidate
@@ -242,9 +277,10 @@ class EffectTurnComputation(CombatComputation):
     def expire_effect(
         self, identity: EffectIdentity, reason: Literal["duration", "save_succeeded"]
     ) -> None:
-        """Remove an expired working effect and its linked lifecycle state."""
-        effect = self.snapshot.effect_states[0]
-        assert identity == (effect.target_id, effect.id, effect.origin)
+        """Remove one complete identity while retaining later candidate sources."""
+        effect = next(e for e in self.effects if (e.target_id, e.id, e.origin) == identity)
+        link = next(r for r in self.state.conditions_by_effect if r.identity == identity)
+        self.effects.remove(effect)
         self.events.append(
             EffectExpired(
                 target_id=effect.target_id,
@@ -254,17 +290,33 @@ class EffectTurnComputation(CombatComputation):
             )
         )
         actor = self.actors[effect.target_id]
-        self.actors[effect.target_id] = actor.model_copy(
+        shared = {
+            status
+            for other in self.state.conditions_by_effect
+            if other.identity != identity and other.identity[1] == effect.id
+            for status in other.statuses
+        }
+        remaining = conditions_after_effect_expiry(
+            actor.conditions, effect.id, link.statuses, shared
+        )
+        self.actors[effect.target_id] = actor.model_copy(update={"conditions": remaining})
+        self.state = self.state.model_copy(
             update={
-                "conditions": conditions_after_effect_expiry(
-                    actor.conditions, effect.id, {"poisoned"}, set()
-                )
+                "effect_lifecycles": tuple(
+                    r for r in self.state.effect_lifecycles if r.identity != identity
+                ),
+                "conditions_by_effect": tuple(
+                    r for r in self.state.conditions_by_effect if r.identity != identity
+                ),
             }
         )
-        self.state = self.state.model_copy(
-            update={"effect_lifecycles": (), "conditions_by_effect": ()}
-        )
-        self.emit(ConditionRemoved(target_id=effect.target_id, condition="poisoned"))
+        for status in link.statuses:
+            if not any(c.condition == status for c in remaining):
+                self.emit(
+                    ConditionRemoved(
+                        target_id=effect.target_id, condition=cast(ConditionType, status)
+                    )
+                )
 
     def candidate_state(self) -> CombatSnapshot:
         """Project this computation's working actors and components into a new candidate
@@ -275,9 +327,7 @@ class EffectTurnComputation(CombatComputation):
             .candidate_state()
             .model_copy(
                 update={
-                    "effect_states": self.snapshot.effect_states
-                    if self.state.effect_lifecycles
-                    else (),
+                    "effect_states": tuple(self.effects),
                 }
             )
         )

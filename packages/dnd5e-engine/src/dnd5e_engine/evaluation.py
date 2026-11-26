@@ -24,7 +24,7 @@ from dnd5e_engine.evaluation_equipment_dependencies import snapshot_equipment_ki
 from dnd5e_engine.evaluation_items import evaluate_exploration_item, evaluate_item
 from dnd5e_engine.evaluation_movement import evaluate_movement
 from dnd5e_engine.evaluation_opportunity import ordinary_attack_opportunity_failure
-from dnd5e_engine.evaluation_preflight import prepare_attack
+from dnd5e_engine.evaluation_preflight import AttackPlan, prepare_attack
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
 from dnd5e_engine.evaluation_rest import evaluate_rest
 from dnd5e_engine.evaluation_rng import RNGTransition
@@ -113,8 +113,12 @@ def _opportunity_attack_rejection(
     return None
 
 
-def _attack_sight_rejection(request, plan, common):
+def _attack_sight_rejection(
+    request: RuleEvaluationRequest, plan: AttackPlan, common: _ResultIdentity
+) -> RuleEvaluationResult | None:
     """Refuse missing directional sight before attack payment or RNG restore."""
+    if not isinstance(request.state_snapshot, CombatSnapshot):
+        raise EvaluationInvariantError("attack sight requires a combat snapshot")
     if attack_sight_values(request.state_snapshot, plan, request.creature_sight_facts) is None:
         return _turn_result(
             common,

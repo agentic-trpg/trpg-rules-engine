@@ -731,6 +731,7 @@ class RuleEvaluationRequest(EvaluationModel):
         attack = (
             self.operation_kind == "combat.intent"
             and isinstance(self.state_snapshot, CombatSnapshot)
+            and isinstance(self.payload, CombatIntentPayload)
             and self.payload.intent_type == "attack"
         )
         if not (check or attack):

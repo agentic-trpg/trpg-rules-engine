@@ -140,7 +140,12 @@ def attack_fact_needs(
 ) -> tuple[CreatureSightNeed, ...]:
     """Ask for sight only after the same ordinary attack preflight admits the request."""
     verify_ruleset(request.ruleset_binding, loader)
-    if request.operation_kind != "combat.intent" or request.payload.intent_type != "attack":
+    if (
+        request.operation_kind != "combat.intent"
+        or not isinstance(request.state_snapshot, CombatSnapshot)
+        or not isinstance(request.payload, CombatIntentPayload)
+        or request.payload.intent_type != "attack"
+    ):
         return ()
     with scoped_lib_loader(loader):
         admission = prepare_attack(

@@ -189,7 +189,7 @@ def run_snapshot_effect_boundary(
 
     Each repeat or expiry changes only this candidate before the next entry.
     A source's repeat precedes its own expiry, per its captured rule. The
-    admitted Poison and Hold Person slices each contain one effect today.
+    Poison and Hold Person callers validate their effect graphs up front.
     """
     if actor_id in computation.state.dead_ids:
         return

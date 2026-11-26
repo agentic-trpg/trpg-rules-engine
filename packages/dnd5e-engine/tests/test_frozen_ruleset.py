@@ -120,7 +120,7 @@ def test_default_identity_matches_reviewed_canonical_digest():
     fixed = rules.get_default_ruleset()
     assert fixed.binding == rules.ruleset_binding(BundledAssetLoader())
     assert fixed.binding.data_revision == (
-        "sha256:167c2747e160b554ee6b0bddb9c3db6f21108db8cd572346066f9c485db10d9c"
+        "sha256:b9a0819bc570b681ecefb0924781d5074d72a86f7c277254d2b7a6d105004aa6"
     )
 
 

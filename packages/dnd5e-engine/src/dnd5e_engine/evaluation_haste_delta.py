@@ -18,6 +18,7 @@ from dnd5e_engine.effect_lifecycle import (
     EffectIdentity,
     OngoingEffectLifecycle,
     concentration_rounds_after_turn_end,
+    effect_identity,
 )
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_effects import EffectState, effect_state
@@ -67,7 +68,7 @@ def canonical_haste_effect(source_id: str, target_id: str) -> EffectState:
 def application_clock(effect: EffectState, serial: int, round_number: int) -> LifecycleRecord:
     """Register a captured application at the supplied combat boundary."""
     assert effect.lifecycle is not None
-    identity = (effect.target_id, effect.id, effect.origin)
+    identity = effect_identity(effect)
     return LifecycleRecord(
         identity=identity,
         state=OngoingEffectLifecycle.from_application(

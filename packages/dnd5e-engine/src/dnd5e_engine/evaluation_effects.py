@@ -21,7 +21,11 @@ from pydantic import (
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
-from dnd5e_engine.effect_lifecycle import EffectLifecycleApplication, OngoingEffectLifecycle
+from dnd5e_engine.effect_lifecycle import (
+    EffectIdentity,
+    EffectLifecycleApplication,
+    OngoingEffectLifecycle,
+)
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.types.effects import ActiveEffect, ActiveEffectChange, ChangeMode
 
@@ -160,7 +164,7 @@ class OngoingEffectLifecycleState(EvaluationModel):
     This DTO supplies both validation and serialization schemas at that boundary.
     """
 
-    identity: tuple[str, str, str]
+    identity: EffectIdentity
     application: EffectLifecycleApplicationState
     applied_turn_serial: int
     applied_round: int
@@ -183,6 +187,9 @@ class EffectState(EvaluationModel):
     name: str
     origin: str
     target_id: str
+    effect_instance_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
     disabled: bool
     transfer: bool
     duration: EffectDurationState

@@ -5,6 +5,7 @@ from json import dumps
 
 import pytest
 
+from dnd5e_engine.effect_identity import allocate_effect_instance_id, effect_identity
 from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest, RuleEvaluationResult
 from dnd5e_engine.evaluation_delta import (
     ActionBudgetUpdate,
@@ -53,12 +54,18 @@ def with_longstrider(snapshot, ruleset, *, source=HERO, target=FOE, seconds=1, f
     wire, _ = spell_wire(spell)
     cast = cast_timed_spell(spell, ruleset, wire)
     effect = cast.effect.model_copy(
-        update={"target_id": target, "origin": f"cast:longstrider:{source}"}
+        update={
+            "target_id": target,
+            "origin": f"cast:longstrider:{source}",
+            "effect_instance_id": allocate_effect_instance_id(
+                snapshot.session_id, "fixture-elapsed-cast", len(snapshot.effect_states)
+            ),
+        }
     )
     clock = convert_elapsed_duration(
         ruleset,
         spell_id="longstrider",
-        identity=(effect.target_id, effect.id, effect.origin),
+        identity=effect_identity(effect),
         source_actor_id=source,
         remaining_seconds=seconds,
     )
@@ -110,7 +117,7 @@ def adopt_duration(snapshot, result):
     )
     adopted = apply_delta(snapshot, result.model_copy(update={"state_delta": ordinary}))
     clocks = {clock.identity: clock for clock in snapshot.duration_clocks}
-    effects = {(e.target_id, e.id, e.origin): e for e in snapshot.effect_states}
+    effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
     for operation in updates:
         identity = operation.expected.identity
         assert operation.expected == clocks[identity]
@@ -163,7 +170,7 @@ def test_pass_decrements_matching_real_boundary_and_expires_before_next_budget(d
     )
     expires = last.proposed_events[boundary + 1]
     assert isinstance(expires, EffectExpired)
-    assert (expires.target_id, expires.effect_id, expires.origin) == initial.identity
+    assert expires.identity == initial.identity
     assert expires.reason == "duration"
     if initial.phase == "turn_end":
         assert isinstance(last.proposed_events[boundary + 2], TurnEnded)
@@ -206,9 +213,7 @@ def test_native_and_converted_effects_expire_in_authority_order(converted_first)
     assert native.status == "accepted", native.error
     with_native = adopt(request.state_snapshot, native)
     snapshot, _ = with_longstrider(with_native, ruleset, target=HERO, first=converted_first)
-    original_order = [
-        (effect.target_id, effect.id, effect.origin) for effect in snapshot.effect_states
-    ]
+    original_order = [effect_identity(effect) for effect in snapshot.effect_states]
     fixed, first = submit_pass(request, snapshot, ruleset)
     assert first.status == "accepted", first.error
     assert not any(isinstance(event, EffectExpired) for event in first.proposed_events)
@@ -217,9 +222,7 @@ def test_native_and_converted_effects_expire_in_authority_order(converted_first)
     last = execute(next_request(fixed, active, first, "pass"), ruleset)
     assert last.status == "accepted", last.error
     assert [
-        (event.target_id, event.effect_id, event.origin)
-        for event in last.proposed_events
-        if isinstance(event, EffectExpired)
+        event.identity for event in last.proposed_events if isinstance(event, EffectExpired)
     ] == original_order
     assert [
         op.expected.identity if isinstance(op, CombatDurationClockUpdate) else op.identity

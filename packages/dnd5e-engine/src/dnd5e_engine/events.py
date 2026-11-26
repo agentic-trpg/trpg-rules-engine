@@ -17,6 +17,7 @@ from dnd5e_srd_data.schema.common import ReactionTriggerKind
 from dnd5e_srd_data.schema.environment import EnvironmentalSpec
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from dnd5e_engine.effect_identity import EffectIdentity, effect_reference
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.movement import MovementMode
 from dnd5e_engine.spell_execution import ExecutionClass, ExecutionFailure
@@ -570,6 +571,16 @@ class EffectExpired(BaseModel):
     target_id: str
     origin: str
     reason: EffectExpiryReason
+    effect_instance_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
+
+    @property
+    def identity(self) -> EffectIdentity:
+        """Identify the one ended instance and its captured rule facts."""
+        return effect_reference(
+            self.target_id, self.effect_id, self.origin, self.effect_instance_id
+        )
 
 
 class ConditionApplied(BaseModel):

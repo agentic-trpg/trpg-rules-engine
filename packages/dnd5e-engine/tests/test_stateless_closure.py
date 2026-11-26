@@ -277,7 +277,7 @@ def test_closing_turn_consumes_only_its_own_bound_turn_end():
     phase, expired, end = settled.evaluation["proposed_events"]
     assert phase == TurnPhase(actor_id=HERO, phase="turn_end", round_number=state.round_number)
     assert isinstance(expired, EffectExpired)
-    assert (expired.target_id, expired.effect_id, expired.origin) == matching.identity
+    assert expired.identity == matching.identity
     assert end == TurnEnded(actor_id=HERO)
     (clock_update,) = [
         operation
@@ -397,6 +397,7 @@ def test_public_configured_close_settles_only_live_current_duration_boundary(set
             effect_id=clock.identity[1],
             origin=clock.identity[2],
             reason="duration",
+            effect_instance_id=clock.identity[3],
         ),
         TurnEnded(actor_id=HERO),
     )

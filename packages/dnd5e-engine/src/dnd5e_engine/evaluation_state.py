@@ -23,7 +23,7 @@ from pydantic import (
 from pydantic_core import to_json
 
 from dnd5e_engine.activities.conjuration import StatBlockMagnitudes, TransformSource
-from dnd5e_engine.effect_lifecycle import OngoingEffectLifecycle
+from dnd5e_engine.effect_lifecycle import EffectIdentity, OngoingEffectLifecycle, effect_identity
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_casting import CastingState, CastingStateV20
 from dnd5e_engine.evaluation_duration_clock import CombatDurationClock
@@ -319,14 +319,14 @@ class SceneState(EvaluationModel):
 class ConditionLink(EvaluationModel):
     """Associate a condition with its originating effect identity."""
 
-    identity: tuple[str, str, str]
+    identity: EffectIdentity
     statuses: list[str]
 
 
 class LifecycleRecord(EvaluationModel):
     """Associate an effect identity with its explicit lifecycle clock."""
 
-    identity: tuple[str, str, str]
+    identity: EffectIdentity
     state: OngoingEffectLifecycle
 
     @field_validator("state", mode="before", json_schema_input_type=OngoingEffectLifecycleState)
@@ -602,8 +602,13 @@ class SnapshotBase(EvaluationModel):
         ids = [actor.entity_id for actor in self.character_states]
         if len(set(ids)) != len(ids):
             raise ValueError("duplicate snapshot actor identity")
-        identities = [(effect.target_id, effect.id, effect.origin) for effect in self.effect_states]
-        if len(set(identities)) != len(identities) or any(key[0] not in ids for key in identities):
+        identities = [effect_identity(effect) for effect in self.effect_states]
+        instances = [key[3] for key in identities if len(key) == 4]
+        if (
+            len(set(identities)) != len(identities)
+            or len(set(instances)) != len(instances)
+            or any(key[0] not in ids for key in identities)
+        ):
             raise ValueError("duplicate effect identity or absent effect target")
         if any(entry.owner_id not in ids for entry in self.inventory_state.entries):
             raise ValueError("inventory owner is absent from snapshot")
@@ -763,9 +768,7 @@ class CombatSnapshot(SnapshotBase):
         if not state.encounter_ids <= set(state.xp_value_by_entity) <= ids:
             raise ValueError("snapshot Host XP closure is incomplete")
         if self.duration_clocks:
-            effect_ids = {
-                (effect.target_id, effect.id, effect.origin) for effect in self.effect_states
-            }
+            effect_ids = {effect_identity(effect) for effect in self.effect_states}
             clock_ids = {clock.identity for clock in self.duration_clocks}
             if len(clock_ids) != len(self.duration_clocks) or not clock_ids <= effect_ids:
                 raise ValueError("combat duration requires one clock per matching active effect")

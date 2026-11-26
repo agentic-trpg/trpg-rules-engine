@@ -233,7 +233,8 @@ def test_timed_touch_spell_proposes_one_paid_effect_and_replays(schema_version) 
     assert payment.value.current == 1
     assert isinstance(creation, WorldEffectCreate)
     assert creation.expected_absent
-    assert creation.value.identity == (FOE, "effect:longstrider", f"cast:longstrider:{HERO}")
+    assert creation.value.identity[:3] == (FOE, "effect:longstrider", f"cast:longstrider:{HERO}")
+    assert creation.value.effect.effect_instance_id
     assert creation.value.duration_seconds == 3600
     assert creation.value.effect.duration.rounds is None
     assert creation.value.expiry.action == "remove"
@@ -296,7 +297,11 @@ def test_canonical_darkvision_requires_willing_target(target_id, verified, monke
     assert payment.amount == -1
     assert (payment.expected.current, payment.value.current) == (2, 1)
     assert isinstance(creation, WorldEffectCreate)
-    assert creation.value.identity == (target_id, "effect:darkvision", f"cast:darkvision:{HERO}")
+    assert creation.value.identity[:3] == (
+        target_id,
+        "effect:darkvision",
+        f"cast:darkvision:{HERO}",
+    )
     assert creation.value.duration_seconds == 8 * 3600
     assert creation.value.effect.duration.rounds is None
     assert creation.value.expiry.action == "remove"
@@ -356,7 +361,11 @@ def test_canonical_barkskin_waits_then_proposes_one_paid_armor_floor(monkeypatch
         1,
     )
     assert isinstance(creation, WorldEffectCreate)
-    assert creation.value.identity == (FOE, "effect:bark-like_skin", f"cast:bark-like_skin:{HERO}")
+    assert creation.value.identity[:3] == (
+        FOE,
+        "effect:bark-like_skin",
+        f"cast:bark-like_skin:{HERO}",
+    )
     assert creation.value.duration_seconds == 3600
     assert creation.value.expiry.action == "remove"
     (change,) = creation.value.effect.changes
@@ -513,7 +522,7 @@ def test_willingness_requirement_follows_authored_target_type() -> None:
     assert verified_result.status == "accepted", verified_result.error
     payment, creation = verified_result.state_delta.operations
     assert payment.amount == -1
-    assert creation.value.identity == (FOE, "effect:longstrider", f"cast:longstrider:{HERO}")
+    assert creation.value.identity[:3] == (FOE, "effect:longstrider", f"cast:longstrider:{HERO}")
 
 
 def test_mechanically_equivalent_asset_with_different_id_and_values() -> None:
@@ -534,7 +543,7 @@ def test_mechanically_equivalent_asset_with_different_id_and_values() -> None:
     assert result.status == "accepted", result.error
     creation = result.state_delta.operations[1]
     assert isinstance(creation, WorldEffectCreate)
-    assert creation.value.identity == (HERO, "effect:fleet_pace", f"cast:fleet_pace:{HERO}")
+    assert creation.value.identity[:3] == (HERO, "effect:fleet_pace", f"cast:fleet_pace:{HERO}")
     assert [
         (change.key, change.mode, change.value) for change in creation.value.effect.changes
     ] == [
@@ -571,7 +580,7 @@ def test_timed_spell_proposes_a_flat_skill_check_bonus(with_movement: bool) -> N
     assert isinstance(payment, ResourceUpdate)
     assert payment.amount == -1
     assert isinstance(creation, WorldEffectCreate)
-    assert creation.value.identity == (FOE, "effect:keen_notice", f"cast:keen_notice:{HERO}")
+    assert creation.value.identity[:3] == (FOE, "effect:keen_notice", f"cast:keen_notice:{HERO}")
     assert creation.value.duration_seconds == 3600
     assert [
         (change.key, change.mode, change.value) for change in creation.value.effect.changes
@@ -635,10 +644,14 @@ def test_longstrider_overlaps_remain_independent_and_grant_one_walk_bonus(
     assert payment.expected.current - payment.value.current == 1
     assert not result.rng_transition.state_changed
     second = creation.value.effect
-    assert second.origin != first.origin
-    assert second == first.model_copy(update={"origin": second.origin})
-    if another_caster:
-        assert second.origin == f"cast:longstrider:{HERO}"
+    assert second.origin == f"cast:longstrider:{HERO}"
+    assert (first.origin != second.origin) is another_caster
+    assert second.effect_instance_id
+    assert second.effect_instance_id != first.effect_instance_id
+    assert second == first.model_copy(
+        update={"origin": second.origin, "effect_instance_id": second.effect_instance_id}
+    )
+    assert execute(request, loader) == result
     assert world_spell_combat_modifiers((first, second)) == {FOE: (10, None)}
     assert world_spell_combat_modifiers((second,)) == {FOE: (10, None)}
     assert world_spell_combat_modifiers((first,)) == {FOE: (10, None)}

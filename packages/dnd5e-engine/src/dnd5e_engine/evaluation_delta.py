@@ -4,6 +4,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Field, model_validator
 
+from dnd5e_engine.effect_lifecycle import EffectIdentity, effect_identity
 from dnd5e_engine.evaluation_aid import PairedHPTransition
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_cast_activity import WorldCastActivityBegin
@@ -448,7 +449,7 @@ class CombatEffectCreate(EvaluationModel):
 
     kind: Literal["combat.effect_create"]
     combat_id: Annotated[str, Field(min_length=1)]
-    identity: tuple[str, str, str]
+    identity: EffectIdentity
     expected_absent: Literal[True]
     effect: EffectState
     lifecycle: LifecycleRecord
@@ -461,7 +462,7 @@ class CombatEffectCreate(EvaluationModel):
         clock = self.lifecycle.state
         if (
             not all(self.identity)
-            or self.identity != (effect.target_id, effect.id, effect.origin)
+            or self.identity != effect_identity(effect)
             or effect.lifecycle is None
             or effect.disabled
             or effect.transfer
@@ -508,7 +509,7 @@ class EffectLifecycleUpdate(EvaluationModel):
 
     kind: Literal["combat.effect_lifecycle_update"]
     combat_id: Annotated[str, Field(min_length=1)]
-    identity: tuple[str, str, str]
+    identity: EffectIdentity
     expected_effect: EffectState
     effect: EffectState | None
     expected_lifecycle: LifecycleRecord | None
@@ -528,7 +529,7 @@ class EffectLifecycleUpdate(EvaluationModel):
             assert spell is not None
             if (
                 effect != effect_state(concentration_anchor(spell, effect.target_id))
-                or self.identity != (effect.target_id, effect.id, effect.origin)
+                or self.identity != effect_identity(effect)
                 or self.expected_lineage.identity != self.identity
                 or self.expected_lineage.statuses
                 or any(v is not None for v in (self.effect, self.lifecycle, self.lineage))
@@ -538,7 +539,7 @@ class EffectLifecycleUpdate(EvaluationModel):
                 )
             return self
         if (
-            self.identity != (effect.target_id, effect.id, effect.origin)
+            self.identity != effect_identity(effect)
             or self.expected_lifecycle.identity != self.identity
             or self.expected_lifecycle.state.identity != self.identity
             or self.expected_lineage.identity != self.identity

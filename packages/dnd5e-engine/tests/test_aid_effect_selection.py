@@ -16,8 +16,12 @@ def test_equal_strength_latest_identity_and_stronger_winner():
     spell = BundledAssetLoader().get_spell("aid")
     assert spell is not None
     _, first = aid_profile(spell, level=2, target_id="target", caster_id="caster")
-    later = admit_aid_overlap(first, (effect_state(first),), "second-cast")
+    first = first.model_copy(update={"effect_instance_id": "first-instance"})
+    later = admit_aid_overlap(
+        first.model_copy(update={"effect_instance_id": "second-instance"}), (effect_state(first),)
+    )
     weak = (effect_state(first), effect_state(later))
+    assert weak[0].origin == weak[1].origin
     assert weak[0] != weak[1]
     assert strongest_latest(weak, aid_potency) == weak[1]
     _, strong = aid_profile(spell, level=3, target_id="target", caster_id="other")

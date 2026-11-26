@@ -7,10 +7,11 @@ from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_srd_data.schema.spell import Spell
 from pydantic import Field, model_validator
 
+from dnd5e_engine.effect_lifecycle import EffectIdentity, effect_identity
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_ruleset import RulesetBinding, get_default_ruleset, verify_ruleset
-from dnd5e_engine.evaluation_world_effect import EffectIdentity, verify_bound_world_spell_duration
+from dnd5e_engine.evaluation_world_effect import verify_bound_world_spell_duration
 from dnd5e_engine.events import SpellCast
 from dnd5e_engine.rules.conditions import conditions_block_actions
 
@@ -75,7 +76,7 @@ class SpellApplicationFacts(EvaluationModel):
     @property
     def identity(self) -> EffectIdentity:
         """Return the full effect key in the host's target store."""
-        return (self.effect.target_id, self.effect.id, self.effect.origin)
+        return effect_identity(self.effect)
 
 
 class SpellEndFacts(EvaluationModel):
@@ -146,7 +147,9 @@ def verify_cast_applications(actor_id: str, facts: SpellEndFacts, loader: AssetL
         spell = loader.get_spell(need.spell_id)
         assert spell is not None  # The declared trigger requires a bound spell.
         _, active, _ = _passive_profile(spell, target_id=actor_id, caster_id=application.caster_id)
-        if application.effect != effect_state(active):
+        if application.effect != effect_state(active).model_copy(
+            update={"effect_instance_id": application.effect.effect_instance_id}
+        ):
             raise ValueError("Spell end input differs from its bound effect")
         seen.add(application.identity)
 

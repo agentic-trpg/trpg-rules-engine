@@ -5,6 +5,7 @@ from dnd5e_srd_data.schema.common import UtilityActivity
 from dnd5e_srd_data.schema.spell import Spell, SpellRangeUnits
 
 from dnd5e_engine.areas import has_line_of_effect
+from dnd5e_engine.effect_identity import allocate_effect_instance_id, effect_identity
 from dnd5e_engine.evaluation_contracts import (
     MAX_EXPLORATION_SPELL_TARGETS,
     ExplorationMultiSpellCastPayload,
@@ -169,7 +170,15 @@ def evaluate_multi_spell(request: RuleEvaluationRequest, loader: AssetLoader) ->
         )
 
     effects = tuple(
-        template.model_copy(update={"target_id": target_id}) for target_id in payload.target_ids
+        template.model_copy(
+            update={
+                "target_id": target_id,
+                "effect_instance_id": allocate_effect_instance_id(
+                    request.session_id, request.command_id, ordinal
+                ),
+            }
+        )
+        for ordinal, target_id in enumerate(payload.target_ids)
     )
     creations = tuple(
         WorldEffectCreate(
@@ -257,15 +266,17 @@ def verify_multi_spell_cast(result: RuleEvaluationResult, request: RuleEvaluatio
     ):
         raise ValueError("multi spell writes do not match one slot and the selected targets")
     _verify_cast_evidence(request, payload, events[0], events[1])
-    preexisting = {
-        (effect.target_id, effect.id, effect.origin) for effect in snapshot.effect_states
-    }
-    for target_id, creation, applied in zip(payload.target_ids, creations, events[2:], strict=True):
+    preexisting = {effect_identity(effect) for effect in snapshot.effect_states}
+    for ordinal, (target_id, creation, applied) in enumerate(
+        zip(payload.target_ids, creations, events[2:], strict=True)
+    ):
         if (
             not isinstance(creation, WorldEffectCreate)
             or not creation.expected_absent
             or creation.value.concentration
             or creation.value.identity in preexisting
+            or creation.value.effect.effect_instance_id
+            != allocate_effect_instance_id(request.session_id, request.command_id, ordinal)
             or not isinstance(applied, EffectApplied)
             or effect_state(applied.effect) != creation.value.effect
         ):
@@ -306,10 +317,19 @@ def verify_multi_spell_definition(
         or cast != spell_event(request.actor_id, spell, payload.slot_level)
     ):
         raise ValueError("multi spell evidence does not match the bound activity")
-    for target_id, creation in zip(
-        payload.target_ids, result.state_delta.operations[1:], strict=True
+    for ordinal, (target_id, creation) in enumerate(
+        zip(payload.target_ids, result.state_delta.operations[1:], strict=True)
     ):
-        expected = effect_state(template.model_copy(update={"target_id": target_id}))
+        expected = effect_state(
+            template.model_copy(
+                update={
+                    "target_id": target_id,
+                    "effect_instance_id": allocate_effect_instance_id(
+                        request.session_id, request.command_id, ordinal
+                    ),
+                }
+            )
+        )
         if not isinstance(creation, WorldEffectCreate) or creation.value.effect != expected:
             raise ValueError("multi spell effect differs from the bound passive effect")
 

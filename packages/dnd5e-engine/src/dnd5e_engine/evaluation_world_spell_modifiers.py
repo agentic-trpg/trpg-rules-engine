@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 
+from dnd5e_engine.effect_lifecycle import EffectIdentity, effect_identity
 from dnd5e_engine.evaluation_aid import aid_potency
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_timed_spells import (
@@ -34,7 +35,7 @@ def world_spell_combat_modifiers(
     """
     modifiers: dict[str, tuple[int, int | None]] = {}
     walk_effects: dict[str, EffectState] = {}
-    walk_origins: set[tuple[str, str]] = set()
+    walk_sources: set[EffectIdentity] = set()
     for effect in effects:
         if effect.id == "effect:aid" and (
             effect.duration.until_long_rest or effect.duration.overlay_fixed
@@ -52,9 +53,9 @@ def world_spell_combat_modifiers(
         if floor is not None and prior_floor is not None:
             raise ValueError("elapsed spells have overlapping combat modifiers on one target")
         if walk:
-            identity = (target, effect.origin)
+            identity = effect_identity(effect)
             if prior_walk:
-                if identity in walk_origins or not (
+                if identity in walk_sources or not (
                     is_reviewed_longstrider_application(walk_effects[target])
                     and is_reviewed_longstrider_application(effect)
                 ):
@@ -64,6 +65,6 @@ def world_spell_combat_modifiers(
                 walk = 0
             else:
                 walk_effects[target] = effect
-            walk_origins.add(identity)
+            walk_sources.add(identity)
         modifiers[target] = (prior_walk + walk, prior_floor if floor is None else floor)
     return modifiers

@@ -1,7 +1,6 @@
 """Admit direct exploration casts and resolve elapsed-time passive modifiers."""
 
 from functools import lru_cache
-from hashlib import sha256
 from typing import cast
 
 from dnd5e_srd_data.loader import AssetLoader, BundledAssetLoader
@@ -24,6 +23,7 @@ from dnd5e_engine.activities.check_pipeline import validate_check_effect_change
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.activities.passive_stats import interpret_passive_stats
 from dnd5e_engine.areas import has_line_of_effect
+from dnd5e_engine.effect_lifecycle import allocate_effect_instance_id
 from dnd5e_engine.evaluation_aid import admit_aid_overlap, aid_profile, is_reviewed_aid
 from dnd5e_engine.evaluation_beacon import beacon_effect, reviewed_beacon_spell
 from dnd5e_engine.evaluation_casting import CastingStateV20
@@ -365,7 +365,11 @@ def is_reviewed_longstrider_application(effect: EffectState) -> bool:
     if effect.duration.until_long_rest or effect.duration.overlay_fixed:
         template = template.model_copy(update={"duration": effect.duration})
     return effect == template.model_copy(
-        update={"target_id": effect.target_id, "origin": effect.origin}
+        update={
+            "target_id": effect.target_id,
+            "origin": effect.origin,
+            "effect_instance_id": effect.effect_instance_id,
+        }
     )
 
 
@@ -374,14 +378,12 @@ def _admit_elapsed_overlap(
     spell: Spell,
     actor: CharacterStateV2,
     snapshot: NonCombatSnapshot,
-    command_id: str,
+    instance_id: str,
 ) -> ActiveEffect | None:
-    """Keep distinct reviewed overlaps and refuse unsupported same-name effects.
-
-    Preserve the original source identity for the first active cast from that
-    source. Qualify overlapping recasts by their command. The host keeps each
-    exact instance and its own elapsed deadline.
-    """
+    """Apply existing overlap rules without changing a cast's source facts."""
+    if any(other.effect_instance_id == instance_id for other in snapshot.effect_states):
+        return None
+    active = active.model_copy(update={"effect_instance_id": instance_id})
     overlapping = tuple(
         effect
         for effect in snapshot.effect_states
@@ -389,7 +391,7 @@ def _admit_elapsed_overlap(
     )
     if spell.slug == "aid":
         try:
-            return admit_aid_overlap(active, snapshot.effect_states, command_id)
+            return admit_aid_overlap(active, snapshot.effect_states)
         except ValueError:
             return None
     if not overlapping or (
@@ -408,12 +410,7 @@ def _admit_elapsed_overlap(
         or not all(is_reviewed_longstrider_application(effect) for effect in overlapping)
     ):
         return None
-    origins = {effect.origin for effect in overlapping}
-    if active.origin not in origins:
-        return active
-    suffix = sha256(command_id.encode("utf-8")).hexdigest()
-    origin = f"{active.origin}:recast:{suffix}"
-    return None if origin in origins else active.model_copy(update={"origin": origin})
+    return active
 
 
 def _timed_effect_creation(
@@ -474,7 +471,13 @@ def verify_timed_spell_effect(
             selected_skill=payload.selected_skill,
         )
     active = _apply_duration_policy(active, spell, loader or get_default_ruleset())
-    admitted = _admit_elapsed_overlap(active, spell, actor, snapshot, request.command_id)
+    admitted = _admit_elapsed_overlap(
+        active,
+        spell,
+        actor,
+        snapshot,
+        allocate_effect_instance_id(request.session_id, request.command_id),
+    )
     if admitted is None or creation != _timed_effect_creation(request, spell, admitted):
         raise ValueError("timed effect differs from its bound consequences")
 
@@ -868,7 +871,13 @@ def evaluate_exploration_spell(  # noqa: C901 - bounded spell profiles share one
 
     if healing is None and removal is None:
         active = _apply_duration_policy(active, spell, loader)
-        admitted = _admit_elapsed_overlap(active, spell, actor, snapshot, request.command_id)
+        admitted = _admit_elapsed_overlap(
+            active,
+            spell,
+            actor,
+            snapshot,
+            allocate_effect_instance_id(request.session_id, request.command_id),
+        )
         if admitted is None:
             return _refuse("rejected", "spell.effect_exists", "target already has this effect")
         active = admitted

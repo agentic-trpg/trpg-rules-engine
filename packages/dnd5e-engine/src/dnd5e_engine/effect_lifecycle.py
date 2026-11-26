@@ -12,6 +12,18 @@ from typing import Literal
 from dnd5e_srd_data.schema.lifecycle import EffectLifecycleSpec, OneUseModifier
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from dnd5e_engine.effect_identity import (
+    EffectIdentity as EffectIdentity,
+)
+from dnd5e_engine.effect_identity import (
+    allocate_effect_instance_id as allocate_effect_instance_id,
+)
+from dnd5e_engine.effect_identity import (
+    effect_identity as effect_identity,
+)
+from dnd5e_engine.effect_identity import (
+    effect_reference as effect_reference,
+)
 from dnd5e_engine.types.conditions import ActiveCondition, ConditionScope
 
 
@@ -61,7 +73,6 @@ def conditions_after_effect_expiry(
     ]
 
 
-EffectIdentity = tuple[str, str, str]
 EffectSourceKind = Literal["spell", "feature", "item", "monster"]
 
 

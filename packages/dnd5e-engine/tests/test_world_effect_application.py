@@ -32,6 +32,13 @@ def test_longstrider_is_canonical_timed_effect_without_world_clock() -> None:
         "target-1",
         "effect:longstrider",
         "cast:longstrider:caster-1",
+        result.effect.effect_instance_id,
+    )
+    assert result.effect.effect_instance_id
+    assert plan_longstrider_application(_request()) == result
+    assert (
+        plan_longstrider_application(_request(command_id="another-cast")).effect.effect_instance_id
+        != result.effect.effect_instance_id
     )
     assert result.expiry.action == "remove"
     assert result.effect.duration.seconds == 3600

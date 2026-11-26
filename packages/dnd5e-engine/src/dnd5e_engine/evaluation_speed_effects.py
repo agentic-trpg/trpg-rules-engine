@@ -11,7 +11,11 @@ from dnd5e_srd_data.schema.lifecycle import EffectLifecycleSpec
 from dnd5e_srd_data.schema.spell import Spell
 
 from dnd5e_engine.activities.effects import bind_effect_lifecycle, passive_effect_to_active_effect
-from dnd5e_engine.effect_lifecycle import EffectIdentity
+from dnd5e_engine.effect_identity import (
+    EffectIdentity,
+    allocate_effect_instance_id,
+    effect_identity,
+)
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_delta import (
     CombatDurationClockUpdate,
@@ -53,7 +57,7 @@ def attack_speed_effect_template(spell: Spell, activity: AttackActivity) -> Pass
     if (
         not template.id
         or not template.name
-        or activity.effects[0] != AppliedEffectRef(id=template.id, lifecycle=_LIFECYCLE)
+        or activity.effects[0] != AppliedEffectRef(_id=template.id, lifecycle=_LIFECYCLE)
         or template.duration
         or template.action_policy is not None
         or template.disabled
@@ -132,7 +136,10 @@ def is_bound_attack_speed_effect(effect: EffectState, loader: AssetLoader) -> bo
     return (
         app is not None
         and definition is not None
-        and effect == _bound_effect(definition, app.source_id, effect.target_id)
+        and effect
+        == _bound_effect(definition, app.source_id, effect.target_id).model_copy(
+            update={"effect_instance_id": effect.effect_instance_id}
+        )
     )
 
 
@@ -268,7 +275,7 @@ def speed_effect_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) 
         return "speed effect requires present opposing source and target"
     if app.source_id in state.dead_ids:
         return "speed effect source has no future initiative turn"
-    identity = (effect.target_id, effect.id, effect.origin)
+    identity = effect_identity(effect)
     (record,) = state.effect_lifecycles
     (lineage,) = state.conditions_by_effect
     clock = record.state
@@ -327,9 +334,7 @@ def _converted_speed_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> s
         return "converted speed requires the exact frozen ruleset"
     state = snapshot.combat_state
     elapsed = tuple(effect for effect in snapshot.effect_states if effect.lifecycle is None)
-    elapsed_by_identity = {
-        (effect.target_id, effect.id, effect.origin): effect for effect in elapsed
-    }
+    elapsed_by_identity = {effect_identity(effect): effect for effect in elapsed}
     affected = {effect.target_id for effect in elapsed}
     if not affected <= state.movement_ledgers.keys():
         return "elapsed walk modifiers require target movement ledgers"
@@ -391,13 +396,13 @@ def without_speed_effect(snapshot: CombatSnapshot) -> CombatSnapshot:
 class SpeedEffectComputation(CombatComputation):
     """Keep active speed effects in authority order across one combat evaluation."""
 
-    def __init__(self, snapshot: CombatSnapshot, rng: random.Random) -> None:
-        """Keep the active effect local to this evaluation."""
+    def __init__(
+        self, snapshot: CombatSnapshot, rng: random.Random, *, creation_id: str | None = None
+    ) -> None:
+        """Keep the active effect and any admitted creation ID local to this evaluation."""
         super().__init__(snapshot, rng)
-        self.effects = {
-            (effect.target_id, effect.id, effect.origin): effect
-            for effect in snapshot.effect_states
-        }
+        self.creation_id = creation_id
+        self.effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
         self.duration_clocks = {clock.identity: clock for clock in snapshot.duration_clocks}
         from dnd5e_engine.evaluation_world_spell_modifiers import world_spell_combat_modifiers
 
@@ -414,6 +419,9 @@ class SpeedEffectComputation(CombatComputation):
 
     def emit(self, event: CombatEvent) -> None:
         """Capture native applications and settle eligible effects at actual TurnEnd."""
+        if isinstance(event, EffectApplied) and self.creation_id is not None:
+            application = event.effect.model_copy(update={"effect_instance_id": self.creation_id})
+            event = event.model_copy(update={"effect": application})
         super().emit(event)
         if isinstance(event, TurnPhase) and event.phase == "turn_end":
             assert event.actor_id is not None
@@ -478,8 +486,8 @@ class SpeedEffectComputation(CombatComputation):
 
     def _expire_speed_effect(self, identity: EffectIdentity) -> None:
         """Remove an exact application and refresh movement before later consequences."""
-        target_id, effect_id, origin = identity
-        del self.effects[identity]
+        effect = self.effects.pop(identity)
+        target_id, effect_id, origin = identity[:3]
         if effect_id == "effect:longstrider":
             self.longstrider_counts[target_id] -= 1
             if self.longstrider_counts[target_id] == 0:
@@ -487,7 +495,11 @@ class SpeedEffectComputation(CombatComputation):
         self.refresh_movement_remaining(target_id)
         self.emit(
             EffectExpired(
-                target_id=target_id, effect_id=effect_id, origin=origin, reason="duration"
+                target_id=target_id,
+                effect_id=effect_id,
+                origin=origin,
+                reason="duration",
+                effect_instance_id=effect.effect_instance_id,
             )
         )
 
@@ -526,7 +538,7 @@ def speed_effect_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDe
     remaining_elapsed = tuple(
         effect
         for effect in before.effect_states
-        if effect.lifecycle is None and (effect.target_id, effect.id, effect.origin) not in expired
+        if effect.lifecycle is None and effect_identity(effect) not in expired
     )
     if after_clocks.keys() - before_clocks.keys() or remaining_elapsed != tuple(
         effect for effect in after.effect_states if effect.lifecycle is None
@@ -537,7 +549,7 @@ def speed_effect_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDe
         EffectIdentity, CombatDurationClockUpdate | CombatEffectCreate | EffectLifecycleUpdate
     ] = {}
     for effect in before.effect_states:
-        identity = (effect.target_id, effect.id, effect.origin)
+        identity = effect_identity(effect)
         previous, current = before_clocks.get(identity), after_clocks.get(identity)
         if previous is not None and previous != current:
             updates[identity] = CombatDurationClockUpdate(
@@ -622,9 +634,17 @@ def verify_speed_effect_creation(
         or operation.combat_id != state.combat_id
         or request.actor_id != state.initiative_ids[state.current_turn_index]
         or operation.expected_absent is not True
-        or operation.identity != (intent.target_id, operation.effect.id, operation.effect.origin)
+        or operation.identity != effect_identity(operation.effect)
+        or operation.effect.target_id != intent.target_id
         or operation.lineage != ConditionLink(identity=operation.identity, statuses=[])
-        or operation.effect != _bound_effect(definition, request.actor_id, intent.target_id)
+        or operation.effect
+        != _bound_effect(definition, request.actor_id, intent.target_id).model_copy(
+            update={
+                "effect_instance_id": allocate_effect_instance_id(
+                    request.session_id, request.command_id
+                )
+            }
+        )
         or operation.lifecycle
         != application_clock(operation.effect, state.turn_serial, state.round_number)
     ):

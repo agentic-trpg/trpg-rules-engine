@@ -197,6 +197,15 @@ def evaluate_cast_activity(request: RuleEvaluationRequest, loader: AssetLoader) 
     consequence: EffectApplied | ObjectIdentified
     if identification is None:
         assert active is not None
+        from dnd5e_engine.effect_identity import allocate_effect_instance_id
+
+        active = active.model_copy(
+            update={
+                "effect_instance_id": allocate_effect_instance_id(
+                    request.session_id, request.command_id
+                )
+            }
+        )
         operations += (
             WorldEffectCreate(
                 kind="world.effect_create",

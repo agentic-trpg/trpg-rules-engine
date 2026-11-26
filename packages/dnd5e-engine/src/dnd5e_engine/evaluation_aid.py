@@ -3,7 +3,6 @@
 import re
 from collections.abc import Iterable
 from functools import lru_cache
-from hashlib import sha256
 from typing import Literal
 
 from dnd5e_srd_data.loader import BundledAssetLoader
@@ -104,7 +103,11 @@ def aid_potency(effect: EffectState) -> int:
         raise ValueError("Aid potency is not an admitted slot increment")
     potency = int(change.value)
     expected = _aid_template(potency // 5 + 1).model_copy(
-        update={"target_id": effect.target_id, "origin": effect.origin}
+        update={
+            "target_id": effect.target_id,
+            "origin": effect.origin,
+            "effect_instance_id": effect.effect_instance_id,
+        }
     )
     if effect.duration.until_long_rest or effect.duration.overlay_fixed:
         expected = expected.model_copy(update={"duration": effect.duration})
@@ -113,22 +116,14 @@ def aid_potency(effect: EffectState) -> int:
     return potency
 
 
-def admit_aid_overlap(
-    active: ActiveEffect, existing: Iterable[EffectState], command_id: str
-) -> ActiveEffect:
-    """Retain every source; qualify same-source recasts without replacing older rows."""
+def admit_aid_overlap(active: ActiveEffect, existing: Iterable[EffectState]) -> ActiveEffect:
+    """Keep reviewed independent casts and reject reuse of an active instance ID."""
     aid_potency(effect_state(active))
-    origins = {
-        effect.origin
-        for effect in existing
-        if effect.target_id == active.target_id and effect.id == active.id
-    }
-    if active.origin not in origins:
-        return active
-    origin = f"{active.origin}:recast:{sha256(command_id.encode('utf-8')).hexdigest()}"
-    if origin in origins:
-        raise ValueError("Aid cast identity already exists")
-    return active.model_copy(update={"origin": origin})
+    if active.effect_instance_id is None or any(
+        effect.effect_instance_id == active.effect_instance_id for effect in existing
+    ):
+        raise ValueError("Aid requires a new effect instance ID")
+    return active
 
 
 def reviewed_hp_bonus(effect: EffectState) -> int | None:

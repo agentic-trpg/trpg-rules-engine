@@ -166,6 +166,9 @@ class ActiveEffect(BaseModel):
     name: str
     origin: str
     target_id: str
+    effect_instance_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
     disabled: bool = False
     transfer: bool = False
     duration: ActiveEffectDuration = Field(default_factory=ActiveEffectDuration)

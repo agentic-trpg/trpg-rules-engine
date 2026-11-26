@@ -802,7 +802,13 @@ def _resolve_invocation(
     )
     rng = request.rng_context.state.restore()
     if creates_speed_effect:
-        computation: CombatComputation = SpeedEffectComputation(snapshot, rng)
+        from dnd5e_engine.effect_identity import allocate_effect_instance_id
+
+        computation: CombatComputation = SpeedEffectComputation(
+            snapshot,
+            rng,
+            creation_id=allocate_effect_instance_id(request.session_id, request.command_id),
+        )
     elif snapshot.effect_states:
         from dnd5e_engine.evaluation_concentration import ConcentrationComputation
 

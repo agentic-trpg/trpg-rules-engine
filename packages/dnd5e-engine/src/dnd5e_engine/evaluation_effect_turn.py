@@ -14,6 +14,7 @@ from dnd5e_engine.effect_lifecycle import (
     EffectIdentity,
     OngoingEffectLifecycle,
     conditions_after_effect_expiry,
+    effect_identity,
 )
 from dnd5e_engine.evaluation_actor import actor_state
 from dnd5e_engine.evaluation_computation import CombatComputation
@@ -53,7 +54,7 @@ class _EffectListOwner(Protocol):
 
 def _identity(effect: EffectState) -> EffectIdentity:
     """Return the complete identity of a captured effect."""
-    return (effect.target_id, effect.id, effect.origin)
+    return effect_identity(effect)
 
 
 def is_poison_turn_effect(effect: EffectState) -> bool:
@@ -106,6 +107,7 @@ def _definition_failure(effect: EffectState, loader: AssetLoader) -> str | None:
         save_dc=app.save_dc,
         is_magical=False,
     )
+    expected = expected.model_copy(update={"effect_instance_id": effect.effect_instance_id})
     if effect != effect_state(expected) or effect.statuses != {"poisoned"}:
         return "effect facts differ from the complete pinned Poison definition"
     if (
@@ -281,10 +283,8 @@ def run_snapshot_effect_boundary(
         return
     owner = cast(_EffectListOwner, computation)
     for effect in tuple(owner.effects):
-        identity = (effect.target_id, effect.id, effect.origin)
-        if not any(
-            (current.target_id, current.id, current.origin) == identity for current in owner.effects
-        ):
+        identity = effect_identity(effect)
+        if not any(effect_identity(current) == identity for current in owner.effects):
             continue
         record = next(
             (
@@ -364,7 +364,7 @@ class EffectTurnComputation(CombatComputation):
         self, identity: EffectIdentity, reason: Literal["duration", "save_succeeded"]
     ) -> None:
         """Remove one complete identity while retaining later candidate sources."""
-        effect = next(e for e in self.effects if (e.target_id, e.id, e.origin) == identity)
+        effect = next(e for e in self.effects if effect_identity(e) == identity)
         link = next(r for r in self.state.conditions_by_effect if r.identity == identity)
         self.effects.remove(effect)
         self.events.append(
@@ -373,6 +373,7 @@ class EffectTurnComputation(CombatComputation):
                 effect_id=effect.id,
                 origin=effect.origin,
                 reason=reason,
+                effect_instance_id=effect.effect_instance_id,
             )
         )
         actor = self.actors[effect.target_id]

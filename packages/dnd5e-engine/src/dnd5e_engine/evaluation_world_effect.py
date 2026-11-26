@@ -14,6 +14,13 @@ from dnd5e_srd_data.schema.spell import Spell
 from pydantic import Field, model_validator
 
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
+from dnd5e_engine.effect_lifecycle import (
+    EffectIdentity as EffectIdentity,
+)
+from dnd5e_engine.effect_lifecycle import (
+    allocate_effect_instance_id,
+    effect_identity,
+)
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_ruleset import (
@@ -26,7 +33,6 @@ from dnd5e_engine.evaluation_ruleset import (
 from dnd5e_engine.turn_rules import ROUND_DURATION_SECONDS
 from dnd5e_engine.types.effects import ActiveEffectDuration
 
-EffectIdentity = tuple[str, str, str]
 DURATION_OVERLAY_SPELLS = ("aid", "longstrider")
 
 
@@ -121,7 +127,7 @@ class WorldEffectApplication(EvaluationModel):
     @property
     def identity(self) -> EffectIdentity:
         """Return the full identity of the one proposed effect."""
-        return (self.effect.target_id, self.effect.id, self.effect.origin)
+        return effect_identity(self.effect)
 
     @property
     def duration_seconds(self) -> int | None:
@@ -183,6 +189,13 @@ def plan_longstrider_application(
     assets = loader if loader is not None else get_default_ruleset()
     verify_ruleset(request.ruleset_binding, assets)
     effect = _canonical_longstrider(assets, request.source_id, request.target_id)
+    effect = effect.model_copy(
+        update={
+            "effect_instance_id": allocate_effect_instance_id(
+                request.session_id, request.command_id
+            )
+        }
+    )
     result = WorldEffectApplication(
         session_id=request.session_id,
         command_id=request.command_id,

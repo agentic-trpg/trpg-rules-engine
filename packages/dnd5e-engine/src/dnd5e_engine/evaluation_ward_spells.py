@@ -315,7 +315,9 @@ def _ward_plan(  # noqa: C901 - two fixed ward outcomes share one admission path
         rng = request.rng_context.state.restore()
     creations = []
     effects = []
-    for target_id in selected:
+    from dnd5e_engine.effect_identity import allocate_effect_instance_id
+
+    for ordinal, target_id in enumerate(selected):
         active = passive_effect_to_active_effect(
             passive, target_id=target_id, caster_id=request.actor_id, concentration=True
         )
@@ -323,6 +325,9 @@ def _ward_plan(  # noqa: C901 - two fixed ward outcomes share one admission path
         if (effect.target_id, effect.id, effect.origin) in existing:
             refusal = _refuse("rejected", "spell.effect_exists", "target already has this ward")
             return (refusal, progress) if progress is not None else refusal
+        instance_id = allocate_effect_instance_id(request.session_id, request.command_id, ordinal)
+        active = active.model_copy(update={"effect_instance_id": instance_id})
+        effect = effect.model_copy(update={"effect_instance_id": instance_id})
         effects.append(EffectApplied(effect=active))
         creations.append(
             WorldEffectCreate(

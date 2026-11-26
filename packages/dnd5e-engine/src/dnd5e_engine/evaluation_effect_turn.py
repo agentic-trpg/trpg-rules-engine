@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import replace
 from random import Random
-from typing import Literal, cast
+from typing import Literal, Protocol, cast
 
 from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_srd_data.schema.lifecycle import EffectLifecycleSpec
@@ -34,6 +34,12 @@ from dnd5e_engine.events import (
 
 POISON_FEATURE = "cunning-strike"
 POISON_ACTIVITY = "n64fvJMT9fPUy7DH"
+
+
+class _EffectListOwner(Protocol):
+    """Expose the live candidate list shared by both supported turn computations."""
+
+    effects: list[EffectState]
 
 
 def _definition_failure(effect: EffectState, loader: AssetLoader) -> str | None:
@@ -197,7 +203,7 @@ def run_snapshot_effect_boundary(
         identity = (effect.target_id, effect.id, effect.origin)
         if not any(
             (current.target_id, current.id, current.origin) == identity
-            for current in computation.effects
+            for current in cast(_EffectListOwner, computation).effects
         ):
             continue
         record = next(

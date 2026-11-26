@@ -12,6 +12,8 @@ signature. Zero I/O; RNG injected.
 
 from __future__ import annotations
 
+import pytest
+
 from dnd5e_engine.death_saves import reset_death_saves, roll_death_save
 from dnd5e_engine.types.combat import Combatant
 
@@ -24,6 +26,16 @@ class _FixedRng:
 
     def randint(self, a: int, b: int) -> int:
         return self._value
+
+
+class _SequenceRng:
+    """Return recorded faces in draw order to expose disadvantage selection."""
+
+    def __init__(self, *faces: int) -> None:
+        self.faces = iter(faces)
+
+    def randint(self, a: int, b: int) -> int:
+        return next(self.faces)
 
 
 def _dying_pc(death_saves: dict | None = None) -> Combatant:
@@ -47,6 +59,10 @@ def test_first_roll_success_emits_started_and_rolled() -> None:
     rolled = result.events[1]
     assert rolled.outcome == "success"
     assert rolled.roll_total == 15
+    assert rolled.natural == 15
+    assert rolled.dice_expression == "1d20"
+    assert rolled.roll_detail.d20.faces == [15]
+    assert rolled.roll_detail.d20.kept_index == 0
     assert result.outcome == "ongoing"
     assert result.combatant.death_saves == {
         "successes": 1,
@@ -112,6 +128,38 @@ def test_nat_twenty_revives_with_one_hp_and_clears_counters() -> None:
         "failures": 0,
         "is_stable": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("face", "outcome", "successes", "failures"),
+    [
+        (1, "crit_failure", 0, 2),
+        (7, "failure", 0, 1),
+        (15, "success", 1, 0),
+        (20, "crit_success", 0, 0),
+    ],
+)
+def test_death_save_event_preserves_actual_face_and_outcome(
+    face: int, outcome: str, successes: int, failures: int
+) -> None:
+    result = roll_death_save(_dying_pc(), _FixedRng(face))
+    rolled = next(event for event in result.events if event.type == "death_save_rolled")
+    assert (rolled.natural, rolled.roll_total, rolled.outcome) == (face, face, outcome)
+    assert (rolled.running_successes, rolled.running_failures) == (successes, failures)
+    assert rolled.roll_detail.d20.faces == [face]
+    assert rolled.roll_detail.modifiers == []
+
+
+def test_death_save_event_preserves_both_disadvantage_faces() -> None:
+    result = roll_death_save(
+        _dying_pc(), _SequenceRng(20, 7), consume_next_save_modifier=lambda _: True
+    )
+    rolled = next(event for event in result.events if event.type == "death_save_rolled")
+    assert (rolled.advantage, rolled.natural, rolled.roll_total) == ("disadvantage", 7, 7)
+    assert rolled.dice_expression == "2d20kl1"
+    assert rolled.roll_detail.d20.faces == [20, 7]
+    assert rolled.roll_detail.d20.kept_index == 1
+    assert rolled.disadvantage_sources == ["effect"]
 
 
 def test_reset_death_saves_clears_dict() -> None:

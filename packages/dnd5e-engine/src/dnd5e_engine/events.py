@@ -641,7 +641,10 @@ class DeathSaveStarted(BaseModel):
 
 
 class DeathSaveRolled(BaseModel):
-    """Carry death-save roll evidence and counters."""
+    """Carry the actual death-save d20, outcome, and post-roll counters.
+
+    Optional dice evidence permits reading persisted events from older builds.
+    """
 
     type: Literal["death_save_rolled"] = "death_save_rolled"
     target_id: str
@@ -649,6 +652,14 @@ class DeathSaveRolled(BaseModel):
     outcome: Literal["success", "failure", "crit_success", "crit_failure"]
     running_successes: int
     running_failures: int
+    advantage: AdvantageMode = "normal"
+    natural: int | None = None
+    modifier: int | None = None
+    dice_expression: str | None = None
+    sources: list[AdvantageSource] = Field(default_factory=list)
+    advantage_sources: list[AdvantageSource] = Field(default_factory=list)
+    disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
+    roll_detail: RollDetail | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Stabilized(BaseModel):

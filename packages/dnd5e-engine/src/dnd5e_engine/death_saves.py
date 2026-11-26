@@ -31,6 +31,9 @@ from dnd5e_engine.events import (
     Death,
     DeathSaveRolled,
     DeathSaveStarted,
+    RollD20Detail,
+    RollDetail,
+    RollFixedModifier,
     Stabilized,
 )
 from dnd5e_engine.rules.conditions import d20_test_penalty
@@ -257,6 +260,30 @@ def roll_death_save(
             outcome=roll_outcome,
             running_successes=prior_state.successes,
             running_failures=prior_state.failures,
+            advantage=roll.mode,
+            natural=roll.kept,
+            modifier=roll.modifier,
+            dice_expression={
+                "normal": "1d20",
+                "advantage": "2d20kh1",
+                "disadvantage": "2d20kl1",
+            }[roll.mode],
+            sources=list(roll.sources),
+            advantage_sources=list(roll.advantage_sources),
+            disadvantage_sources=list(roll.disadvantage_sources),
+            roll_detail=RollDetail(
+                status="rolled",
+                d20=RollD20Detail(
+                    faces=list(roll.faces),
+                    kept_index=roll.kept_index,
+                    origin="forced" if roll.forced else "rng",
+                ),
+                modifiers=(
+                    [RollFixedModifier(source="exhaustion", value=roll.modifier)]
+                    if roll.modifier
+                    else []
+                ),
+            ),
         )
     )
 

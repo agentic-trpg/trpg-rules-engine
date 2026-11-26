@@ -105,9 +105,11 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
         ShieldComputation,
         has_shield,
         shield_delta,
+        shield_graph,
         shield_support_failure,
     )
 
+    source_snapshot = snapshot
     try:
         snapshot, burning = burning_turn_input(snapshot, loader)
     except ValueError as exc:
@@ -116,10 +118,11 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
     haste_effect = has_haste_effects(snapshot)
     shield_effect = has_shield(snapshot)
     if burning and (
-        (snapshot.effect_states and not haste_effect) or state.concentration_chain or shield_effect
+        (snapshot.effect_states and not (haste_effect or shield_effect))
+        or state.concentration_chain
     ):
         return _refuse(
-            "unsupported", "turn.burning", "Burning composes with a plain turn or Lethargy"
+            "unsupported", "turn.burning", "Burning composes with a plain turn, Lethargy or Shield"
         )
     if haste_effect:
         if request.schema_version != "engine-evaluation/30":
@@ -158,17 +161,24 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
         failure = shield_support_failure(snapshot, loader, turn=True) or template_support_failure(
             snapshot, loader
         )
+        if not failure and burning:
+            graph = shield_graph(snapshot)
+            if graph is None or graph.expiry_owner_id not in burning:
+                failure = "Burning requires a retained Shield graph on its TurnStart owner"
         if failure:
             return _refuse("unsupported", "turn.shield", failure)
         rng = request.rng_context.state.restore()
-        shield = ShieldComputation(snapshot, rng, loader)
+        shield = ShieldComputation(source_snapshot, rng, loader, burning_sources=burning)
         shield.enable_stages()
         shield.emit(IntentSubmitted(actor_id=request.actor_id, intent_type="pass"))
-        shield.finish_turn(request.actor_id)
+        # Shield resolves start entries during the TurnPhase emit in authority-list order.
+        # Retain the callback marker for the existing positive-HP knockout handoff.
+        shield.finish_turn(request.actor_id, start_effect=(lambda *_: None) if burning else None)
         computed = shield.result()
+        without_burning, _ = burning_turn_input(computed.candidate_state, loader)
         return dict(
             status="accepted",
-            state_delta=shield_delta(snapshot, computed.candidate_state),
+            state_delta=shield_delta(snapshot, without_burning),
             proposed_events=computed.proposed_events,
             rng_transition=RNGTransition.between(request.rng_context, rng),
             choice=None,

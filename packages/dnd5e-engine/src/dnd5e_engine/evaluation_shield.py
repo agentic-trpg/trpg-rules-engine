@@ -9,6 +9,7 @@ from dnd5e_srd_data.schema.common import ReactionTriggerKind, UtilityActivity
 from dnd5e_engine.activities.build_context import build_activity_context
 from dnd5e_engine.activities.context import AttackHitContext
 from dnd5e_engine.activities.resolver import resolve_activity
+from dnd5e_engine.evaluation_burning import BURNING_EFFECT_ID, apply_burning_turn_start
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_delta import ResourceUpdate, StateDelta
@@ -230,21 +231,25 @@ def retained_shield_walk_failure(snapshot: CombatSnapshot, loader: AssetLoader) 
 
 
 class ShieldComputation(CombatComputation):
-    """Resolve the admitted Shield reaction in isolated combat candidate state."""
+    """Resolve Shield and ordered companion Burning in isolated candidate state."""
 
-    def __init__(self, snapshot: CombatSnapshot, rng: random.Random, loader: AssetLoader) -> None:
-        """Initialize isolated Shield candidate effects and a separate resource payment
-        list.
-        """
+    def __init__(
+        self,
+        snapshot: CombatSnapshot,
+        rng: random.Random,
+        loader: AssetLoader,
+        *,
+        burning_sources: dict[str, str] | None = None,
+    ) -> None:
+        """Keep supplied effect order and optional Burning source in one candidate."""
         super().__init__(snapshot, rng)
         self.effects = list(snapshot.effect_states)
         self.loader = loader
+        self.burning_sources = burning_sources or {}
         self.payments: list[ResourceUpdate] = []
 
     def emit(self, event: CombatEvent) -> None:
-        """Append mechanical event evidence and fold its consequences into this candidate
-        computation.
-        """
+        """Fold events, then settle matching TurnStart effects in authority-list order."""
         if isinstance(event, EffectApplied):
             effect = event.effect
             self.effects.append(effect_state(effect))
@@ -260,7 +265,26 @@ class ShieldComputation(CombatComputation):
         super().emit(event)
         if isinstance(event, TurnPhase) and event.phase == "turn_start":
             pending = self.state.reaction_effects_pending_expiry.get(event.actor_id or "", [])
-            if pending:
+            # The persisted effect list is the authority for this one start boundary.
+            # Each entry observes the candidate left by the preceding entry.
+            for active_entry in tuple(self.effects):
+                identity = (active_entry.target_id, active_entry.id, active_entry.origin)
+                if active_entry.target_id != event.actor_id or active_entry not in self.effects:
+                    continue
+                if active_entry.id == BURNING_EFFECT_ID and self.burning_sources:
+                    actor = self.actors[active_entry.target_id]
+                    eligible = (
+                        actor.entity_type == "Character"
+                        and actor.hp_current == 0
+                        and actor.is_alive
+                        and not actor.death_saves.get("is_stable")
+                    )
+                    apply_burning_turn_start(
+                        self.burning_sources, self.loader, self, active_entry.target_id, eligible
+                    )
+                    continue
+                if identity not in pending:
+                    continue
                 self.state = self.state.model_copy(
                     update={
                         "reaction_effects_pending_expiry": {
@@ -270,7 +294,6 @@ class ShieldComputation(CombatComputation):
                         }
                     }
                 )
-            for identity in pending:
                 self.effects = [
                     e for e in self.effects if (e.target_id, e.id, e.origin) != identity
                 ]

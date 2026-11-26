@@ -29,6 +29,14 @@ class FixedSpellDuration(EvaluationModel):
 
 SpellDurationPolicy = Literal["canonical", "until_long_rest"] | FixedSpellDuration
 DurationSpell = Literal["aid", "longstrider"]
+TurnClockPhase = Literal["turn_start", "turn_end"]
+
+
+class SpellTurnClock(EvaluationModel):
+    """Bind consumption of a reviewed elapsed spell to an actual actor Turn boundary."""
+
+    anchor: Literal["source", "target"]
+    phase: TurnClockPhase
 
 
 class SpellDurationOverlay(EvaluationModel):
@@ -57,6 +65,9 @@ class RulesetOverlay(EvaluationModel):
     revision: str = Field(min_length=1)
     base_ruleset_id: Literal["dnd-2024-srd-5.2.1"]
     spell_durations: SpellDurationOverlay
+    spell_turn_clocks: dict[DurationSpell, SpellTurnClock] = Field(
+        default_factory=dict, exclude_if=lambda clocks: not clocks
+    )
 
 
 class RulesetBinding(EvaluationModel):
@@ -151,9 +162,12 @@ def _compute_binding(loader: AssetLoader, overlay: RulesetOverlay | None = None)
                 ):
                     raise RulesetBindingError("effective typed item accessors disagree")
             corpus.append([category, slug, _canonical(asset)])
-    bound_content = (
-        corpus if overlay is None else {"assets": corpus, "overlay": _canonical(overlay)}
-    )
+    bound_content: Any = corpus
+    if overlay is not None:
+        overlay_data = _canonical(overlay)
+        if not overlay.spell_turn_clocks:
+            del overlay_data["spell_turn_clocks"]
+        bound_content = {"assets": corpus, "overlay": overlay_data}
     digest = hashlib.sha256(_encode(bound_content).encode("utf-8")).hexdigest()
     return RulesetBinding(
         ruleset_id=RULESET_ID, data_revision=f"sha256:{digest}", evaluator_version=EVALUATOR_VERSION
@@ -163,9 +177,10 @@ def _compute_binding(loader: AssetLoader, overlay: RulesetOverlay | None = None)
 class FrozenRuleset(FrozenAssetLoader):
     """A detached effective corpus and its locally computed, verified identity."""
 
-    __slots__ = ("__binding", "__spell_durations")
+    __slots__ = ("__binding", "__spell_durations", "__spell_turn_clocks")
     __binding: RulesetBinding
     __spell_durations: Mapping[str, SpellDurationPolicy]
+    __spell_turn_clocks: Mapping[str, SpellTurnClock]
 
     def __init__(self, source: AssetLoader, *, overlay: RulesetOverlay | None = None) -> None:
         """Capture a detached effective dataset and compute its trusted rules binding.
@@ -179,11 +194,13 @@ class FrozenRuleset(FrozenAssetLoader):
             if overlay is not None:
                 overlay = RulesetOverlay.model_validate(overlay)
             durations = _admit_spell_durations(self, overlay)
+            turn_clocks = _admit_spell_turn_clocks(overlay, durations)
             binding = _compute_binding(self) if overlay is None else _compute_binding(self, overlay)
         except ValueError as exc:
             raise RulesetBindingError(str(exc)) from exc
         object.__setattr__(self, "_FrozenRuleset__binding", binding)
         object.__setattr__(self, "_FrozenRuleset__spell_durations", durations)
+        object.__setattr__(self, "_FrozenRuleset__spell_turn_clocks", turn_clocks)
 
     def spell_duration_policy(self, spell_id: str) -> SpellDurationPolicy:
         """Read a covered spell's effective policy from the detached snapshot."""
@@ -192,6 +209,15 @@ class FrozenRuleset(FrozenAssetLoader):
     def covers_spell_duration(self, spell_id: str) -> bool:
         """Identify the explicit duration scope even when a spell keeps its base clock."""
         return spell_id in self.__spell_durations
+
+    def spell_turn_clock(self, spell_id: str) -> SpellTurnClock | None:
+        """Read the explicit conversion rule, if any, for this elapsed spell."""
+        return self.__spell_turn_clocks.get(spell_id)
+
+    @property
+    def spell_turn_clock_ids(self) -> frozenset[str]:
+        """Identify the reviewed spells for which the host needs elapsed facts."""
+        return frozenset(self.__spell_turn_clocks)
 
     @property
     def binding(self) -> RulesetBinding:
@@ -229,6 +255,17 @@ def _admit_spell_durations(
 def spell_duration_policy(loader: AssetLoader, spell_id: str) -> SpellDurationPolicy:
     """Read the policy only from a validated effective ruleset."""
     return loader.spell_duration_policy(spell_id) if type(loader) is FrozenRuleset else "canonical"
+
+
+def _admit_spell_turn_clocks(
+    overlay: RulesetOverlay | None, durations: Mapping[str, SpellDurationPolicy]
+) -> Mapping[str, SpellTurnClock]:
+    """Accept conversion only for reviewed spells with a finite effective elapsed duration."""
+    clocks = {} if overlay is None else overlay.spell_turn_clocks
+    for spell_id in clocks:
+        if spell_id not in durations or durations[spell_id] == "until_long_rest":
+            raise RulesetBindingError(f"turn clock requires a covered finite elapsed {spell_id}")
+    return MappingProxyType(dict(clocks))
 
 
 def freeze_ruleset(loader: AssetLoader, *, overlay: RulesetOverlay | None = None) -> FrozenRuleset:

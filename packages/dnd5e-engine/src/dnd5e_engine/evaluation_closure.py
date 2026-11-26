@@ -16,7 +16,7 @@ from dnd5e_engine.evaluation_region_effect import supports_fixed_combat_regions
 from dnd5e_engine.evaluation_rng import RNGTransition
 from dnd5e_engine.evaluation_state import ClosureDeath, CombatSnapshot
 from dnd5e_engine.evaluation_world_effect import verify_duration_overlay_application
-from dnd5e_engine.events import CombatEnded
+from dnd5e_engine.events import CombatEnded, RoundEnded
 from dnd5e_engine.outcome import DeathRecord
 from dnd5e_engine.outcome_rules import derive_ended_reason, project_outcome
 
@@ -26,7 +26,7 @@ class ClosureEvaluation(TypedDict):
 
     status: Literal["accepted", "rejected", "unsupported"]
     state_delta: StateDelta | None
-    proposed_events: tuple[CombatEnded, ...]
+    proposed_events: tuple[RoundEnded, CombatEnded] | tuple[()]
     rng_transition: RNGTransition | None
     choice: None
     error: RuleError | None
@@ -50,10 +50,11 @@ def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> Clo
     """Validate terminal combat and propose a supported victory or TPK closure.
 
     Check roster, dependency/life consistency and representable resource ledgers,
-    derive the final outcome and return guarded closure changes/events. Nonterminal or
-    unsupported inputs return refusal. The outcome does not itself update authoritative
-    host character, world or encounter records. A living zero-HP Character may be
-    unstable or stable; only recorded deaths count toward party defeat.
+    derive the final outcome and return guarded closure changes. Close the snapshot's
+    current round before the combat-ended event, with no turn advance or RNG draw.
+    Nonterminal or unsupported inputs return refusal. The outcome does not itself
+    update authoritative host character, world or encounter records. A living zero-HP
+    Character may be unstable or stable; only recorded deaths count toward party defeat.
     """
     snapshot = request.state_snapshot
     if not isinstance(snapshot, CombatSnapshot):
@@ -153,6 +154,7 @@ def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> Clo
             expected_world_version=snapshot.world_version,
         ),
         proposed_events=(
+            RoundEnded(round_number=state.round_number),
             CombatEnded(
                 reason=reason,
                 condition_id=configured.condition_id if configured is not None else None,

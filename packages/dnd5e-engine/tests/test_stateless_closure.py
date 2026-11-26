@@ -19,7 +19,7 @@ from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import RulesetBindingError
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
 from dnd5e_engine.evaluation_state import CombatSnapshot, ConditionRecord, InventoryState
-from dnd5e_engine.events import CombatEnded
+from dnd5e_engine.events import CombatEnded, RoundEnded
 from dnd5e_engine.outcome import DeathRecord, LootDrop
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO
@@ -132,7 +132,11 @@ def test_terminal_closure_legacy_outcome_and_atomic_consumer(monkeypatch, defeat
     assert [r.model_dump() for r in closure.historical.deaths] == [
         r.model_dump() for r in legacy.outcome.deaths
     ]
-    assert result.proposed_events == tuple(legacy.events) == (CombatEnded(reason=closure.reason),)
+    assert tuple(legacy.events) == (CombatEnded(reason=closure.reason),)
+    assert result.proposed_events == (
+        RoundEnded(round_number=request.state_snapshot.combat_state.round_number),
+        *legacy.events,
+    )
     assert not result.rng_transition.state_changed
     assert result.rng_transition.next_state == request.rng_context.state
     committed, xp = consume(request.state_snapshot, result)
@@ -153,6 +157,33 @@ def test_terminal_closure_legacy_outcome_and_atomic_consumer(monkeypatch, defeat
         consume(request.state_snapshot, result, fail=True)
     assert request == before
     assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
+
+
+def test_closure_ends_current_round_before_living_opponent_gets_a_turn():
+    """An early defeat closes the already started round without advancing initiative."""
+    request, _, _ = terminal_request(defeat=True)
+    wire = request.model_dump(mode="json")
+    state = wire["state_snapshot"]["combat_state"]
+    state.update(current_turn_index=0, round_number=7, turn_serial=13)
+    assert state["initiative_ids"] == [HERO, FOE]
+    assert FOE not in state["dead_ids"]
+
+    request = RuleEvaluationRequest.model_validate_json(to_json(wire))
+    result = execute(request)
+
+    assert result.status == "accepted", result.error
+    assert result.proposed_events == (
+        RoundEnded(round_number=7),
+        CombatEnded(reason="defeat_tpk"),
+    )
+    (closure,) = result.state_delta.operations
+    assert isinstance(closure, delta.CombatClose)
+    committed, _ = consume(request.state_snapshot, result)
+    assert committed.combat_state.ended
+    assert committed.combat_state.round_number == 7
+    assert committed.combat_state.turn_serial == 13
+    assert committed.combat_state.current_turn_index == 0
+    assert not result.rng_transition.state_changed
 
 
 def test_nonterminal_and_alien_actor_rejected_without_rng(monkeypatch):
@@ -203,7 +234,10 @@ def test_verified_configured_closure_uses_forced_without_xp_and_terminal_precede
     assert close.reason == "forced"
     assert close.condition_id == "test.switch"
     assert close.xp_increments == {}
-    assert result.proposed_events == (CombatEnded(reason="forced", condition_id="test.switch"),)
+    assert result.proposed_events == (
+        RoundEnded(round_number=request.state_snapshot.combat_state.round_number),
+        CombatEnded(reason="forced", condition_id="test.switch"),
+    )
     assert consume(configured.state_snapshot, result)[1] == 10
 
     terminal, _, _ = terminal_request()
@@ -366,7 +400,10 @@ def test_equipped_wizard_closure_with_recorded_death_save(monkeypatch, mutation)
     assert [record.model_dump() for record in closure.historical.deaths] == [
         record.model_dump() for record in request.state_snapshot.combat_state.deaths_recorded
     ]
-    assert result.proposed_events == (CombatEnded(reason="defeat_tpk"),)
+    assert result.proposed_events == (
+        RoundEnded(round_number=request.state_snapshot.combat_state.round_number),
+        CombatEnded(reason="defeat_tpk"),
+    )
     assert not result.rng_transition.state_changed
 
 

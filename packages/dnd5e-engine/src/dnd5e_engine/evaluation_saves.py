@@ -298,7 +298,13 @@ def project_save_bonus_dice(
             or not effect.origin.removeprefix(prefix).strip()
             or bound_spells[slug] != spell
             or effect
-            != reviewed.model_copy(update={"target_id": effect.target_id, "origin": effect.origin})
+            != reviewed.model_copy(
+                update={
+                    "target_id": effect.target_id,
+                    "origin": effect.origin,
+                    "effect_instance_id": effect.effect_instance_id,
+                }
+            )
             or effect.flags.get("concentration") is not True
         ):
             raise ValueError(f"{slug} save modifier differs from its reviewed application")

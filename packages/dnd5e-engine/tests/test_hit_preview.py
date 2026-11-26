@@ -11,6 +11,7 @@ from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityRequest,
     query_action_availability,
 )
+from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
 from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from tests.evaluation_support import HERO, WEAPON
@@ -108,6 +109,50 @@ def test_current_availability_preview_is_exact_and_opt_in():
     old = query_action_availability(old_query, loader=loader)
     assert "hit_preview" not in old.model_dump(mode="json")
     assert "hit_preview" not in loads(old.model_dump_json())
+
+
+def test_fear_preview_keeps_action_available_when_sight_is_missing():
+    """Only the optional exact roll projection requires the fear-source pair."""
+    request, loader = _current_attack()
+    wire = request.model_dump(mode="json")
+    actor = next(a for a in wire["state_snapshot"]["character_states"] if a["entity_id"] == HERO)
+    actor["conditions"].append(
+        dict(
+            condition="frightened",
+            source_entity_id="npc.fear_source",
+            scope="combat",
+            duration_rounds=None,
+            save_dc=None,
+            applied_round=0,
+            exhaustion_level=1,
+            source_effect_id=None,
+        )
+    )
+    request = RuleEvaluationRequest.model_validate_json(to_json(wire))
+    query = ActionAvailabilityRequest(
+        schema_version="engine-availability/17",
+        session_id=request.session_id,
+        operation_kind=request.operation_kind,
+        actor_id=request.actor_id,
+        payload=request.payload,
+        state_snapshot=request.state_snapshot,
+        ruleset_binding=request.ruleset_binding,
+        include_hit_preview=True,
+    )
+    missing = query_action_availability(query, loader=loader)
+    assert missing.status == "available"
+    assert missing.hit_preview.status == "unknown"
+    for visible, mode in ((False, "normal"), (True, "disadvantage")):
+        fact = CreatureSightFact(
+            need=CreatureSightNeed(observer_id=HERO, source_id="npc.fear_source"),
+            visible=visible,
+        )
+        resolved = query_action_availability(
+            query.model_copy(update={"creature_sight_facts": (fact,)}), loader=loader
+        )
+        assert resolved.status == "available"
+        assert resolved.hit_preview.status == "known"
+        assert resolved.hit_preview.mode == mode
 
 
 def test_prone_advantage_disadvantage_and_cancellation_use_exact_weights():

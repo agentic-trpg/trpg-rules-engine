@@ -14,6 +14,7 @@ from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_engine import attack_rules
 from dnd5e_engine.action_policy import grant_payment_for_effect
 from dnd5e_engine.activities.attack import (
+    _attack_is_effectively_ranged,
     _attack_roll_flat_bonus,
     _attack_roll_sources,
     _governing_ability,
@@ -29,11 +30,14 @@ from dnd5e_engine.activities.context import (
 )
 from dnd5e_engine.activities.d20 import resolve_mode
 from dnd5e_engine.activities.resolver import resolve_activity
+from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
+from dnd5e_engine.evaluation_checks import _condition_source_id
 from dnd5e_engine.evaluation_computation import CombatComputation as _AttackComputation
 from dnd5e_engine.evaluation_computation import CombatComputationResult
-from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
 from dnd5e_engine.evaluation_haste_delta import EffectFollowUpCreate
-from dnd5e_engine.evaluation_preflight import AttackPlan
+from dnd5e_engine.evaluation_preflight import AttackPlan, prepare_attack
+from dnd5e_engine.evaluation_ruleset import verify_ruleset
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd5e_engine.events import (
     AdvantageMode,
@@ -41,6 +45,7 @@ from dnd5e_engine.events import (
     CombatEvent,
     IntentSubmitted,
 )
+from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.movement import project_speeds
 from dnd5e_engine.reaction_effect_rules import effective_armor_class
 from dnd5e_engine.rules.conditions import active_condition_names, exhaustion_level_of
@@ -55,6 +60,106 @@ from dnd5e_engine.turn_rules import (
 from dnd5e_engine.types.combat import Combatant
 
 
+def attack_sight_needs(snapshot: CombatSnapshot, plan: AttackPlan) -> tuple[CreatureSightNeed, ...]:
+    """Declare exact fear and adjacent-enemy sight pairs for an admitted attack."""
+    actor = plan.actor
+    needs: list[CreatureSightNeed] = []
+    for condition in actor.conditions:
+        if condition.condition == "frightened":
+            matches = (
+                tuple(
+                    effect
+                    for effect in snapshot.effect_states
+                    if effect.id == condition.source_effect_id
+                    and effect.target_id == actor.entity_id
+                    and "frightened" in effect.statuses
+                    and not effect.disabled
+                )
+                if condition.source_effect_id is not None
+                else ()
+            )
+            if condition.source_effect_id is not None and len(matches) != 1:
+                raise ValueError("fear condition requires unique matching actor effect")
+            effect = matches[0] if matches else None
+            source_id = _condition_source_id(condition, effect, "fear source")
+            needs.append(CreatureSightNeed(observer_id=actor.entity_id, source_id=source_id))
+    ranged = _attack_is_effectively_ranged(plan.weapon, plan.distance_ft) or (
+        plan.weapon is None
+        and plan.activity.attack.type.value == "ranged"
+        and plan.activity.attack.type.classification == "weapon"
+    )
+    if ranged:
+        state = snapshot.combat_state
+        topology = GridTopology(GridScene.model_validate(snapshot.scene_state.grid.model_dump()))
+
+        def collect(hostile: Combatant, attacker: Combatant) -> bool:
+            """Collect only capable adjacent enemies without deciding their sight."""
+            needs.append(
+                CreatureSightNeed(observer_id=hostile.entity_id, source_id=attacker.entity_id)
+            )
+            return False
+
+        attack_rules.hostile_adjacent_to_attacker(
+            actor,
+            plan.participants,
+            allies=state.party_ids if actor.entity_id in state.party_ids else state.encounter_ids,
+            dead_ids=state.dead_ids,
+            positions=state.actor_zone,
+            topology=topology,
+            can_see=collect,
+        )
+    return tuple(dict.fromkeys(needs))
+
+
+def attack_sight_values(
+    snapshot: CombatSnapshot, plan: AttackPlan, facts: tuple[CreatureSightFact, ...]
+) -> tuple[bool, dict[CreatureSightNeed, bool]] | None:
+    """Resolve each existential sight rule before payment or RNG.
+
+    A proven visible pair suffices within its rule group. Otherwise every
+    relevant pair must be explicitly false; an absent pair remains unknown.
+    """
+    required = attack_sight_needs(snapshot, plan)
+    known = {fact.need: fact.visible for fact in facts}
+    if not known.keys() <= set(required):
+        return None
+    fear = tuple(need for need in required if need.observer_id == plan.actor.entity_id)
+    nearby = tuple(need for need in required if need.observer_id != plan.actor.entity_id)
+    if any(
+        not any(known.get(need, False) for need in group)
+        and any(need not in known for need in group)
+        for group in (fear, nearby)
+    ):
+        return None
+    fear_visible = any(known.get(need, False) for need in fear)
+    return fear_visible, known
+
+
+def attack_fact_needs(
+    request: RuleEvaluationRequest, loader: AssetLoader
+) -> tuple[CreatureSightNeed, ...]:
+    """Ask for sight only after the same ordinary attack preflight admits the request."""
+    verify_ruleset(request.ruleset_binding, loader)
+    if request.operation_kind != "combat.intent" or request.payload.intent_type != "attack":
+        return ()
+    with scoped_lib_loader(loader):
+        admission = prepare_attack(
+            request.state_snapshot,
+            request.actor_id,
+            request.payload,
+            loader,
+            common_weapons=True,
+        )
+    if admission.status != "accepted" or admission.plan is None:
+        return ()
+    supplied = {fact.need for fact in request.creature_sight_facts}
+    return tuple(
+        need
+        for need in attack_sight_needs(request.state_snapshot, admission.plan)
+        if need not in supplied
+    )
+
+
 def _attack_context(
     snapshot: CombatSnapshot,
     intent: CombatIntentPayload,
@@ -64,6 +169,7 @@ def _attack_context(
     rng: random.Random,
     emit: Callable[[CombatEvent], None],
     speed: Callable[[Combatant], int],
+    sight_facts: tuple[CreatureSightFact, ...],
     *,
     ac_bonus: int = 0,
     hit_reaction: Callable[[AttackHitContext], int] | None = None,
@@ -73,6 +179,10 @@ def _attack_context(
     """Build the same ordinary attack roll inputs for execution and preview."""
     state = snapshot.combat_state
     topology = GridTopology(GridScene.model_validate(snapshot.scene_state.grid.model_dump()))
+    sight = attack_sight_values(snapshot, plan, sight_facts)
+    if sight is None:
+        raise ValueError("ordinary attack requires exact creature sight facts")
+    fear_visible, known = sight
     ranged_in_melee = attack_rules.hostile_adjacent_to_attacker(
         actor,
         actors,
@@ -80,7 +190,9 @@ def _attack_context(
         dead_ids=state.dead_ids,
         positions=state.actor_zone,
         topology=topology,
-        can_see=lambda hostile, attacker: True,
+        can_see=lambda hostile, attacker: known.get(
+            CreatureSightNeed(observer_id=hostile.entity_id, source_id=attacker.entity_id), False
+        ),
     )
     bands = plan.range_bands_ft
     dodge_speed_actor = plan.target
@@ -117,6 +229,7 @@ def _attack_context(
         if plan.target_ac_floor is not None
         else None,
         attacker_ranged_in_melee=ranged_in_melee,
+        attacker_fear_source_in_sight=fear_visible,
         attacker_sapped=actor.entity_id in state.sap_marks,
         use_versatile_damage=intent.two_handed
         and attack_rules.versatile_grip_applies(plan.weapon, plan.distance_ft),
@@ -158,7 +271,10 @@ PreviewReason = AdvantageSource
 
 
 def preview_attack_hit(
-    snapshot: CombatSnapshot, intent: CombatIntentPayload, plan: AttackPlan
+    snapshot: CombatSnapshot,
+    intent: CombatIntentPayload,
+    plan: AttackPlan,
+    sight_facts: tuple[CreatureSightFact, ...] = (),
 ) -> tuple[int, AdvantageMode, tuple[PreviewReason, ...], tuple[PreviewReason, ...]] | None:
     """Count successful kept d20 outcomes using the executable attack's pure helpers.
 
@@ -189,6 +305,7 @@ def preview_attack_hit(
         local_rng,
         lambda event: None,
         ordinary_speed,
+        sight_facts,
     )
     if ctx.passive_attack_bonus or ctx.passive_weapon_attack_bonus:
         return None
@@ -231,6 +348,7 @@ def execute_attack(
     *,
     loader: AssetLoader | None = None,
     before_hit: Callable[[AttackHitContext], None] | None = None,
+    sight_facts: tuple[CreatureSightFact, ...] = (),
 ) -> CombatComputationResult:
     """Compute attack costs and consequences while retaining the current turn.
 
@@ -296,6 +414,7 @@ def execute_attack(
         rng,
         computation.emit,
         computation.speed,
+        sight_facts,
         ac_bonus=ac_bonus,
         hit_reaction=react_to_hit
         if before_hit is not None or isinstance(computation, ShieldComputation)

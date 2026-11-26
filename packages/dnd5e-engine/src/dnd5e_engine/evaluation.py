@@ -7,7 +7,7 @@ from typing import TypedDict
 from dnd5e_srd_data.loader import AssetLoader
 
 from dnd5e_engine.activities.context import AttackHitContext
-from dnd5e_engine.evaluation_attack import HasteAttackResult, execute_attack
+from dnd5e_engine.evaluation_attack import HasteAttackResult, attack_sight_values, execute_attack
 from dnd5e_engine.evaluation_checks import evaluate_check
 from dnd5e_engine.evaluation_closure import evaluate_closure
 from dnd5e_engine.evaluation_contracts import (
@@ -113,6 +113,16 @@ def _opportunity_attack_rejection(
     return None
 
 
+def _attack_sight_rejection(request, plan, common):
+    """Refuse missing directional sight before attack payment or RNG restore."""
+    if attack_sight_values(request.state_snapshot, plan, request.creature_sight_facts) is None:
+        return _turn_result(
+            common,
+            _refuse("unsupported", "attack.sight", "attack requires exact creature sight facts"),
+        )
+    return None
+
+
 def _stage_coverage(status: str, facts: EventStageFacts | None = None) -> EventStageFacts | None:
     """Select complete or explicitly uncovered event-stage metadata for this result."""
     if status != "accepted":
@@ -184,7 +194,7 @@ async def evaluate(
     return await _evaluate(request, loader=loader)
 
 
-async def _evaluate(
+async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to this dispatcher
     request: RuleEvaluationRequest,
     *,
     loader: AssetLoader | None = None,
@@ -340,6 +350,8 @@ async def _evaluate(
             )
         if admission.plan is None:
             raise EvaluationInvariantError("accepted preflight lacks an attack plan")
+        if sight_rejection := _attack_sight_rejection(request, admission.plan, common):
+            return sight_rejection
         profile = admission.plan.effect_profile
         if profile == "haste" and request.schema_version != "engine-evaluation/30":
             return _turn_result(
@@ -348,7 +360,13 @@ async def _evaluate(
             )
         rng = request.rng_context.state.restore()
         computed = execute_attack(
-            snapshot, request.payload, admission.plan, rng, loader=assets, before_hit=before_hit
+            snapshot,
+            request.payload,
+            admission.plan,
+            rng,
+            loader=assets,
+            before_hit=before_hit,
+            sight_facts=request.creature_sight_facts,
         )
         after = computed.candidate_state
         if profile in {"held_target", "haste"} and any(

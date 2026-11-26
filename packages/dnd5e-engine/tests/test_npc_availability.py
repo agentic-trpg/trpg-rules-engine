@@ -36,6 +36,7 @@ from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityResult,
     query_action_availability,
 )
+from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
 from dnd5e_engine.evaluation_rng import RNGContext, RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
@@ -537,6 +538,16 @@ def test_canonical_bandit_explicit_attack_cost_turn_events_and_rng(action_id):
             "ruleset_binding": ruleset_binding(loader),
         }
     )
+    if action_id == "light-crossbow":
+        request = request.model_copy(
+            update={
+                "creature_sight_facts": (
+                    CreatureSightFact(
+                        need=CreatureSightNeed(observer_id=HERO, source_id=FOE), visible=True
+                    ),
+                )
+            }
+        )
     assert query_action_availability(query_for(request), loader=loader).status == "available"
     asyncio.run(orch.submit_player_intent(handle, FOE, request.payload))
     result = execute(request, loader)
@@ -635,6 +646,16 @@ def test_stateless_bandit_attack_checks_separate_hostile(adjacent, action_id):
     other.update(entity_id=nearby, name="Nearby hero", initiative=0)
     snapshot["character_states"].append(other)
     request = RuleEvaluationRequest.model_validate_json(json.dumps(wire))
+    if adjacent and action_id == "light-crossbow":
+        request = request.model_copy(
+            update={
+                "creature_sight_facts": (
+                    CreatureSightFact(
+                        need=CreatureSightNeed(observer_id=nearby, source_id=FOE), visible=True
+                    ),
+                )
+            }
+        )
     result = execute(request, loader)
     assert result.status == "accepted", result.error
     rolls = [e for e in result.proposed_events if isinstance(e, AttackRolled)]
@@ -646,3 +667,49 @@ def test_stateless_bandit_attack_checks_separate_hostile(adjacent, action_id):
         adjacent and action_id == "light-crossbow"
     )
     assert execute(request, loader) == result
+
+
+@pytest.mark.parametrize("visible", [False, None])
+def test_stateless_ranged_attack_distinguishes_hidden_and_missing_adjacent_sight(visible):
+    """A known hidden neighbor does not penalize; an unknown pair stops before RNG."""
+    request, _, _, _ = npc_case()
+    loader = BundledAssetLoader()
+    wire = request.model_dump(mode="json")
+    wire["payload"] = CombatIntentPayload(
+        intent_type="attack", source_id=FOE, stat_block_action_id="light-crossbow", target_id=HERO
+    ).model_dump(mode="json")
+    wire["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")
+    combat = wire["state_snapshot"]["combat_state"]
+    combat["monster_slug_by_entity"][FOE] = "bandit"
+    combat["actor_zone"].update({FOE: "0,0", HERO: "2,0", "char:nearby": "1,0"})
+    combat["party_ids"].append("char:nearby")
+    combat["initiative_ids"].append("char:nearby")
+    combat["movement_ledgers"]["char:nearby"] = deepcopy(combat["movement_ledgers"][HERO])
+    near = deepcopy(wire["state_snapshot"]["character_states"][0])
+    near.update(entity_id="char:nearby", name="Nearby hero", initiative=0)
+    wire["state_snapshot"]["character_states"].append(near)
+    request = RuleEvaluationRequest.model_validate_json(json.dumps(wire))
+    if visible is False:
+        request = request.model_copy(
+            update={
+                "creature_sight_facts": (
+                    CreatureSightFact(
+                        need=CreatureSightNeed(observer_id="char:nearby", source_id=FOE),
+                        visible=False,
+                    ),
+                )
+            }
+        )
+    result = execute(request, loader)
+    if visible is None:
+        assert result.status == "unsupported"
+        assert result.error.code == "attack.sight"
+        assert result.state_delta is None
+        assert result.rng_transition is None
+        assert result.proposed_events == ()
+    else:
+        assert result.status == "accepted", result.error
+        (roll,) = [event for event in result.proposed_events if isinstance(event, AttackRolled)]
+        assert roll.advantage == "normal"
+        assert "ranged_in_melee" not in roll.disadvantage_sources
+    assert query_action_availability(query_for(request), loader=loader).status == "available"

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import pytest
+from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from pydantic_core import to_json
 
 from dnd5e_engine import evaluation_attack
@@ -16,6 +17,7 @@ from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityRequest,
     query_action_availability,
 )
+from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
 from dnd5e_engine.evaluation_contracts import (
     CombatIntentPayload,
     PreflightChoice,
@@ -27,7 +29,12 @@ from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_
 from dnd5e_engine.evaluation_rng import RNGContext, RNGState
 from dnd5e_engine.evaluation_ruleset import RulesetBindingError, ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
-from dnd5e_engine.evaluation_state import CombatSnapshot, InventoryEntry, InventoryState
+from dnd5e_engine.evaluation_state import (
+    CombatSnapshot,
+    ConditionRecord,
+    InventoryEntry,
+    InventoryState,
+)
 from dnd5e_engine.events import AttackRolled
 from dnd5e_engine.specs import GridScene
 from dnd5e_engine.types.effects import ActiveEffect
@@ -61,6 +68,55 @@ def request_and_live(**kwargs):
 
 def execute(request, loader=None):
     return asyncio.run(evaluate(request, loader=loader or synthetic_loader()))
+
+
+@pytest.mark.parametrize("visible", [True, False, None])
+def test_fear_attack_requires_exact_directional_sight_before_roll(visible):
+    """An external fear source uses actor-to-source sight, including explicit false."""
+    request, _, _ = request_and_live()
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_weapon(WEAPON)],
+        conditions=[BundledAssetLoader().get_condition("frightened")],
+    )
+    request = request.model_copy(update={"ruleset_binding": ruleset_binding(loader)})
+    fear_source = "mon:0123456789ab"
+    actor = next(a for a in request.state_snapshot.character_states if a.entity_id == HERO)
+    actor.conditions.append(
+        ConditionRecord(
+            condition="frightened",
+            source_entity_id=fear_source,
+            scope="combat",
+            duration_rounds=None,
+            save_dc=None,
+            applied_round=0,
+            exhaustion_level=1,
+            source_effect_id=None,
+        )
+    )
+    request = RuleEvaluationRequest.model_validate_json(request.model_dump_json())
+    if visible is not None:
+        request = request.model_copy(
+            update={
+                "creature_sight_facts": (
+                    CreatureSightFact(
+                        need=CreatureSightNeed(observer_id=HERO, source_id=fear_source),
+                        visible=visible,
+                    ),
+                )
+            }
+        )
+    result = execute(request, loader)
+    if visible is None:
+        assert result.status == "unsupported"
+        assert result.error.code == "attack.sight"
+        assert result.state_delta is None
+        assert result.rng_transition is None
+        assert result.proposed_events == ()
+    else:
+        assert result.status == "accepted", result.error
+        (roll,) = [event for event in result.proposed_events if isinstance(event, AttackRolled)]
+        assert roll.advantage == ("disadvantage" if visible else "normal")
+        assert ("attacker:Frightened" in roll.disadvantage_sources) is visible
 
 
 @pytest.mark.parametrize(
@@ -281,7 +337,7 @@ def pass_after_attack(request, result, snapshot, loader=None):
         snapshot,
         command_id=f"{request.command_id}:pass",
         payload=CombatIntentPayload(intent_type="pass"),
-    )
+    ).model_copy(update={"creature_sight_facts": ()})
     passed = execute(command, loader)
     assert passed.status == "accepted", passed.error
     declaration, *events = passed.proposed_events

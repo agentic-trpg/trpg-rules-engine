@@ -16,9 +16,13 @@ class ActiveCondition(BaseModel):
     """
 
     condition: str  # Condition.value (e.g. "poisoned")
+    # Accept engine runtime IDs and the host's lowercase dotted actor IDs.
     source_entity_id: Annotated[
         str,
-        Field(pattern=r"^[a-z]+:[a-f0-9]{12}$|^implied:[a-z]+$"),
+        Field(
+            max_length=128,
+            pattern=r"^(?:[a-z]+:[a-f0-9]{12}|implied:[a-z]+|[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+)$",
+        ),
     ]
     scope: ConditionScope
     duration_rounds: int | None = None

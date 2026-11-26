@@ -722,23 +722,35 @@ class RuleEvaluationRequest(EvaluationModel):
         return self
 
     def _validate_creature_sight_facts(self) -> None:
-        """Bound supplied relationships to the exact roller and its condition count."""
+        """Bind supplied relationships to the check roller or attack roster."""
         if not self.creature_sight_facts:
             return
-        if self.operation_kind != "rules.check" or not isinstance(
+        check = self.operation_kind == "rules.check" and isinstance(
             self.state_snapshot, NonCombatSnapshot
-        ):
-            raise ValueError("creature sight facts require a noncombat check")
+        )
+        attack = (
+            self.operation_kind == "combat.intent"
+            and isinstance(self.state_snapshot, CombatSnapshot)
+            and self.payload.intent_type == "attack"
+        )
+        if not (check or attack):
+            raise ValueError("creature sight facts require a check or attack")
         roller = next(
             (a for a in self.state_snapshot.character_states if a.entity_id == self.actor_id), None
         )
-        if roller is None or len(self.creature_sight_facts) > len(roller.conditions):
-            raise ValueError("creature sight facts exceed this check's condition dependencies")
-        needs = {fact.need for fact in self.creature_sight_facts}
-        if len(needs) != len(self.creature_sight_facts) or any(
-            need.observer_id != self.actor_id for need in needs
+        if roller is None or len(self.creature_sight_facts) > (
+            len(roller.conditions)
+            if check
+            else len(self.state_snapshot.character_states) + len(roller.conditions)
         ):
-            raise ValueError("creature sight facts must name unique sources for the exact roller")
+            raise ValueError("creature sight facts exceed this roll's dependencies")
+        needs = {fact.need for fact in self.creature_sight_facts}
+        roster = {actor.entity_id for actor in self.state_snapshot.character_states}
+        if len(needs) != len(self.creature_sight_facts) or any(
+            need.observer_id != self.actor_id if check else (need.observer_id not in roster)
+            for need in needs
+        ):
+            raise ValueError("creature sight facts must name unique relevant pairs")
 
     def _validate_cast_facts(self) -> None:
         """Bind the extra cast facts to their supported operation and selection."""

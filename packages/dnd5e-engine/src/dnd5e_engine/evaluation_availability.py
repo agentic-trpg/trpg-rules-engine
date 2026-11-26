@@ -10,8 +10,15 @@ from typing import Annotated, Any, Literal, Self
 from dnd5e_srd_data.loader import AssetLoader
 from pydantic import Field, model_serializer, model_validator
 
-from dnd5e_engine.evaluation_attack import PreviewDiceDrawError, PreviewReason, preview_attack_hit
+from dnd5e_engine.evaluation_attack import (
+    PreviewDiceDrawError,
+    PreviewReason,
+    attack_sight_needs,
+    attack_sight_values,
+    preview_attack_hit,
+)
 from dnd5e_engine.evaluation_base import EvaluationModel
+from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleError
 from dnd5e_engine.evaluation_equipment_dependencies import snapshot_equipment_kind_failure
 from dnd5e_engine.evaluation_opportunity import ordinary_attack_opportunity_failure
@@ -41,6 +48,9 @@ class ActionAvailabilityRequest(EvaluationModel):
     state_snapshot: CombatSnapshot
     ruleset_binding: RulesetBinding
     include_hit_preview: bool = False
+    creature_sight_facts: tuple[CreatureSightFact, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     # Pydantic uses the model's field schema when this wrapper has no return annotation.
     @model_serializer(mode="wrap")
@@ -51,6 +61,7 @@ class ActionAvailabilityRequest(EvaluationModel):
         value = handler(self)
         if self.schema_version != "engine-availability/17":
             value.pop("include_hit_preview", None)
+            value.pop("creature_sight_facts", None)
         return value
 
     @model_validator(mode="after")
@@ -69,6 +80,13 @@ class ActionAvailabilityRequest(EvaluationModel):
         }
         if self.state_snapshot.snapshot_schema_version != version_pairs[self.schema_version]:
             raise ValueError("availability and snapshot versions differ")
+        if self.creature_sight_facts and (
+            self.schema_version != "engine-availability/17"
+            or self.payload.intent_type != "attack"
+            or len({fact.need for fact in self.creature_sight_facts})
+            != len(self.creature_sight_facts)
+        ):
+            raise ValueError("availability sight facts require unique attack pairs")
         return self
 
 
@@ -128,6 +146,31 @@ class AttackHitPreview(EvaluationModel):
         return self
 
 
+def availability_attack_fact_needs(
+    request: ActionAvailabilityRequest, loader: AssetLoader
+) -> tuple[CreatureSightNeed, ...]:
+    """Declare exact sight only for an admitted authorized-preview candidate."""
+    verify_ruleset(request.ruleset_binding, loader)
+    if not request.include_hit_preview or request.payload.intent_type != "attack":
+        return ()
+    with scoped_lib_loader(loader):
+        admission = prepare_attack(
+            request.state_snapshot,
+            request.actor_id,
+            request.payload,
+            loader,
+            common_weapons=True,
+        )
+    if admission.status != "accepted" or admission.plan is None:
+        return ()
+    supplied = {fact.need for fact in request.creature_sight_facts}
+    return tuple(
+        need
+        for need in attack_sight_needs(request.state_snapshot, admission.plan)
+        if need not in supplied
+    )
+
+
 def query_action_availability(
     request: ActionAvailabilityRequest, *, loader: AssetLoader | None = None
 ) -> ActionAvailabilityResult:
@@ -185,11 +228,22 @@ def query_action_availability(
             )
     preview = None
     if request.schema_version == "engine-availability/17":
-        if request.include_hit_preview and status == "available" and admission.plan is not None:
+        if (
+            request.include_hit_preview
+            and status == "available"
+            and admission.plan is not None
+            and attack_sight_values(
+                request.state_snapshot, admission.plan, request.creature_sight_facts
+            )
+            is not None
+        ):
             try:
                 with scoped_lib_loader(assets):
                     computed = preview_attack_hit(
-                        request.state_snapshot, request.payload, admission.plan
+                        request.state_snapshot,
+                        request.payload,
+                        admission.plan,
+                        request.creature_sight_facts,
                     )
             except PreviewDiceDrawError:
                 computed = None

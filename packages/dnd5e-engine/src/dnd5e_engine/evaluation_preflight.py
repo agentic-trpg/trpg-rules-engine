@@ -670,6 +670,7 @@ def _attack_dependencies(
                 for pending in snapshot.combat_state.pending_reactions
             ),
             reviewed_sap=True,
+            reviewed_fear_attack=True,
             allow_difficult_terrain=True,
             reviewed_world_effects=reviewed_world_effects,
             reviewed_region_conditions=reviewed_regions,

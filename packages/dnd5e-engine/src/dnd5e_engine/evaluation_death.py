@@ -64,12 +64,29 @@ def reviewed_terminal_unconscious(actor: CharacterStateV2, dead_ids: set[str]) -
 
 
 def turn_lifecycle_support_failure(
-    snapshot: CombatSnapshot, *, reviewed_region_conditions: bool = False
+    snapshot: CombatSnapshot,
+    *,
+    reviewed_region_conditions: bool = False,
+    reviewed_fear_actor_id: str | None = None,
 ) -> str | None:
-    """Admit implied life conditions and optional already-verified fixed region Poisoned."""
+    """Admit implied life conditions and narrowly reviewed attack fear on its actor.
+
+    The optional fear identity only applies to this ordinary attack. It cannot
+    introduce expiry, save hooks or effect lineage into turn processing.
+    """
     for actor in snapshot.character_states:
         for condition in actor.conditions:
             if reviewed_region_conditions and is_fixed_combat_poisoned_condition(condition):
+                continue
+            if (
+                actor.entity_id == reviewed_fear_actor_id
+                and condition.condition == "frightened"
+                and condition.scope == "combat"
+                and condition.duration_rounds is None
+                and condition.save_dc is None
+                and condition.source_effect_id is None
+                and not condition.source_entity_id.startswith("implied:")
+            ):
                 continue
             if condition.condition not in {
                 "unconscious",

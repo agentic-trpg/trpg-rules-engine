@@ -19,10 +19,18 @@ from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import RulesetBindingError
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
 from dnd5e_engine.evaluation_state import CombatSnapshot, ConditionRecord, InventoryState
-from dnd5e_engine.events import CombatEnded, RoundEnded
+from dnd5e_engine.evaluation_turn import evaluate_closing_turn
+from dnd5e_engine.events import (
+    CombatEnded,
+    EffectExpired,
+    RoundEnded,
+    SaveRolled,
+    TurnEnded,
+    TurnPhase,
+)
 from dnd5e_engine.outcome import DeathRecord, LootDrop
 from dnd5e_engine.specs import GridScene
-from tests.evaluation_support import FOE, HERO
+from tests.evaluation_support import FOE, HERO, synthetic_loader
 from tests.test_stateless_attack import execute, request_and_live
 
 
@@ -184,6 +192,119 @@ def test_closure_ends_current_round_before_living_opponent_gets_a_turn():
     assert committed.combat_state.turn_serial == 13
     assert committed.combat_state.current_turn_index == 0
     assert not result.rng_transition.state_changed
+
+
+def test_closing_turn_settles_current_actor_and_cannot_repeat(monkeypatch):
+    """The internal phase shared with Pass advances no initiative and consumes no RNG."""
+    request, _, _ = request_and_live()
+    before = deepcopy(request)
+    state = request.state_snapshot.combat_state
+    current_actor = state.initiative_ids[state.current_turn_index]
+
+    def settle(snapshot):
+        return evaluate_closing_turn(
+            snapshot,
+            schema_version=request.schema_version,
+            rng_context=request.rng_context,
+            loader=synthetic_loader(),
+        )
+
+    settled = settle(request.state_snapshot)
+    assert settled.evaluation["status"] == "accepted", settled.evaluation["error"]
+    assert settled.evaluation["proposed_events"] == (
+        TurnPhase(actor_id=current_actor, phase="turn_end", round_number=state.round_number),
+        TurnEnded(actor_id=current_actor),
+    )
+    (turn,) = settled.evaluation["state_delta"].operations
+    assert isinstance(turn, delta.TurnUpdate)
+    assert turn.value == turn.expected.model_copy(
+        update={"last_ended_turn": (state.round_number, current_actor)}
+    )
+    assert not settled.evaluation["rng_transition"].state_changed
+    assert request == before
+
+    monkeypatch.setattr(RNGState, "restore", lambda self: pytest.fail("settled turn drew RNG"))
+    again = settle(settled.candidate_state)
+    assert again.evaluation["status"] == "accepted"
+    assert again.evaluation["state_delta"].operations == ()
+    assert again.evaluation["proposed_events"] == ()
+    assert again.candidate_state == settled.candidate_state
+    assert not again.evaluation["rng_transition"].state_changed
+
+
+def test_closing_turn_consumes_only_its_own_bound_turn_end():
+    """Use the true closing boundary to settle an elapsed effect before the outcome."""
+    from tests.test_stateless_elapsed_duration_clock import _duration_ruleset, with_longstrider
+    from tests.test_stateless_spell_speed_effect import cast_request
+
+    request = cast_request()
+    ruleset = _duration_ruleset("source", "turn_end")
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    actor_id = state.initiative_ids[state.current_turn_index]
+    assert actor_id == HERO
+    snapshot, matching = with_longstrider(snapshot, ruleset, source=HERO, target=HERO)
+    snapshot, later = with_longstrider(snapshot, ruleset, source=FOE, target=HERO)
+
+    settled = evaluate_closing_turn(
+        snapshot,
+        schema_version=request.schema_version,
+        rng_context=request.rng_context,
+        loader=ruleset,
+    )
+
+    assert settled.evaluation["status"] == "accepted", settled.evaluation["error"]
+    phase, expired, end = settled.evaluation["proposed_events"]
+    assert phase == TurnPhase(actor_id=HERO, phase="turn_end", round_number=state.round_number)
+    assert isinstance(expired, EffectExpired)
+    assert (expired.target_id, expired.effect_id, expired.origin) == matching.identity
+    assert end == TurnEnded(actor_id=HERO)
+    (clock_update,) = [
+        operation
+        for operation in settled.evaluation["state_delta"].operations
+        if isinstance(operation, delta.CombatDurationClockUpdate)
+    ]
+    assert clock_update.expected == matching
+    assert clock_update.value is None
+    assert settled.candidate_state.duration_clocks == (later,)
+    assert settled.candidate_state.combat_state == state.model_copy(
+        update={"last_ended_turn": (state.round_number, HERO)}
+    )
+
+
+def test_closing_turn_uses_the_ordered_end_saves_and_returns_their_rng():
+    """The same TurnEnd resolver supplies the candidate for a configured close decision."""
+    from tests.test_stateless_hold_poison_turn import paired_case
+
+    request, loader = paired_case(poison_first=True)
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    settled = evaluate_closing_turn(
+        snapshot,
+        schema_version=request.schema_version,
+        rng_context=request.rng_context,
+        loader=loader,
+    )
+
+    assert settled.evaluation["status"] == "accepted", settled.evaluation["error"]
+    events = settled.evaluation["proposed_events"]
+    assert events[0] == TurnPhase(
+        actor_id=request.actor_id, phase="turn_end", round_number=state.round_number
+    )
+    assert [event.ability for event in events if isinstance(event, SaveRolled)] == ["con", "wis"]
+    assert events[-1] == TurnEnded(actor_id=request.actor_id)
+    assert [
+        op.identity
+        for op in settled.evaluation["state_delta"].operations
+        if isinstance(op, delta.EffectLifecycleUpdate)
+    ] == [(effect.target_id, effect.id, effect.origin) for effect in snapshot.effect_states]
+    assert settled.evaluation["rng_transition"].state_changed
+    settled.evaluation["rng_transition"].verify_input(request.rng_context)
+    after = settled.candidate_state.combat_state
+    assert after.current_turn_index == state.current_turn_index
+    assert after.round_number == state.round_number
+    assert after.turn_serial == state.turn_serial
+    assert after.last_ended_turn == (state.round_number, request.actor_id)
 
 
 def test_nonterminal_and_alien_actor_rejected_without_rng(monkeypatch):

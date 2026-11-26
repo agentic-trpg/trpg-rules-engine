@@ -26,6 +26,7 @@ from dnd5e_engine.activities.conjuration import StatBlockMagnitudes, TransformSo
 from dnd5e_engine.effect_lifecycle import OngoingEffectLifecycle
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_casting import CastingState, CastingStateV20
+from dnd5e_engine.evaluation_duration_clock import CombatDurationClock
 from dnd5e_engine.evaluation_effects import (
     EffectLifecycleApplicationState,
     EffectLifecycleSpecState,
@@ -738,6 +739,9 @@ class CombatSnapshot(SnapshotBase):
 
     snapshot_kind: Literal["combat"]
     combat_state: CombatState
+    duration_clocks: tuple[CombatDurationClock, ...] = Field(
+        default=(), exclude_if=lambda clocks: not clocks
+    )
 
     @model_validator(mode="after")
     def dependency_closure(self) -> Self:
@@ -758,6 +762,13 @@ class CombatSnapshot(SnapshotBase):
             raise ValueError("stat-block binding references an absent actor")
         if not state.encounter_ids <= set(state.xp_value_by_entity) <= ids:
             raise ValueError("snapshot Host XP closure is incomplete")
+        if self.duration_clocks:
+            effect_ids = {
+                (effect.target_id, effect.id, effect.origin) for effect in self.effect_states
+            }
+            clock_ids = {clock.identity for clock in self.duration_clocks}
+            if len(clock_ids) != len(self.duration_clocks) or not clock_ids <= effect_ids:
+                raise ValueError("combat duration requires one clock per matching active effect")
         for transform in state.transforms.values():
             if any(field not in CharacterState.model_fields for field in transform.replaced_fields):
                 raise ValueError("unknown transformed actor field")

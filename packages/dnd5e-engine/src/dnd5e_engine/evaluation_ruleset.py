@@ -265,6 +265,9 @@ def _admit_spell_turn_clocks(
     for spell_id in clocks:
         if spell_id not in durations or durations[spell_id] == "until_long_rest":
             raise RulesetBindingError(f"turn clock requires a covered finite elapsed {spell_id}")
+        # COMBAT-CLOCK-T1: the adopted combat boundary currently handles elapsed speed effects.
+        if spell_id != "longstrider":
+            raise RulesetBindingError(f"turn clock has no combat boundary adapter for {spell_id}")
     return MappingProxyType(dict(clocks))
 
 

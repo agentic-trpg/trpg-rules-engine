@@ -20,12 +20,14 @@ from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import RulesetBindingError, ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot, capture_evaluation_snapshot
 from dnd5e_engine.evaluation_state import CombatSnapshot, InventoryEntry, InventoryState
+from dnd5e_engine.events import IntentSubmitted
 from dnd5e_engine.rules.character import proficiency_grants
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO, WEAPON
 from tests.repeat_save_parity import expected_repeat_save_events
 from tests.test_stateless_attack import apply_delta, execute, pass_after_attack
 from tests.test_stateless_attack_concentration import ATTACKER, attack_concentration_case
+from tests.test_stateless_effect_lifecycle import with_round_ends
 from tests.test_stateless_hold_turn import isolated
 from tests.test_stateless_spell_feature import apply_healing
 
@@ -324,6 +326,21 @@ def step(request, handle, live, loader, monkeypatch, intent=None):
     before = deepcopy(request)
     offset = len(live.event_log)
     asyncio.run(orch.submit_player_intent(handle, request.actor_id, request.payload))
+    legacy_events = live.event_log[offset:]
+    # Legacy requires an explicit Pass for each entrant held by the spell.
+    for _ in live.initiative:
+        entrant = live.initiative[live.current_turn_index]
+        if not any(condition.condition == "paralyzed" for condition in entrant.conditions):
+            break
+        offset = len(live.event_log)
+        asyncio.run(
+            orch.submit_player_intent(
+                handle, entrant.entity_id, CombatIntentPayload(intent_type="pass")
+            )
+        )
+        declaration, *events = live.event_log[offset:]
+        assert declaration == IntentSubmitted(actor_id=entrant.entity_id, intent_type="pass")
+        legacy_events.extend(events)
     with monkeypatch.context() as scoped:
         isolated(scoped)
         for name in (
@@ -350,8 +367,8 @@ def step(request, handle, live, loader, monkeypatch, intent=None):
             transition = passed.rng_transition
     expected = capture_evaluation_snapshot(live, after, GridScene(width=3, height=3))
     assert after == expected
-    assert events == expected_repeat_save_events(
-        live.event_log[offset:], ability_modifier=0, proficiency=0
+    assert events == with_round_ends(
+        expected_repeat_save_events(legacy_events, ability_modifier=0, proficiency=0)
     )
     assert transition.next_state == RNGState.capture(live.rng)
     assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
@@ -370,48 +387,60 @@ def step(request, handle, live, loader, monkeypatch, intent=None):
 def test_initial_real_cast_save_graph_and_cost_full_legacy_parity(pc, multi, seed, monkeypatch):
     request, handle, live, loader = cast_case(seed=seed, multi=multi, pc=pc)
     after, result = step(request, handle, live, loader, monkeypatch)
+    cast = apply_cast(request.state_snapshot, result)
     saves = [e for e in result.proposed_events if e.type == "save_rolled"]
     rng = Random(seed)
+    assert [e.target_id for e in saves] == ([HERO, ATTACKER] if multi else [HERO])
     assert [e.natural for e in saves] == [rng.randint(1, 20) for _ in saves]
+    assert result.rng_transition.next_state == RNGState.capture(rng)
     assert [e.dc for e in saves] == [15] * len(saves)
     assert [e.modifier for e in saves] == [0] * len(saves)
     assert all(e.succeeded == (e.natural >= 15) for e in saves)
     failures = [e.target_id for e in saves if not e.succeeded]
     if failures:
-        assert [e.target_id for e in after.state_snapshot.effect_states] == failures
-        assert all(e.statuses == {"paralyzed"} for e in after.state_snapshot.effect_states)
+        assert [e.target_id for e in cast.effect_states] == failures
+        assert all(e.statuses == {"paralyzed"} for e in cast.effect_states)
     else:
-        assert len(after.state_snapshot.effect_states) == 1
-        assert after.state_snapshot.effect_states[0].flags == {
+        assert len(cast.effect_states) == 1
+        assert cast.effect_states[0].flags == {
             "concentration": True,
             "concentration_anchor": True,
         }
-        assert not after.state_snapshot.combat_state.effect_lifecycles
-    assert after.state_snapshot.combat_state.concentration_rounds_remaining == {FOE: 9}
-    caster = next(a for a in after.state_snapshot.character_states if a.entity_id == FOE)
+        assert not cast.combat_state.effect_lifecycles
+    assert cast.combat_state.concentration_rounds_remaining == {FOE: 10}
+    caster = next(a for a in cast.character_states if a.entity_id == FOE)
     assert caster.spell_slots[3 if multi else 2] == (1 if multi else 2)
     assert caster.action_available is False
+    assert cast.inventory_state == request.state_snapshot.inventory_state
+    assert cast.casting_state == request.state_snapshot.casting_state
     assert after.state_snapshot.inventory_state == request.state_snapshot.inventory_state
     assert after.state_snapshot.casting_state == request.state_snapshot.casting_state
 
 
-@pytest.mark.parametrize("seed,multi", [(0, True), (6, True), (5, False), (31, False)])
+@pytest.mark.parametrize("seed,multi", [(0, True), (4, True), (6, True), (5, False), (31, False)])
 def test_cast_into_existing_lifecycle_cleanup_and_later_attack(seed, multi, monkeypatch):
     request, handle, live, loader = cast_case(seed=seed, multi=multi)
     request, _ = step(request, handle, live, loader, monkeypatch)
     partial = False
     for _ in range(32):
         count = len(request.state_snapshot.effect_states)
-        request, _ = step(
+        request, result = step(
             request, handle, live, loader, monkeypatch, CombatIntentPayload(intent_type="pass")
         )
         partial |= 0 < len(request.state_snapshot.effect_states) < count
         if not request.state_snapshot.effect_states:
+            if seed == 0 and multi:
+                assert count == 2
+                assert [
+                    (e.target_id, e.natural, e.succeeded)
+                    for e in result.proposed_events
+                    if e.type == "save_rolled"
+                ] == [(ATTACKER, 17, True), (HERO, 16, True)]
             break
     assert not request.state_snapshot.effect_states
     assert not request.state_snapshot.combat_state.concentration_chain
     assert all(not a.conditions for a in request.state_snapshot.character_states)
-    if seed == 0 and multi:
+    if seed == 4 and multi:
         assert partial
     while (
         request.state_snapshot.combat_state.initiative_ids[
@@ -439,6 +468,8 @@ def test_condition_immunity_pays_slot_creates_only_anchor(monkeypatch):
     assert next(e for e in result.proposed_events if e.type == "save_rolled").succeeded is False
     assert not any(e.type == "condition_applied" for e in result.proposed_events)
     assert after.state_snapshot.effect_states[0].id == "effect:hold-person"
+    caster = next(a for a in after.state_snapshot.character_states if a.entity_id == FOE)
+    assert caster.spell_slots[2] == 2
 
 
 @pytest.mark.parametrize("seed", [1, 5, 6])

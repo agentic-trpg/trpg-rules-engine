@@ -1,7 +1,8 @@
-"""Admit and compute a canonical spell-hit speed effect in fixed combat input."""
+"""Admit and settle native and converted speed effects in fixed combat input."""
 
 import random
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from dnd5e_srd_data.loader import AssetLoader
@@ -10,12 +11,19 @@ from dnd5e_srd_data.schema.lifecycle import EffectLifecycleSpec
 from dnd5e_srd_data.schema.spell import Spell
 
 from dnd5e_engine.activities.effects import bind_effect_lifecycle, passive_effect_to_active_effect
+from dnd5e_engine.effect_lifecycle import EffectIdentity
 from dnd5e_engine.evaluation_computation import CombatComputation
-from dnd5e_engine.evaluation_delta import CombatEffectCreate, EffectLifecycleUpdate, StateDelta
+from dnd5e_engine.evaluation_delta import (
+    CombatDurationClockUpdate,
+    CombatEffectCreate,
+    EffectLifecycleUpdate,
+    StateDelta,
+)
+from dnd5e_engine.evaluation_duration_clock import convert_elapsed_duration
 from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_haste_delta import application_clock
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
-from dnd5e_engine.evaluation_ruleset import get_default_ruleset
+from dnd5e_engine.evaluation_ruleset import FrozenRuleset, TurnClockPhase, get_default_ruleset
 from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot, ConditionLink
 from dnd5e_engine.events import (
     AttackRolled,
@@ -24,6 +32,7 @@ from dnd5e_engine.events import (
     EffectApplied,
     EffectExpired,
     TurnEnded,
+    TurnPhase,
 )
 from dnd5e_engine.movement import MovementMode, SpeedModifier, project_speeds, speed_for_mode
 from dnd5e_engine.rules.conditions import active_condition_names, exhaustion_level_of
@@ -198,7 +207,7 @@ def speed_with_effects(
 
 def _speed_with_reductions(
     actor: CharacterStateV2 | Combatant,
-    effects: Sequence[EffectState],
+    effects: Iterable[EffectState],
     mode: MovementMode,
     walk_bonus: int,
 ) -> int:
@@ -226,22 +235,28 @@ def _speed_with_reductions(
 
 
 def speed_effect_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
-    """Check the one combat speed rider, any elapsed walk modifier, and its target budget."""
+    """Admit the native attack rider and any independently bound elapsed speed clock."""
     state = snapshot.combat_state
+    has_native = has_speed_effects(snapshot)
+    expected_native_count = int(has_native)
     if (
         snapshot.snapshot_schema_version != "engine-snapshot/20"
-        or len(state.effect_lifecycles) != 1
-        or len(state.conditions_by_effect) != 1
+        or len(state.effect_lifecycles) != expected_native_count
+        or len(state.conditions_by_effect) != expected_native_count
         or state.concentration_chain
         or state.concentration_rounds_remaining
         or state.pending_reactions
         or state.active_reaction_responses
         or state.reaction_effects_pending_expiry
     ):
-        return "one reviewed speed effect requires a plain /20 combat graph"
+        return "reviewed speed effects require a plain /20 combat graph"
     combat_effects = tuple(effect for effect in snapshot.effect_states if effect.lifecycle)
-    if len(combat_effects) != 1:
-        return "speed effect requires exactly one attack rider"
+    if len(combat_effects) != expected_native_count:
+        return "speed effects admit at most one reviewed attack rider"
+    if snapshot.duration_clocks and (failure := _converted_speed_failure(snapshot, loader)):
+        return failure
+    if not has_native:
+        return None
     (effect,) = combat_effects
     app = effect.lifecycle
     if app is None or not is_bound_attack_speed_effect(effect, loader):
@@ -287,10 +302,12 @@ def speed_effect_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) 
         return "speed effect serial contradicts the reachable initiative slots"
     target = next(a for a in snapshot.character_states if a.entity_id == effect.target_id)
     ledger = state.movement_ledgers[effect.target_id]
-    if failure := _speed_world_effect_failure(
-        tuple(other for other in snapshot.effect_states if other.lifecycle is None),
-        effect.target_id,
-        ledger.active_mode,
+    if not snapshot.duration_clocks and (
+        failure := _speed_world_effect_failure(
+            tuple(other for other in snapshot.effect_states if other.lifecycle is None),
+            effect.target_id,
+            ledger.active_mode,
+        )
     ):
         return failure
     if target.movement_remaining != ledger.remaining(
@@ -300,11 +317,70 @@ def speed_effect_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) 
     return None
 
 
+def _converted_speed_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
+    """Check each supplied clock against its exact elapsed Longstrider and bound boundary."""
+    from dnd5e_engine.evaluation_timed_spells import is_reviewed_longstrider_application
+    from dnd5e_engine.evaluation_world_effect import verify_bound_world_spell_duration
+    from dnd5e_engine.evaluation_world_spell_modifiers import world_spell_combat_modifiers
+
+    if type(loader) is not FrozenRuleset:
+        return "converted speed requires the exact frozen ruleset"
+    state = snapshot.combat_state
+    elapsed = tuple(effect for effect in snapshot.effect_states if effect.lifecycle is None)
+    elapsed_by_identity = {
+        (effect.target_id, effect.id, effect.origin): effect for effect in elapsed
+    }
+    affected = {effect.target_id for effect in elapsed}
+    if not affected <= state.movement_ledgers.keys():
+        return "elapsed walk modifiers require target movement ledgers"
+    try:
+        modifiers = world_spell_combat_modifiers(elapsed, walking_only=True)
+        native = tuple(effect for effect in snapshot.effect_states if effect.lifecycle is not None)
+        for clock in snapshot.duration_clocks:
+            effect = elapsed_by_identity.get(clock.identity)
+            if effect is None or not is_reviewed_longstrider_application(effect):
+                return "converted speed requires an exact reviewed Longstrider application"
+            spell_id = "longstrider"
+            verify_bound_world_spell_duration(effect, loader.get_spell(spell_id), loader)
+            maximum_seconds = effect.duration.seconds
+            if maximum_seconds is None:
+                return "converted speed requires finite elapsed seconds"
+            expected = convert_elapsed_duration(
+                loader,
+                spell_id=spell_id,
+                identity=clock.identity,
+                source_actor_id=effect.origin.removeprefix("cast:longstrider:"),
+                remaining_seconds=maximum_seconds,
+            )
+            if (
+                expected is None
+                or clock.anchor_actor_id != expected.anchor_actor_id
+                or clock.phase != expected.phase
+                or clock.remaining_rounds > expected.remaining_rounds
+                or (
+                    clock.last_consumed_turn_serial is not None
+                    and clock.last_consumed_turn_serial > state.turn_serial
+                )
+            ):
+                return "converted speed disagrees with the bound elapsed duration or boundary"
+        for actor in snapshot.character_states:
+            if actor.entity_id in affected:
+                ledger = state.movement_ledgers[actor.entity_id]
+                walk, _ = modifiers.get(actor.entity_id, (0, None))
+                speed = _speed_with_reductions(actor, native, ledger.active_mode, walk)
+                if actor.movement_remaining != ledger.remaining(speed):
+                    return "converted speed disagrees with the target movement budget"
+    except ValueError as error:
+        return str(error)
+    return None
+
+
 def without_speed_effect(snapshot: CombatSnapshot) -> CombatSnapshot:
     """Expose ordinary dependencies after independently admitting the speed modifiers."""
     return snapshot.model_copy(
         update={
             "effect_states": (),
+            "duration_clocks": (),
             "combat_state": snapshot.combat_state.model_copy(
                 update={"effect_lifecycles": (), "conditions_by_effect": ()}
             ),
@@ -313,31 +389,41 @@ def without_speed_effect(snapshot: CombatSnapshot) -> CombatSnapshot:
 
 
 class SpeedEffectComputation(CombatComputation):
-    """Retain elapsed speed modifiers and fold one turn-bound hit rider."""
+    """Keep active speed effects in authority order across one combat evaluation."""
 
     def __init__(self, snapshot: CombatSnapshot, rng: random.Random) -> None:
         """Keep the active effect local to this evaluation."""
         super().__init__(snapshot, rng)
-        self.effects = snapshot.effect_states
+        self.effects = {
+            (effect.target_id, effect.id, effect.origin): effect
+            for effect in snapshot.effect_states
+        }
+        self.duration_clocks = {clock.identity: clock for clock in snapshot.duration_clocks}
         from dnd5e_engine.evaluation_world_spell_modifiers import world_spell_combat_modifiers
 
-        elapsed = (effect for effect in self.effects if effect.lifecycle is None)
+        elapsed = tuple(effect for effect in self.effects.values() if effect.lifecycle is None)
         self.walk_bonuses = {
             target: walk
             for target, (walk, _) in world_spell_combat_modifiers(
                 elapsed, walking_only=True
             ).items()
         }
+        self.longstrider_counts = Counter(
+            effect.target_id for effect in elapsed if effect.id == "effect:longstrider"
+        )
 
     def emit(self, event: CombatEvent) -> None:
-        """Capture the resolver's hit effect with the applying turn's clock."""
+        """Capture native applications and settle eligible effects at actual TurnEnd."""
         super().emit(event)
-        if isinstance(event, EffectApplied):
+        if isinstance(event, TurnPhase) and event.phase == "turn_end":
+            assert event.actor_id is not None
+            self._settle_speed_boundary(event.actor_id, "turn_end")
+        elif isinstance(event, EffectApplied):
             if self.state.effect_lifecycles:
                 raise EvaluationInvariantError("speed computation cannot create a second effect")
             effect = effect_state(event.effect)
             record = application_clock(effect, self.state.turn_serial, self.state.round_number)
-            self.effects = (*self.effects, effect)
+            self.effects[record.identity] = effect
             self.state = self.state.model_copy(
                 update={
                     "effect_lifecycles": (record,),
@@ -349,44 +435,129 @@ class SpeedEffectComputation(CombatComputation):
     def speed(self, actor: Combatant, mode: MovementMode = "walk") -> int:
         """Project speed against the currently active candidate effects."""
         return _speed_with_reductions(
-            actor, self.effects, mode, self.walk_bonuses.get(actor.entity_id, 0)
+            actor,
+            (self.effects[record.identity] for record in self.state.effect_lifecycles),
+            mode,
+            self.walk_bonuses.get(actor.entity_id, 0),
         )
 
     def on_turn_start(self, actor_id: str) -> EffectExpired | None:
-        """Expire the effect when due and return its event for the start phase."""
-        if not self.state.effect_lifecycles:
-            return None
-        (record,) = self.state.effect_lifecycles
-        if not record.state.expires_at(
-            actor_id, "start", self.state.turn_serial, self.state.round_number
-        ):
-            return None
-        target_id, effect_id, origin = record.identity
-        self.effects = tuple(
-            effect
-            for effect in self.effects
-            if (effect.target_id, effect.id, effect.origin) != record.identity
-        )
-        self.state = self.state.model_copy(
-            update={"effect_lifecycles": (), "conditions_by_effect": ()}
-        )
+        """Settle start effects after entry life facts, before fresh budgets."""
+        self._settle_speed_boundary(actor_id, "turn_start")
+        return None
+
+    def _settle_speed_boundary(self, actor_id: str, phase: TurnClockPhase) -> None:
+        """Visit active passives in list order, settling each against the current candidate."""
+        if phase == "turn_end" and not self.duration_clocks:
+            return
+        native = {record.identity: record for record in self.state.effect_lifecycles}
+        for identity in tuple(self.effects):
+            if identity not in self.effects:
+                continue
+            clock = self.duration_clocks.get(identity)
+            if clock is not None:
+                remaining = clock.consume(
+                    actor_id=actor_id, phase=phase, turn_serial=self.state.turn_serial
+                )
+                if remaining is None:
+                    del self.duration_clocks[identity]
+                    self._expire_speed_effect(identity)
+                elif remaining is not clock:
+                    self.duration_clocks[identity] = remaining
+            elif (
+                phase == "turn_start"
+                and (record := native.get(identity)) is not None
+                and record.state.expires_at(
+                    actor_id, "start", self.state.turn_serial, self.state.round_number
+                )
+            ):
+                self.state = self.state.model_copy(
+                    update={"effect_lifecycles": (), "conditions_by_effect": ()}
+                )
+                self._expire_speed_effect(identity)
+
+    def _expire_speed_effect(self, identity: EffectIdentity) -> None:
+        """Remove an exact application and refresh movement before later consequences."""
+        target_id, effect_id, origin = identity
+        del self.effects[identity]
+        if effect_id == "effect:longstrider":
+            self.longstrider_counts[target_id] -= 1
+            if self.longstrider_counts[target_id] == 0:
+                self.walk_bonuses.pop(target_id, None)
         self.refresh_movement_remaining(target_id)
-        return EffectExpired(
-            target_id=target_id, effect_id=effect_id, origin=origin, reason="duration"
+        self.emit(
+            EffectExpired(
+                target_id=target_id, effect_id=effect_id, origin=origin, reason="duration"
+            )
+        )
+
+    def _handoff_progress(self) -> tuple[object, ...]:
+        """Count duration changes only for still reachable Turn anchors."""
+        return (
+            *super()._handoff_progress(),
+            tuple(
+                (clock.identity, clock.remaining_rounds)
+                for clock in self.duration_clocks.values()
+                if clock.anchor_actor_id in self.actors
+                and clock.anchor_actor_id not in self.state.dead_ids
+            ),
         )
 
     def candidate_state(self) -> CombatSnapshot:
         """Include the working effect graph in the candidate used by Delta projection."""
-        return super().candidate_state().model_copy(update={"effect_states": self.effects})
+        return (
+            super()
+            .candidate_state()
+            .model_copy(
+                update={
+                    "effect_states": tuple(self.effects.values()),
+                    "duration_clocks": tuple(self.duration_clocks.values()),
+                }
+            )
+        )
 
 
 def speed_effect_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDelta:
-    """Project normal combat changes and the selected guarded creation or removal."""
+    """Project guarded updates from the initial to the final speed-effect candidate."""
     mechanical = attack_delta(without_speed_effect(before), without_speed_effect(after))
-    if tuple(e for e in before.effect_states if e.lifecycle is None) != tuple(
-        e for e in after.effect_states if e.lifecycle is None
+    before_clocks = {clock.identity: clock for clock in before.duration_clocks}
+    after_clocks = {clock.identity: clock for clock in after.duration_clocks}
+    expired = before_clocks.keys() - after_clocks.keys()
+    remaining_elapsed = tuple(
+        effect
+        for effect in before.effect_states
+        if effect.lifecycle is None and (effect.target_id, effect.id, effect.origin) not in expired
+    )
+    if after_clocks.keys() - before_clocks.keys() or remaining_elapsed != tuple(
+        effect for effect in after.effect_states if effect.lifecycle is None
     ):
         raise EvaluationInvariantError("combat speed transition changed an elapsed world effect")
+    native = _native_speed_effect_update(before, after)
+    updates: dict[
+        EffectIdentity, CombatDurationClockUpdate | CombatEffectCreate | EffectLifecycleUpdate
+    ] = {}
+    for effect in before.effect_states:
+        identity = (effect.target_id, effect.id, effect.origin)
+        previous, current = before_clocks.get(identity), after_clocks.get(identity)
+        if previous is not None and previous != current:
+            updates[identity] = CombatDurationClockUpdate(
+                kind="combat.duration_clock_update",
+                combat_id=before.combat_state.combat_id,
+                expected=previous,
+                value=current,
+            )
+        # Use effect order for both kinds of removal when their boundaries coincide.
+        elif native is not None and native.identity == identity:
+            updates[identity] = native
+    if native is not None and native.identity not in updates:
+        updates[native.identity] = native
+    return mechanical.model_copy(update={"operations": (*mechanical.operations, *updates.values())})
+
+
+def _native_speed_effect_update(
+    before: CombatSnapshot, after: CombatSnapshot
+) -> CombatEffectCreate | EffectLifecycleUpdate | None:
+    """Project the original guarded native effect creation or expiration."""
     old = (
         tuple(e for e in before.effect_states if e.lifecycle is not None),
         before.combat_state.effect_lifecycles,
@@ -398,10 +569,9 @@ def speed_effect_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDe
         after.combat_state.conditions_by_effect,
     )
     if old == new:
-        return mechanical
-    operation: CombatEffectCreate | EffectLifecycleUpdate
+        return None
     if old == ((), (), ()) and len(new[0]) == len(new[1]) == len(new[2]) == 1:
-        operation = CombatEffectCreate(
+        return CombatEffectCreate(
             kind="combat.effect_create",
             combat_id=before.combat_state.combat_id,
             identity=new[1][0].identity,
@@ -410,8 +580,8 @@ def speed_effect_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDe
             lifecycle=new[1][0],
             lineage=new[2][0],
         )
-    elif new == ((), (), ()) and len(old[0]) == len(old[1]) == len(old[2]) == 1:
-        operation = EffectLifecycleUpdate(
+    if new == ((), (), ()) and len(old[0]) == len(old[1]) == len(old[2]) == 1:
+        return EffectLifecycleUpdate(
             kind="combat.effect_lifecycle_update",
             combat_id=before.combat_state.combat_id,
             identity=old[1][0].identity,
@@ -422,9 +592,7 @@ def speed_effect_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDe
             lifecycle=None,
             lineage=None,
         )
-    else:
-        raise EvaluationInvariantError("unrepresented speed effect transition")
-    return mechanical.model_copy(update={"operations": (*mechanical.operations, operation)})
+    raise EvaluationInvariantError("unrepresented speed effect transition")
 
 
 def verify_speed_effect_creation(

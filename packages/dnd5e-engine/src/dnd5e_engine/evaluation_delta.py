@@ -7,6 +7,7 @@ from pydantic import Field, model_validator
 from dnd5e_engine.evaluation_aid import PairedHPTransition
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_cast_activity import WorldCastActivityBegin
+from dnd5e_engine.evaluation_duration_clock import CombatDurationClock
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_environmental_contracts import (
     WorldEnvironmentalEffectCreate as WorldEnvironmentalEffectCreate,
@@ -476,6 +477,32 @@ class CombatEffectCreate(EvaluationModel):
         return self
 
 
+class CombatDurationClockUpdate(EvaluationModel):
+    """Propose consumption or expiration of one already converted effect clock."""
+
+    kind: Literal["combat.duration_clock_update"]
+    combat_id: Annotated[str, Field(min_length=1)]
+    expected: CombatDurationClock
+    value: CombatDurationClock | None
+
+    @model_validator(mode="after")
+    def consumed(self) -> Self:
+        """Require retained clocks to preserve identity and move forward."""
+        previous, current = self.expected, self.value
+        if current is not None and (
+            (current.identity, current.anchor_actor_id, current.phase)
+            != (previous.identity, previous.anchor_actor_id, previous.phase)
+            or current.remaining_rounds >= previous.remaining_rounds
+            or current.last_consumed_turn_serial is None
+            or (
+                previous.last_consumed_turn_serial is not None
+                and current.last_consumed_turn_serial <= previous.last_consumed_turn_serial
+            )
+        ):
+            raise ValueError("combat duration update must advance the same clock")
+        return self
+
+
 class EffectLifecycleUpdate(EvaluationModel):
     """Local C-15 candidate: atomic selected effect/clock/lineage transition."""
 
@@ -683,6 +710,7 @@ StateDeltaOperation = Annotated[
     | WorldVisualEffectCreate
     | CombatEffectCreate
     | EffectLifecycleUpdate
+    | CombatDurationClockUpdate
     | ConcentrationUpdate
     | SlotSpendLedgerUpdate
     | PendingReactionUpdate

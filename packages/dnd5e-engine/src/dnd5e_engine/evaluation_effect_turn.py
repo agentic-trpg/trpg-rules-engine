@@ -230,19 +230,19 @@ def run_snapshot_effect_boundary(
     actor_id: str,
     expire: Callable[[EffectIdentity, Literal["duration", "save_succeeded"]], None],
 ) -> None:
-    """Settle reviewed effects in the fixed snapshot's authority-list order.
+    """Settle the candidate's effects in authority-list order at this TurnEnd.
 
-    Each repeat or expiry changes only this candidate before the next entry.
-    A source's repeat precedes its own expiry, per its captured rule. The
-    Poison and Hold Person callers validate their effect graphs up front.
+    Effects attached at earlier phases enter this boundary in their application order.
+    Each repeat or expiry changes the candidate before the next entry. A source's
+    repeat precedes its own expiry, per its captured rule.
     """
     if actor_id in computation.state.dead_ids:
         return
-    for effect in computation.snapshot.effect_states:
+    owner = cast(_EffectListOwner, computation)
+    for effect in tuple(owner.effects):
         identity = (effect.target_id, effect.id, effect.origin)
         if not any(
-            (current.target_id, current.id, current.origin) == identity
-            for current in cast(_EffectListOwner, computation).effects
+            (current.target_id, current.id, current.origin) == identity for current in owner.effects
         ):
             continue
         record = next(

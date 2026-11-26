@@ -14,6 +14,7 @@ from dnd5e_engine.activities.d20 import AdvantageSources
 from dnd5e_engine.evaluation_actor import actor_state, combatant
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_class_dependencies import class_dependencies
+from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import (
     EvaluationVersion,
     ReadVersion,
@@ -33,12 +34,12 @@ from dnd5e_engine.evaluation_rng import RNGContext, RNGTransition
 from dnd5e_engine.evaluation_ruleset import RulesetBinding, get_default_ruleset, verify_ruleset
 from dnd5e_engine.evaluation_stages import EventStageFacts
 from dnd5e_engine.evaluation_state import (
+    CombatSnapshot,
     NonCombatSnapshot,
     ObjectState,
     PersistentAreasState,
     TimedActivitiesState,
 )
-from dnd5e_engine.events import RoundStarted, TurnPhase, TurnStarted
 from dnd5e_engine.initiative_rules import initiative_order_key, resolve_initiative_value
 from dnd5e_engine.movement import project_speeds
 from dnd5e_engine.rules.dice import ability_modifier
@@ -198,7 +199,6 @@ def evaluate_combat_initialization_candidate(
             return refuse("init.weapon", "reaction weapon must be explicit owned equipment")
     rng = request.rng_context.state.restore()
     values = {}
-    updates = []
     for actor_id in setup.roll_order:
         original = actors[actor_id]
         modifier = setup.initiative_modifiers[actor_id]
@@ -209,13 +209,36 @@ def evaluate_combat_initialization_candidate(
             actor_id in setup.surprised_ids,
             rng,
         )
-        local = combatant(original)
-        local = fresh_turn_budget(
-            local,
-            effective_speed=project_speeds(local.base_speed, local.movement_modes).walk,
+        values[actor_id] = value
+    order = tuple(
+        sorted(
+            setup.roll_order, key=lambda a: initiative_order_key(values[a], actors[a].dexterity, a)
         )
-        local = local.model_copy(update={"initiative": value})
-        after = actor_state(local, original)
+    )
+    initial_actors = []
+    for original in snapshot.character_states:
+        local = combatant(original).model_copy(update={"initiative": values[original.entity_id]})
+        if original.entity_id != order[0]:
+            local = fresh_turn_budget(
+                local,
+                effective_speed=project_speeds(local.base_speed, local.movement_modes).walk,
+            )
+        initial_actors.append(actor_state(local, original))
+    opening_snapshot = CombatSnapshot.model_validate(
+        {
+            **snapshot.model_dump(mode="python", exclude={"combat_setup", "snapshot_kind"}),
+            "snapshot_kind": "combat",
+            "character_states": tuple(initial_actors),
+            "combat_state": initial_combat_state(setup, order),
+        }
+    )
+    opening = CombatComputation(opening_snapshot, rng)
+    opening.open_first_turn(order[0])
+    computed = opening.result()
+    updates = []
+    for actor_id in setup.roll_order:
+        original = actors[actor_id]
+        after = opening.actors[actor_id]
         fields = tuple(AttackBudgetState.model_fields)
         updates.append(
             InitialActorUpdate(
@@ -232,19 +255,6 @@ def evaluate_combat_initialization_candidate(
                 ),
             )
         )
-        values[actor_id] = value
-    order = tuple(
-        sorted(
-            setup.roll_order, key=lambda a: initiative_order_key(values[a], actors[a].dexterity, a)
-        )
-    )
-    state = initial_combat_state(setup, order)
-    events = (
-        RoundStarted(round_number=1),
-        TurnPhase(actor_id=None, phase="round_start", round_number=1),
-        TurnStarted(actor_id=order[0]),
-        TurnPhase(actor_id=order[0], phase="turn_start", round_number=1),
-    )
     transition = RNGTransition.between(request.rng_context, rng)
     transition.verify_input(request.rng_context)
     return RuleEvaluationResult(
@@ -257,12 +267,12 @@ def evaluate_combat_initialization_candidate(
                     kind="combat.create_candidate",
                     expected_absent=True,
                     expected_setup=setup,
-                    value=state,
+                    value=computed.candidate_state.combat_state,
                     actor_updates=tuple(updates),
                 ),
             ),
         ),
-        proposed_events=events,
+        proposed_events=computed.proposed_events,
         stage_facts=EventStageFacts.uncovered("operation_not_in_stage_profile"),
         rng_transition=transition,
         choice=None,

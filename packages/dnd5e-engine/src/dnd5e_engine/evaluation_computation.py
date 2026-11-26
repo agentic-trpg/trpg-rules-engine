@@ -79,7 +79,13 @@ class CombatComputation:
     evidence.
     """
 
-    def __init__(self, snapshot: CombatSnapshot, rng: random.Random) -> None:
+    def __init__(
+        self,
+        snapshot: CombatSnapshot,
+        rng: random.Random,
+        *,
+        passive_walk_bonuses: dict[str, int] | None = None,
+    ) -> None:
         """Create isolated working actors, event/damage buffers and initially disabled
         stage recording.
         """
@@ -87,6 +93,7 @@ class CombatComputation:
         self.actors = {a.entity_id: combatant(a) for a in snapshot.character_states}
         self.state = snapshot.combat_state
         self.rng = rng
+        self.passive_walk_bonuses = passive_walk_bonuses or {}
         self.events: list[CombatEvent] = []
         # A hit can contain several damage types. Zero-HP rules run once on the
         # completed instance, after temporary HP absorbed each ordered packet.
@@ -129,7 +136,8 @@ class CombatComputation:
     def speed(self, actor: Combatant, mode: MovementMode = "walk") -> int:
         """Project the actor's effective speed for the selected movement mode."""
         speeds = project_speeds(
-            actor.base_speed,
+            actor.base_speed
+            + (self.passive_walk_bonuses.get(actor.entity_id, 0) if mode == "walk" else 0),
             actor.movement_modes,
             condition_names=active_condition_names(actor.conditions),
             exhaustion_level=exhaustion_level_of(actor.conditions),
@@ -343,16 +351,35 @@ class CombatComputation:
                 previous_progress = progress
                 previous_round = self.state.round_number
             self._start_turn(entry, start_effect)
-            entrant = self.actors[entry]
-            if entry in self.state.dead_ids and self.has_terminal_outcome():
-                return
-            if (
-                entrant.is_alive
-                and entrant.hp_current > 0
-                and not conditions_block_actions(active_condition_names(entrant.conditions))
-            ):
+            if not self._requires_automatic_handoff(entry):
                 return
             actor_id = entry
+
+    def open_first_turn(
+        self,
+        actor_id: str,
+        *,
+        start_effect: Callable[["CombatComputation", str], None] | None = None,
+    ) -> None:
+        """Enter Round 1 and resolve the first real Turn on the initialized serial."""
+        self.emit(RoundStarted(round_number=self.state.round_number))
+        self.emit(
+            TurnPhase(actor_id=None, phase="round_start", round_number=self.state.round_number)
+        )
+        self._start_turn(actor_id, start_effect, initial=True)
+        if self._requires_automatic_handoff(actor_id):
+            self.finish_turn(actor_id, start_effect=start_effect)
+
+    def _requires_automatic_handoff(self, actor_id: str) -> bool:
+        """Determine whether entry left an actor who must advance without acting."""
+        actor = self.actors[actor_id]
+        if actor_id in self.state.dead_ids and self.has_terminal_outcome():
+            return False
+        return (
+            not actor.is_alive
+            or actor.hp_current <= 0
+            or conditions_block_actions(active_condition_names(actor.conditions))
+        )
 
     def _handoff_progress(self) -> tuple[object, ...]:
         """Compare Round boundaries by life facts and reachable effect deadlines."""
@@ -391,8 +418,8 @@ class CombatComputation:
             list(self.actors.values()), state.party_ids, state.encounter_ids, state.dead_ids
         ) in {"victory", "defeat_tpk"}
 
-    def _handoff(self, actor_id: str) -> str | None:
-        """Settle the outgoing end phase and select the next live initiative entry."""
+    def _settle_turn_end(self, actor_id: str) -> None:
+        """Fold the actual TurnEnd phase and project its movement consequences."""
         self.emit(
             TurnPhase(actor_id=actor_id, phase="turn_end", round_number=self.state.round_number)
         )
@@ -401,6 +428,17 @@ class CombatComputation:
         # No area hooks run: admission has excluded their state and effects.
         for key in self.actors:
             self.refresh_movement_remaining(key)
+
+    def end_current_turn(self, actor_id: str) -> None:
+        """Settle the entered turn and mark it ended without moving initiative."""
+        self._settle_turn_end(actor_id)
+        self.state = self.state.model_copy(
+            update={"last_ended_turn": (self.state.round_number, actor_id)}
+        )
+
+    def _handoff(self, actor_id: str) -> str | None:
+        """Settle the outgoing end phase and select the next live initiative entry."""
+        self._settle_turn_end(actor_id)
         next_turn = (
             None
             if self.has_terminal_outcome()
@@ -435,6 +473,8 @@ class CombatComputation:
         self,
         next_actor: str,
         start_effect: Callable[["CombatComputation", str], None] | None,
+        *,
+        initial: bool = False,
     ) -> None:
         """Resolve entry life, start effects and fresh budgets in that order."""
         self.emit(TurnStarted(actor_id=next_actor))
@@ -468,7 +508,7 @@ class CombatComputation:
         )
         self.state = self.state.model_copy(
             update={
-                "turn_serial": self.state.turn_serial + 1,
+                "turn_serial": self.state.turn_serial + int(not initial),
                 "movement_ledgers": {
                     **self.state.movement_ledgers,
                     next_actor: MovementLedgerState(

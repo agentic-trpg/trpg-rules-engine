@@ -13,12 +13,17 @@ from dnd5e_engine.evaluation_contracts import (
     RuleEvaluationRequest,
     RuleEvaluationResult,
 )
-from dnd5e_engine.evaluation_delta import ConcentrationUpdate, EffectLifecycleUpdate
+from dnd5e_engine.evaluation_delta import (
+    ConcentrationUpdate,
+    ConditionsUpdate,
+    EffectLifecycleUpdate,
+)
 from dnd5e_engine.evaluation_haste_delta import EffectFollowUpCreate, HasteGraphCreate
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from tests.evaluation_support import FOE, HERO
 from tests.test_stateless_attack import execute
+from tests.test_stateless_attack_concentration import ATTACKER
 from tests.test_stateless_hold_cast import apply_existing, cast_case
 from tests.test_stateless_spell_feature import apply_healing
 
@@ -265,6 +270,65 @@ def test_self_haste_follow_up_survives_current_turn_and_expires_at_next_target_e
         o for o in expired.state_delta.operations if isinstance(o, EffectLifecycleUpdate)
     ]
     assert [o.identity for o in lifecycle_ops].count(follow_up.lifecycle.identity) == 1
+
+
+def test_duration_follow_up_expires_at_later_target_end_in_same_pass():
+    """A new Lethargy enters a later phase and expires on the skipped target's actual turn."""
+    request, loader = haste_case(target=ATTACKER)
+    request, cast = step(request, loader)
+    (created,) = (o for o in cast.state_delta.operations if isinstance(o, HasteGraphCreate))
+    turns_per_round = len(request.state_snapshot.combat_state.initiative_ids)
+    for _ in range(turns_per_round * created.rounds):
+        if current(request) == FOE and (
+            request.state_snapshot.combat_state.concentration_rounds_remaining[FOE] == 1
+        ):
+            break
+        request, _ = step(request, loader, actor_id=current(request))
+    else:
+        pytest.fail("the caster never reached the last concentration Turn")
+
+    previous = request.state_snapshot.combat_state
+    request, ended = step(request, loader, actor_id=FOE)
+    graph = tuple(
+        op
+        for op in ended.state_delta.operations
+        if isinstance(op, (EffectLifecycleUpdate, EffectFollowUpCreate))
+    )
+    parent_end, child, child_end = graph
+    assert isinstance(parent_end, EffectLifecycleUpdate)
+    assert isinstance(child, EffectFollowUpCreate)
+    assert isinstance(child_end, EffectLifecycleUpdate)
+    assert parent_end.identity == child.ended_identity == created.lifecycle.identity
+    assert child_end.identity == child.lifecycle.identity
+    assert child_end.expected_effect == child.effect == created.effect.end_effects[0]
+    assert child_end.expected_lifecycle == child.lifecycle
+    assert child_end.expected_lineage == child.lineage
+    assert not any(isinstance(op, ConditionsUpdate) for op in ended.state_delta.operations)
+    events = ended.proposed_events
+    assert [
+        (event.actor_id, event.phase)
+        for event in events
+        if event.type == "turn_phase" and event.actor_id
+    ] == [(FOE, "turn_end"), (ATTACKER, "turn_start"), (ATTACKER, "turn_end"), (HERO, "turn_start")]
+    end_index = next(
+        i
+        for i, event in enumerate(events)
+        if event.type == "turn_phase" and event.actor_id == ATTACKER and event.phase == "turn_end"
+    )
+    assert [event.type for event in events[end_index + 1 : end_index + 4]] == [
+        "effect_expired",
+        "condition_removed",
+        "turn_ended",
+    ]
+    assert events[end_index + 1].origin == child.effect.origin
+    assert events[end_index + 2].condition == "incapacitated"
+    after = request.state_snapshot
+    assert current(request) == HERO
+    assert after.combat_state.turn_serial == previous.turn_serial + 2
+    assert not after.effect_states
+    assert not after.combat_state.effect_lifecycles
+    assert not after.combat_state.conditions_by_effect
+    assert all(not actor.conditions for actor in after.character_states)
 
 
 def test_willing_target_and_immunity_are_resolved_before_and_after_haste():

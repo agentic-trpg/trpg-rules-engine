@@ -86,6 +86,21 @@ def test_only_covered_finite_spell_can_declare_a_boundary(reviewed_longstrider_l
     assert freeze_ruleset(reviewed_longstrider_loader, overlay=overlay).binding != original_binding
 
 
+def test_binding_rejects_elapsed_spells_without_a_combat_boundary_adapter():
+    spell = BundledAssetLoader().get_spell("aid")
+    assert spell is not None
+    overlay = RulesetOverlay(
+        schema_version="ruleset-overlay/1",
+        overlay_id="test-turn-clock",
+        revision="1",
+        base_ruleset_id="dnd-2024-srd-5.2.1",
+        spell_durations=SpellDurationOverlay(applies_to=("aid",), default="canonical"),
+        spell_turn_clocks={"aid": SpellTurnClock(anchor="target", phase="turn_end")},
+    )
+    with pytest.raises(RulesetBindingError, match="no combat boundary adapter for aid"):
+        freeze_ruleset(MemoryAssetLoader(spells=[spell]), overlay=overlay)
+
+
 @pytest.mark.parametrize(
     ("remaining_seconds", "expected_rounds"),
     [(-1, None), (0, None), (1, 1), (6, 1), (7, 2), (13, 3), (3600, 600)],

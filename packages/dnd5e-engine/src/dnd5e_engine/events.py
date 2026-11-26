@@ -652,13 +652,19 @@ class DeathSaveRolled(BaseModel):
     outcome: Literal["success", "failure", "crit_success", "crit_failure"]
     running_successes: int
     running_failures: int
-    advantage: AdvantageMode = "normal"
-    natural: int | None = None
-    modifier: int | None = None
-    dice_expression: str | None = None
-    sources: list[AdvantageSource] = Field(default_factory=list)
-    advantage_sources: list[AdvantageSource] = Field(default_factory=list)
-    disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
+    advantage: AdvantageMode | None = Field(default=None, exclude_if=lambda v: v is None)
+    natural: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    modifier: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    dice_expression: Literal["1d20", "2d20kh1", "2d20kl1"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    sources: list[AdvantageSource] | None = Field(default=None, exclude_if=lambda v: v is None)
+    advantage_sources: list[AdvantageSource] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    disadvantage_sources: list[AdvantageSource] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     roll_detail: RollDetail | None = Field(default=None, exclude_if=lambda v: v is None)
 
 

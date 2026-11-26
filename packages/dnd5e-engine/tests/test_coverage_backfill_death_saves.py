@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 
 from dnd5e_engine.death_saves import reset_death_saves, roll_death_save
+from dnd5e_engine.events import DeathSaveRolled
 from dnd5e_engine.types.combat import Combatant
 
 
@@ -160,6 +161,18 @@ def test_death_save_event_preserves_both_disadvantage_faces() -> None:
     assert rolled.roll_detail.d20.faces == [20, 7]
     assert rolled.roll_detail.d20.kept_index == 1
     assert rolled.disadvantage_sources == ["effect"]
+
+
+def test_legacy_death_save_event_round_trips_without_invented_evidence() -> None:
+    legacy = {
+        "type": "death_save_rolled",
+        "target_id": "char:aaaaaaaaaaaa",
+        "roll_total": 11,
+        "outcome": "success",
+        "running_successes": 1,
+        "running_failures": 0,
+    }
+    assert DeathSaveRolled.model_validate(legacy).model_dump(mode="json") == legacy
 
 
 def test_reset_death_saves_clears_dict() -> None:

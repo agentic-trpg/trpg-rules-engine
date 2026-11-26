@@ -517,6 +517,12 @@
       "name": "Shortbow",
       "recharge": null,
       "slug": "shortbow",
+      "range": {
+        "kind": "ranged",
+        "long": 320,
+        "units": "ft",
+        "value": 80
+      },
       "uses_per_day": null
     },
     {

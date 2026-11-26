@@ -15,6 +15,7 @@ from dnd5e_srd_data.schema.common import (
     AttackTypeBlock,
     DamagePartBlock,
     Movement,
+    Range,
     RangeBlock,
     Senses,
 )
@@ -144,6 +145,91 @@ def query_for(request):
         state_snapshot=request.state_snapshot,
         ruleset_binding=request.ruleset_binding,
     )
+
+
+@pytest.mark.parametrize("distance_ft", [80, 85, 320, 325])
+def test_bound_bandit_crossbow_uses_two_typed_range_bands(distance_ft):
+    """The embedded item's long band augments its typed attack activity."""
+    request, _, _, _ = npc_case()
+    loader = BundledAssetLoader()
+    wire = request.model_dump(mode="json")
+    wire["payload"]["stat_block_action_id"] = "light-crossbow"
+    wire["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")
+    snapshot = wire["state_snapshot"]
+    snapshot["combat_state"]["monster_slug_by_entity"][FOE] = "bandit"
+    snapshot["combat_state"]["actor_zone"].update({FOE: "0,0", HERO: f"{distance_ft // 5},0"})
+    snapshot["scene_state"]["grid"]["width"] = 70
+    request = RuleEvaluationRequest.model_validate_json(json.dumps(wire))
+    available = query_action_availability(query_for(request), loader=loader)
+    result = execute(request, loader)
+    if distance_ft > 320:
+        assert available.status == "unavailable"
+        assert result.status == "rejected"
+        assert result.error.code == "out_of_range"
+        assert result.rng_transition is None
+    else:
+        assert available.status == "available", available
+        assert result.status == "accepted", result.error
+        (roll,) = (e for e in result.proposed_events if isinstance(e, AttackRolled))
+        expected = "normal" if distance_ft <= 80 else "disadvantage"
+        assert roll.advantage == expected
+        assert ("range:long" in roll.disadvantage_sources) == (distance_ft > 80)
+        assert len(roll.roll_detail.d20.faces) == (1 if distance_ft <= 80 else 2)
+
+
+def test_missing_or_inconsistent_item_range_fails_closed_without_weapon_inference():
+    request, _, _, _ = npc_case()
+    bundled = BundledAssetLoader()
+    monster = bundled.get_monster("bandit")
+    crossbow = bundled.get_weapon("light-crossbow")
+    wire = request.model_dump(mode="json")
+    wire["payload"]["stat_block_action_id"] = "light-crossbow"
+    snapshot = wire["state_snapshot"]
+    snapshot["combat_state"]["monster_slug_by_entity"][FOE] = "bandit"
+    snapshot["combat_state"]["actor_zone"].update({FOE: "0,0", HERO: "17,0"})
+    snapshot["scene_state"]["grid"]["width"] = 20
+    action = next(a for a in monster.actions if a.slug == "light-crossbow")
+    for changed, code in (
+        (action.model_copy(update={"range": None}), "out_of_range"),
+        (
+            action.model_copy(
+                update={
+                    "activities": [
+                        action.activities[0].model_copy(
+                            update={"range": RangeBlock(units="ft", value="70")}
+                        )
+                    ]
+                }
+            ),
+            "range.capability",
+        ),
+        (
+            action.model_copy(update={"range": action.range.model_copy(update={"long": 70})}),
+            "range.capability",
+        ),
+    ):
+        custom = monster.model_copy(
+            update={"actions": [changed if a.slug == changed.slug else a for a in monster.actions]}
+        )
+        loader = MemoryAssetLoader(items=[crossbow], monsters=[custom])
+        wire["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")
+        result = execute(RuleEvaluationRequest.model_validate_json(json.dumps(wire)), loader)
+        assert result.status == "rejected" or result.status == "unsupported"
+        assert result.error.code == code
+        assert result.rng_transition is None
+
+    bespoke = action.model_copy(
+        update={"range": Range(kind="ranged", value=80, long=200, units="ft")}
+    )
+    custom = monster.model_copy(
+        update={"actions": [bespoke if a.slug == bespoke.slug else a for a in monster.actions]}
+    )
+    loader = MemoryAssetLoader(items=[], monsters=[custom])
+    wire["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")
+    result = execute(RuleEvaluationRequest.model_validate_json(json.dumps(wire)), loader)
+    assert result.status == "accepted", result.error
+    (roll,) = (e for e in result.proposed_events if isinstance(e, AttackRolled))
+    assert "range:long" in roll.disadvantage_sources
 
 
 @pytest.mark.parametrize(

@@ -1650,6 +1650,28 @@ def _label_bare_item_tokens(description: str, item_names: Mapping[str, str]) -> 
     return _BARE_ITEM_TOKEN.sub(_sub, description)
 
 
+def _embedded_attack_item_range(system: dict[str, Any], activities: list[Activity]) -> Range | None:
+    """Preserve the parent item's typed normal/long range when it has a ranged attack."""
+    raw_range = system.get("range") or {}
+    if (
+        not any(
+            isinstance(a, AttackActivity) and a.attack.type.value == "ranged" for a in activities
+        )
+        or raw_range.get("units") != "ft"
+        or not isinstance(raw_range.get("value"), int)
+        or raw_range["value"] <= 0
+        or not isinstance(raw_range.get("long"), int)
+        or raw_range["long"] < raw_range["value"]
+    ):
+        return None
+    return Range(
+        kind="ranged",
+        value=raw_range["value"],
+        units=RangeUnits.FEET,
+        long=raw_range.get("long"),
+    )
+
+
 def _build_monster_action(
     item: dict[str, Any], *, item_names: Mapping[str, str] | None = None
 ) -> tuple[MonsterAction, MonsterActionKind]:
@@ -1677,12 +1699,15 @@ def _build_monster_action(
             cost_int = 1
         legendary_cost = max(1, cost_int)
     mechanic = _TRAIT_MECHANICS.get(str(identifier)) if kind is MonsterActionKind.SPECIAL else None
+    activities = _resolve_monster_activities(system)
+    item_range = _embedded_attack_item_range(system, activities)
     action = MonsterAction(
         slug=str(identifier),
         name=name,
+        range=item_range,
         kind=kind,
         description=description,
-        activities=_resolve_monster_activities(system),
+        activities=activities,
         recharge=recharge,
         uses_per_day=uses_per_day,
         legendary_cost=legendary_cost,

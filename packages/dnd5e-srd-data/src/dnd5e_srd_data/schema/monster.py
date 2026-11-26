@@ -9,6 +9,7 @@ from dnd5e_srd_data.schema.common import (
     Activity,
     Movement,
     Provenance,
+    Range,
     ReviewState,
     Senses,
 )
@@ -139,6 +140,7 @@ class MonsterAction(BaseModel):
 
     slug: str
     name: str
+    range: Range | None = None  # Embedded item's typed range, including its long band.
     kind: MonsterActionKind
     description: str
     activities: list[Activity] = Field(default_factory=list)

@@ -100,7 +100,7 @@ def opportunity_dependencies(
             target_id=mover.entity_id,
             stat_block_action_id=declaration.stat_block_action_id,
         )
-        stat_block_activity, refusal = stat_block_admission(
+        stat_block_activity, _, refusal = stat_block_admission(
             snapshot, combatant(owner), intent, loader
         )
         if refusal is not None:

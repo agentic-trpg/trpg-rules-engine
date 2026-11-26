@@ -130,6 +130,12 @@
       "legendary_cost": null,
       "mechanic": null,
       "name": "Longbow (Humanoid or Hybrid Form Only)",
+      "range": {
+        "kind": "ranged",
+        "long": 600,
+        "units": "ft",
+        "value": 150
+      },
       "recharge": null,
       "slug": "longbow",
       "uses_per_day": null

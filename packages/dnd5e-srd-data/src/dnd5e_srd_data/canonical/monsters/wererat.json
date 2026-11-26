@@ -130,6 +130,12 @@
       "legendary_cost": null,
       "mechanic": null,
       "name": "Hand Crossbow (Humanoid or Hybrid Form Only)",
+      "range": {
+        "kind": "ranged",
+        "long": 120,
+        "units": "ft",
+        "value": 30
+      },
       "recharge": null,
       "slug": "hand-crossbow",
       "uses_per_day": null

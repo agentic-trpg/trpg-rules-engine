@@ -255,6 +255,12 @@
       "legendary_cost": null,
       "mechanic": null,
       "name": "Light Crossbow",
+      "range": {
+        "kind": "ranged",
+        "long": 320,
+        "units": "ft",
+        "value": 80
+      },
       "recharge": null,
       "slug": "light-crossbow",
       "uses_per_day": null

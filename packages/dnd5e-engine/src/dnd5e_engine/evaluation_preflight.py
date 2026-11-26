@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Literal, get_args
 
 from dnd5e_srd_data.loader import AssetLoader
-from dnd5e_srd_data.schema.common import ActivationBlock, AttackActivity, DamageScalingBlock
+from dnd5e_srd_data.schema.common import ActivationBlock, AttackActivity, DamageScalingBlock, Range
 from dnd5e_srd_data.schema.item import Weapon, WeaponProperty
 from dnd5e_srd_data.schema.monster import MonsterActionKind
 
@@ -55,6 +55,7 @@ class AttackPlan:
     weapon: Weapon | None
     activity: AttackActivity
     distance_ft: int | None
+    range_bands_ft: tuple[int, int] | None
     effect_profile: _AttackProfile
     target_walk_bonus: int
     target_ac_floor: int | None = None
@@ -337,17 +338,21 @@ def template_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> s
 
 def stat_block_admission(
     snapshot: CombatSnapshot, current: Combatant, intent: CombatIntentPayload, loader: AssetLoader
-) -> tuple[AttackActivity | None, AttackAdmission | None]:
-    """Return the selected typed stat-block attack or an admission refusal."""
+) -> tuple[AttackActivity | None, Range | None, AttackAdmission | None]:
+    """Return the selected attack and typed item range, or a refusal."""
     if (
         current.entity_type not in ("Monster", "NPC")
         or current.entity_id not in snapshot.combat_state.encounter_ids
         or intent.weapon_id
     ):
-        return None, refused(
-            "rejected",
-            "action_unavailable",
-            "stat-block attack requires a bound NPC and one action reference",
+        return (
+            None,
+            None,
+            refused(
+                "rejected",
+                "action_unavailable",
+                "stat-block attack requires a bound NPC and one action reference",
+            ),
         )
     slug = snapshot.combat_state.monster_slug_by_entity.get(current.entity_id)
     monster = loader.get_monster(slug) if slug else None
@@ -357,10 +362,14 @@ def stat_block_admission(
         else None
     )
     if action is None:
-        return None, refused(
-            "rejected",
-            "action_unavailable",
-            "action ID is absent from the actor's bound stat block",
+        return (
+            None,
+            None,
+            refused(
+                "rejected",
+                "action_unavailable",
+                "action ID is absent from the actor's bound stat block",
+            ),
         )
     # This reserved legacy action dispatch invokes prose-based multiattack planning.
     # Keep it outside the explicit typed subset even if a malformed asset adds an attack.
@@ -372,15 +381,19 @@ def stat_block_admission(
         or len(action.activities) != 1
         or not isinstance(action.activities[0], AttackActivity)
     ):
-        return None, refused(
-            "unsupported",
-            "action.capability",
-            "only one typed ordinary NPC attack activity is migrated",
+        return (
+            None,
+            None,
+            refused(
+                "unsupported",
+                "action.capability",
+                "only one typed ordinary NPC attack activity is migrated",
+            ),
         )
     activity = action.activities[0]
     support = activity_support_failure(activity, stat_block=True)
     if support:
-        return None, refused("unsupported", "activity.capability", support)
+        return None, None, refused("unsupported", "activity.capability", support)
     # SRD 5.2.1 p. 261 uses Dexterity for this Scimitar. The canonical
     # activity leaves its ability blank, so carry the reviewed ability into
     # the resolver while keeping attack and damage magnitudes bound to the actor.
@@ -393,7 +406,61 @@ def stat_block_admission(
         activity = activity.model_copy(
             update={"attack": activity.attack.model_copy(update={"ability": "dex"})}
         )
-    return activity, None
+    return activity, action.range, None
+
+
+def stat_block_range_bands(
+    activity: AttackActivity,
+    item_range: Range | None,
+) -> tuple[tuple[int, int] | None, AttackAdmission | None]:
+    """Resolve an embedded action item's two bands without changing attack dice.
+
+    If its item range is absent, retain the activity's single range. If present,
+    it must agree with the attack activity before affecting admission and rolls.
+    """
+    if item_range is None:
+        return None, None
+    if (
+        item_range.kind != "ranged"
+        or item_range.units != "ft"
+        or item_range.value is None
+        or activity.attack.type.value != "ranged"
+        or activity.range.units != "ft"
+        or activity.range.value != str(item_range.value)
+        or (item_range.long is not None and item_range.long < item_range.value)
+    ):
+        return None, refused(
+            "unsupported",
+            "range.capability",
+            "NPC item range disagrees with the typed attack",
+        )
+    return (item_range.value, item_range.long or item_range.value), None
+
+
+def attack_range_for_plan(
+    current: Combatant,
+    stat_block_activity: AttackActivity | None,
+    stat_block_item_range: Range | None,
+    weapon: Weapon | None,
+) -> tuple[AttackActivity, tuple[int, int] | None, int | None, AttackAdmission | None]:
+    """Select the typed attack and its validated normal and maximum range."""
+    if stat_block_activity is not None:
+        bands, failure = stat_block_range_bands(stat_block_activity, stat_block_item_range)
+        maximum = (
+            bands[1]
+            if bands
+            else attack_rules.monster_attack_range_ft([stat_block_activity], current.melee_reach_ft)
+        )
+        return stat_block_activity, bands, maximum, failure
+    assert weapon is not None
+    activity = (
+        weapon.activities[0]
+        if weapon.activities
+        else attack_rules.synthesize_attack_from_weapon(weapon)
+    )
+    assert isinstance(activity, AttackActivity)
+    bands = attack_rules.weapon_attack_range_ft(weapon)
+    return activity, bands, bands[1] if bands else None, None
 
 
 def weapon_admission(
@@ -667,10 +734,11 @@ def prepare_attack(
             return refused("rejected", "action_restricted", "invalid or spent Haste Attack grant")
         grant = effect
     stat_block_activity = None
+    stat_block_item_range = None
     if intent.stat_block_action_id is not None:
         if intent.weapon_instance_id is not None:
             return refused("rejected", "action_unavailable", "supply one attack source")
-        stat_block_activity, input_admission = stat_block_admission(
+        stat_block_activity, stat_block_item_range, input_admission = stat_block_admission(
             snapshot, current, intent, loader
         )
         weapon = None
@@ -725,21 +793,11 @@ def prepare_attack(
         if not isinstance(failure, (AttackFailed, CastFailed)):
             raise RuntimeError("unexpected ordinary attack economy refusal")
         return refused("rejected", str(failure.reason), "shared action economy refused the intent")
-    if intent.stat_block_action_id is not None:
-        assert stat_block_activity is not None
-        activity = stat_block_activity
-        maximum = attack_rules.monster_attack_range_ft([activity], current.melee_reach_ft)
-    else:
-        assert weapon is not None
-        weapon_activity = (
-            weapon.activities[0]
-            if weapon.activities
-            else attack_rules.synthesize_attack_from_weapon(weapon)
-        )
-        assert isinstance(weapon_activity, AttackActivity)
-        activity = weapon_activity
-        bands = attack_rules.weapon_attack_range_ft(weapon)
-        maximum = bands[1] if bands else None
+    activity, range_bands, maximum, range_failure = attack_range_for_plan(
+        current, stat_block_activity, stat_block_item_range, weapon
+    )
+    if range_failure is not None:
+        return range_failure
     topology = GridTopology(GridScene.model_validate(snapshot.scene_state.grid.model_dump()))
     origin = state.actor_zone.get(actor_id)
     destination = state.actor_zone.get(target.entity_id)
@@ -759,6 +817,7 @@ def prepare_attack(
             weapon,
             activity,
             distance,
+            range_bands,
             profile,
             target_walk_bonus,
             target_ac_floor,

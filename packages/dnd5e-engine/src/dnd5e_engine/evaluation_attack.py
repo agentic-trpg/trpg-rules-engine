@@ -82,7 +82,7 @@ def _attack_context(
         topology=topology,
         can_see=lambda hostile, attacker: True,
     )
-    bands = attack_rules.weapon_attack_range_ft(plan.weapon)
+    bands = plan.range_bands_ft
     dodge_speed_actor = plan.target
     if plan.target_walk_bonus:
         dodge_speed_actor = plan.target.model_copy(

@@ -1,8 +1,14 @@
 """One target's canonical Hold Person and Poison at the same TurnEnd."""
 
+from copy import deepcopy
+from dataclasses import replace
+
 import pytest
 from dnd5e_srd_data.loader import BundledAssetLoader, MemoryAssetLoader
 
+from dnd5e_engine import evaluation_effect_turn
+from dnd5e_engine.evaluation_delta import EffectLifecycleUpdate
+from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.events import SaveRolled
 from tests.test_stateless_attack import execute
@@ -10,9 +16,9 @@ from tests.test_stateless_effect_lifecycle import effect_case
 from tests.test_stateless_hold_turn import hold_case
 
 
-def paired_case(*, poison_first: bool):
+def paired_case(*, poison_first: bool, seed: int = 0):
     """Combine independently captured canonical graphs without changing their facts."""
-    hold_request, _, _, hold_loader = hold_case(seed=0, source_turn=False)
+    hold_request, _, _, hold_loader = hold_case(seed=seed, source_turn=False)
     poison_request, _, _, _ = effect_case(npc=False, seed=0)
     base = hold_request.state_snapshot
     poison = poison_request.state_snapshot
@@ -79,3 +85,99 @@ def test_paired_end_saves_use_fixed_effect_order(poison_first):
     assert result.status == "accepted", result.error
     saves = [e for e in result.proposed_events if isinstance(e, SaveRolled)]
     assert [e.ability for e in saves] == (["con", "wis"] if poison_first else ["wis", "con"])
+    lifecycle = [
+        op for op in result.state_delta.operations if isinstance(op, EffectLifecycleUpdate)
+    ]
+    expected = [
+        (effect.target_id, effect.id, effect.origin)
+        for effect in request.state_snapshot.effect_states
+    ]
+    assert [op.identity for op in lifecycle] == expected
+
+
+@pytest.mark.parametrize("poison_first", [False, True])
+def test_second_save_reads_candidate_after_first_expiry(monkeypatch, poison_first):
+    """Observe the actual save resolver at the second ordered list entry."""
+    request, loader = paired_case(poison_first=poison_first, seed=5)
+    before = request.state_snapshot
+    observed = []
+    real_resolve = evaluation_effect_turn.resolve_snapshot_save
+
+    def observing_resolve(actor, payload, rng):
+        observed.append(tuple(c.source_effect_id for c in actor.conditions))
+        return real_resolve(actor, payload, rng)
+
+    monkeypatch.setattr(evaluation_effect_turn, "resolve_snapshot_save", observing_resolve)
+    result = execute(request, loader)
+    assert result.status == "accepted", result.error
+    saves = [e for e in result.proposed_events if isinstance(e, SaveRolled)]
+    assert len(saves) == len(observed) == 2
+    assert saves[0].succeeded
+    first, second = before.effect_states
+    assert first.id in observed[0]
+    assert second.id in observed[0]
+    assert first.id not in observed[1]
+    assert second.id in observed[1]
+
+
+@pytest.mark.parametrize("case", ["poison_source", "clock", "condition", "immunity", "dying"])
+def test_paired_end_refuses_unbound_facts_before_rng(monkeypatch, case):
+    """The paired slice keeps each existing source, clock and attachment guard."""
+    request, loader = paired_case(poison_first=False)
+    snapshot = request.state_snapshot
+    poison = snapshot.effect_states[1]
+    effects = snapshot.effect_states
+    combat = snapshot.combat_state
+    actors = list(snapshot.character_states)
+    target_index = next(i for i, a in enumerate(actors) if a.entity_id == poison.target_id)
+    if case == "poison_source":
+        assert poison.lifecycle is not None
+        changed = poison.model_copy(
+            update={"lifecycle": poison.lifecycle.model_copy(update={"source_id": "missing"})}
+        )
+        effects = (effects[0], changed)
+    elif case == "clock":
+        clock = combat.effect_lifecycles[1]
+        combat = combat.model_copy(
+            update={
+                "effect_lifecycles": (
+                    combat.effect_lifecycles[0],
+                    clock.model_copy(update={"state": replace(clock.state, applied_round=0)}),
+                )
+            }
+        )
+    elif case in {"condition", "immunity"}:
+        target = actors[target_index]
+        if case == "condition":
+            changed = target.conditions[1].model_copy(update={"source_effect_id": "other"})
+            actors[target_index] = target.model_copy(
+                update={"conditions": [target.conditions[0], changed]}
+            )
+        else:
+            actors[target_index] = target.model_copy(
+                update={"condition_immunities": [*target.condition_immunities, "poisoned"]}
+            )
+    else:
+        target = actors[target_index]
+        actors[target_index] = target.model_copy(update={"hp_current": 0})
+    request = request.model_copy(
+        update={
+            "state_snapshot": snapshot.model_copy(
+                update={
+                    "effect_states": effects,
+                    "combat_state": combat,
+                    "character_states": tuple(actors),
+                }
+            )
+        }
+    )
+    original = deepcopy(request)
+    monkeypatch.setattr(
+        RNGState, "restore", lambda self: pytest.fail("RNG restored before refusal")
+    )
+    result = execute(request, loader)
+    assert result.status == "unsupported", result.error
+    assert result.state_delta is None
+    assert not result.proposed_events
+    assert result.rng_transition is None
+    assert request == original

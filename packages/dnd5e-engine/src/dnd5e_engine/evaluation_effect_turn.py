@@ -1,4 +1,4 @@
-"""One reviewed, already-authorized Poison lifecycle; no creation or live hooks."""
+"""Validate, resolve and project the reviewed Cunning Strike Poison turn graph."""
 
 from collections.abc import Callable
 from dataclasses import replace
@@ -25,7 +25,14 @@ from dnd5e_engine.evaluation_preflight import snapshot_support_failure, template
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
 from dnd5e_engine.evaluation_ruleset import _canonical
 from dnd5e_engine.evaluation_saves import resolve_snapshot_save, save_actor_failure
-from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot, LifecycleRecord
+from dnd5e_engine.evaluation_state import (
+    CharacterStateV2,
+    CombatSnapshot,
+    CombatState,
+    ConditionLink,
+    ConditionRecord,
+    LifecycleRecord,
+)
 from dnd5e_engine.events import (
     CombatEvent,
     ConditionRemoved,
@@ -44,13 +51,27 @@ class _EffectListOwner(Protocol):
     effects: list[EffectState]
 
 
+def _identity(effect: EffectState) -> EffectIdentity:
+    """Return the complete identity of a captured effect."""
+    return (effect.target_id, effect.id, effect.origin)
+
+
+def is_poison_turn_effect(effect: EffectState) -> bool:
+    """Recognize the captured Poison activity before validating its definition."""
+    app = effect.lifecycle
+    return (
+        app is not None
+        and app.source_kind == "feature"
+        and app.source_slug == POISON_FEATURE
+        and app.activity_id == POISON_ACTIVITY
+    )
+
+
 def _definition_failure(effect: EffectState, loader: AssetLoader) -> str | None:
     """Return the reason an effect definition is outside the reviewed turn profile."""
     app = effect.lifecycle
     if app is None or (
-        app.source_kind != "feature"
-        or app.source_slug != POISON_FEATURE
-        or app.activity_id != POISON_ACTIVITY
+        not is_poison_turn_effect(effect)
         or app.save_ability != "con"
         or app.save_dc is None
         or app.save_dc < 0
@@ -98,13 +119,11 @@ def _definition_failure(effect: EffectState, loader: AssetLoader) -> str | None:
     return None
 
 
-def _clock_failure(snapshot: CombatSnapshot, effect: EffectState) -> str | None:
-    """Return the reason an effect clock cannot be represented by the admitted profile."""
-    state = snapshot.combat_state
-    if len(state.effect_lifecycles) != 1 or len(state.conditions_by_effect) != 1:
-        return "exactly one lifecycle and condition lineage record is required"
-    record, link = state.effect_lifecycles[0], state.conditions_by_effect[0]
-    identity = (effect.target_id, effect.id, effect.origin)
+def _clock_failure(
+    state: CombatState, effect: EffectState, record: LifecycleRecord, link: ConditionLink
+) -> str | None:
+    """Check one full effect identity and its captured combat clock and lineage."""
+    identity = _identity(effect)
     clock = record.state
     app = effect.lifecycle
     assert app is not None
@@ -132,14 +151,10 @@ def _clock_failure(snapshot: CombatSnapshot, effect: EffectState) -> str | None:
     return None
 
 
-def _poison_condition_failure(effect: EffectState, actor: CharacterStateV2) -> str | None:
-    """Check the exact captured Poison attachment on its save target."""
-    if len(actor.conditions) != 1:
-        return "exactly one linked Poison condition is required"
-    condition = actor.conditions[0]
+def _poison_condition_failure(actor: CharacterStateV2, condition: ConditionRecord) -> str | None:
+    """Check the captured provenance of an implied Poison attachment."""
     if (
         condition.condition != "poisoned"
-        or condition.source_effect_id != effect.id
         or condition.source_entity_id != "implied:effect"
         or condition.scope != "combat"
         or condition.duration_rounds is not None
@@ -152,18 +167,53 @@ def _poison_condition_failure(effect: EffectState, actor: CharacterStateV2) -> s
     return None
 
 
+def _poison_graph_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
+    """Check canonical Poison effects, full clocks and shared condition attachments."""
+    state = snapshot.combat_state
+    effects = snapshot.effect_states
+    identities = {_identity(effect) for effect in effects}
+    clocks = {record.identity: record for record in state.effect_lifecycles}
+    links = {link.identity: link for link in state.conditions_by_effect}
+    if (
+        not effects
+        or len(identities) != len(effects)
+        or set(clocks) != identities
+        or len(clocks) != len(state.effect_lifecycles)
+        or set(links) != identities
+        or len(links) != len(state.conditions_by_effect)
+    ):
+        return "Poison requires complete, unique clocks and lineages for the exact effect roster"
+    actors = {actor.entity_id: actor for actor in snapshot.character_states}
+    attachments: dict[str, set[str]] = {}
+    for effect in effects:
+        identity = _identity(effect)
+        if failure := _definition_failure(effect, loader) or _clock_failure(
+            state, effect, clocks[identity], links[identity]
+        ):
+            return failure
+        assert effect.lifecycle is not None
+        if effect.target_id not in actors or effect.lifecycle.source_id not in actors:
+            return "effect source and target must be explicit actors"
+        attachments.setdefault(effect.target_id, set()).add(effect.id)
+    for actor in actors.values():
+        if not actor.is_alive or actor.hp_current <= 0:
+            return "effect turn excludes dying/dead and concentration cleanup branches"
+        expected = attachments.get(actor.entity_id, set())
+        attached = {condition.source_effect_id for condition in actor.conditions}
+        # Origins sharing an effect ID share its implied condition on this target.
+        if attached != expected or len(actor.conditions) != len(expected):
+            return "Poison condition attachments differ from the exact effect roster"
+        for condition in actor.conditions:
+            if failure := _poison_condition_failure(actor, condition):
+                return failure
+    return None
+
+
 def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
-    """Check effect/clock dependencies before candidate turn resolution."""
-    if len(snapshot.effect_states) != 1:
-        return "only one reviewed ongoing effect is migrated"
-    effect = snapshot.effect_states[0]
-    failure = _definition_failure(effect, loader) or _clock_failure(snapshot, effect)
-    if failure:
+    """Check the Poison graph and its encounter dependencies before turn resolution."""
+    if failure := _poison_graph_failure(snapshot, loader):
         return failure
-    assert effect.lifecycle is not None
     actors = {a.entity_id: a for a in snapshot.character_states}
-    if effect.target_id not in actors or effect.lifecycle.source_id not in actors:
-        return "effect source and target must be explicit actors"
     plain = snapshot.model_copy(
         update={
             "effect_states": (),
@@ -181,15 +231,6 @@ def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -
     class_identity_failure = partial(
         concentration_identity_failure, snapshot=plain, loader=loader, composed=True
     )
-    for actor in actors.values():
-        if not actor.is_alive or actor.hp_current <= 0:
-            return "effect turn excludes dying/dead and concentration cleanup branches"
-        expected_conditions = actor.conditions
-        if actor.entity_id == effect.target_id:
-            if failure := _poison_condition_failure(effect, actor):
-                return failure
-        elif expected_conditions:
-            return "other conditions are not admitted in this effect slice"
     # Remove only the completely validated slice to reuse existing conservative gates.
     legacy_failure = next(
         (
@@ -299,7 +340,7 @@ def run_snapshot_effect_boundary(
 
 
 class EffectTurnComputation(CombatComputation):
-    """Per-call selected effect record; all other turn calculations are R11's core."""
+    """Resolve the admitted effect roster through the ordinary turn computation."""
 
     def __init__(self, snapshot: CombatSnapshot, rng: Random) -> None:
         """Keep the fixed input and an isolated working effect list."""
@@ -395,24 +436,45 @@ def effect_turn_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDel
         }
     )
     base = attack_delta(before, normalized)
+    active = {_identity(effect): effect for effect in after.effect_states}
+    old_clocks = {record.identity: record for record in old.effect_lifecycles}
+    new_clocks = {record.identity: record for record in new.effect_lifecycles}
+    old_links = {link.identity: link for link in old.conditions_by_effect}
+    new_links = {link.identity: link for link in new.conditions_by_effect}
+    original = {_identity(effect) for effect in before.effect_states}
     if (
-        before.effect_states == after.effect_states
-        and old.effect_lifecycles == new.effect_lifecycles
-        and old.conditions_by_effect == new.conditions_by_effect
+        len(original) != len(before.effect_states)
+        or original != set(old_clocks)
+        or len(old_clocks) != len(old.effect_lifecycles)
+        or original != set(old_links)
+        or len(old_links) != len(old.conditions_by_effect)
+        or not set(active) <= original
+        or len(active) != len(after.effect_states)
+        or set(active) != set(new_clocks)
+        or len(new_clocks) != len(new.effect_lifecycles)
+        or set(active) != set(new_links)
+        or len(new_links) != len(new.conditions_by_effect)
     ):
-        return base
-    if len(before.effect_states) != 1 or len(after.effect_states) > 1:
-        raise EvaluationInvariantError("effect projector requires its admitted single effect")
-    effect = before.effect_states[0]
-    operation = EffectLifecycleUpdate(
-        kind="combat.effect_lifecycle_update",
-        combat_id=old.combat_id,
-        identity=(effect.target_id, effect.id, effect.origin),
-        expected_effect=effect,
-        effect=after.effect_states[0] if after.effect_states else None,
-        expected_lifecycle=old.effect_lifecycles[0],
-        lifecycle=new.effect_lifecycles[0] if new.effect_lifecycles else None,
-        expected_lineage=old.conditions_by_effect[0],
-        lineage=new.conditions_by_effect[0] if new.conditions_by_effect else None,
-    )
-    return base.model_copy(update={"operations": (*base.operations, operation)})
+        raise EvaluationInvariantError("incomplete effect turn graph transition")
+    operations = list(base.operations)
+    for effect in before.effect_states:
+        identity = _identity(effect)
+        current = active.get(identity)
+        clock = new_clocks.get(identity)
+        link = new_links.get(identity)
+        if (current, clock, link) == (effect, old_clocks[identity], old_links[identity]):
+            continue
+        operations.append(
+            EffectLifecycleUpdate(
+                kind="combat.effect_lifecycle_update",
+                combat_id=old.combat_id,
+                identity=identity,
+                expected_effect=effect,
+                effect=current,
+                expected_lifecycle=old_clocks[identity],
+                lifecycle=clock,
+                expected_lineage=old_links[identity],
+                lineage=link,
+            )
+        )
+    return base.model_copy(update={"operations": tuple(operations)})

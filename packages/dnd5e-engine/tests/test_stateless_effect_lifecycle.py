@@ -240,8 +240,8 @@ def test_repeat_precedes_duration_cap_at_real_boundary(monkeypatch, round_number
 def test_stateless_boundary_reads_each_prior_effect_result_in_list_order(expiry_first):
     """Two typed records show candidate removal before a later shared save.
 
-    This is a scheduler-level composition: public admission still permits only
-    one Poison effect and does not claim this mixed source as a legal intent.
+    This scheduler-level composition uses a synthetic restraining effect outside
+    the canonical Poison and Hold Person admission profiles.
     """
     request, _, _, _ = effect_case(seed=0)
     snapshot = request.state_snapshot

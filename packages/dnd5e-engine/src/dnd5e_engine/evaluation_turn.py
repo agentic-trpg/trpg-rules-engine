@@ -244,7 +244,7 @@ def _evaluate_turn_phases(
     from dnd5e_engine.evaluation_hold_poison_turn import (
         HoldPoisonTurnComputation,
         hold_poison_delta,
-        hold_poison_pair,
+        hold_poison_source,
         hold_poison_support_failure,
     )
     from dnd5e_engine.evaluation_hold_turn import HoldTurnComputation, hold_turn_support_failure
@@ -372,7 +372,7 @@ def _evaluate_turn_phases(
         return _refuse("unsupported", "turn.capability", failure)
     dependencies = without_speed_effect(snapshot) if speed_effect else snapshot
     passive_walk_bonuses = None
-    if phase == "opening" and not speed_effect and snapshot.effect_states:
+    if phase != "pass" and not speed_effect and snapshot.effect_states:
         try:
             passive_walk_bonuses = timed_walk_bonuses(snapshot)
         except ValueError:
@@ -382,7 +382,7 @@ def _evaluate_turn_phases(
     reviewed_regions = supports_fixed_combat_regions(snapshot, loader)
     has_effect = bool(dependencies.effect_states) and not reviewed_regions
     has_concentration = bool(state.concentration_chain)
-    hold_poison = hold_poison_pair(snapshot) is not None
+    hold_poison = hold_poison_source(snapshot) is not None
     failure = (
         hold_poison_support_failure(snapshot, loader)
         if hold_poison

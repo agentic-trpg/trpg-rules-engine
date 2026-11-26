@@ -6,7 +6,7 @@ from random import Random
 import pytest
 
 from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest
-from dnd5e_engine.evaluation_delta import CombatClose
+from dnd5e_engine.evaluation_delta import CombatClose, TurnUpdate
 from dnd5e_engine.evaluation_region_effect import plan_region_condition_transition
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset, ruleset_binding
@@ -109,7 +109,11 @@ def test_closure_preserves_the_fixed_world_region_after_terminal_damage():
     request = RuleEvaluationRequest.model_validate_json(dumps(wire))
     result = execute(request, loader)
     assert result.status == "accepted", result.error
-    (closure,) = result.state_delta.operations
+    turn, closure = result.state_delta.operations
+    assert isinstance(turn, TurnUpdate)
+    assert turn.value == turn.expected.model_copy(
+        update={"last_ended_turn": (turn.expected.round_number, HERO)}
+    )
     assert isinstance(closure, CombatClose)
     assert closure.reason == "victory"
     assert not result.rng_transition.state_changed

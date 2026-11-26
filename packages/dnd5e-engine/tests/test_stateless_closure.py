@@ -89,6 +89,17 @@ def consume(snapshot, result, *, xp=10, fail=False):
             actor = actors[op.target_id]
             assert {k: actor[k] for k in type(op.expected).model_fields} == op.expected.model_dump()
             actor.update(op.value.model_dump())
+        elif isinstance(op, delta.TurnUpdate):
+            assert {k: state[k] for k in type(op.expected).model_fields} == op.expected.model_dump()
+            assert op.value == op.expected.model_copy(
+                update={
+                    "last_ended_turn": (
+                        state["round_number"],
+                        state["initiative_ids"][state["current_turn_index"]],
+                    )
+                }
+            )
+            state.update(op.value.model_dump())
         elif isinstance(op, delta.CombatClose):
             assert state["combat_id"] == op.combat_id
             assert state["ended"] is op.expected_ended
@@ -126,7 +137,6 @@ def test_terminal_closure_legacy_outcome_and_atomic_consumer(monkeypatch, defeat
     legacy = asyncio.run(orch.end_combat(handle))
     monkeypatch.setattr(orch, "_get_live", lambda *a: pytest.fail("registry access"))
     monkeypatch.setattr(orch, "CombatHandle", lambda *a: pytest.fail("legacy handle"))
-    monkeypatch.setattr(RNGState, "restore", lambda self: pytest.fail("execution RNG restored"))
     result = execute(request)
     assert result == execute(request)
     assert request == before
@@ -141,8 +151,18 @@ def test_terminal_closure_legacy_outcome_and_atomic_consumer(monkeypatch, defeat
         r.model_dump() for r in legacy.outcome.deaths
     ]
     assert tuple(legacy.events) == (CombatEnded(reason=closure.reason),)
+    state = request.state_snapshot.combat_state
+    prefix = (
+        ()
+        if defeat
+        else (
+            TurnPhase(actor_id=HERO, phase="turn_end", round_number=state.round_number),
+            TurnEnded(actor_id=HERO),
+        )
+    )
     assert result.proposed_events == (
-        RoundEnded(round_number=request.state_snapshot.combat_state.round_number),
+        *prefix,
+        RoundEnded(round_number=state.round_number),
         *legacy.events,
     )
     assert not result.rng_transition.state_changed
@@ -307,7 +327,108 @@ def test_closing_turn_uses_the_ordered_end_saves_and_returns_their_rng():
     assert after.last_ended_turn == (state.round_number, request.actor_id)
 
 
-def test_nonterminal_and_alien_actor_rejected_without_rng(monkeypatch):
+@pytest.mark.parametrize("settled", [False, True])
+def test_public_configured_close_settles_only_live_current_duration_boundary(settled):
+    from tests.test_stateless_elapsed_duration_clock import _duration_ruleset, with_longstrider
+    from tests.test_stateless_spell_speed_effect import cast_request
+
+    request = cast_request()
+    ruleset = _duration_ruleset("source", "turn_end")
+    snapshot, clock = with_longstrider(request.state_snapshot, ruleset, source=HERO, target=FOE)
+    state = snapshot.combat_state
+    assert state.initiative_ids[state.current_turn_index] == HERO
+    if settled:
+        # Recreate an already consumed, still active clock at that same boundary.
+        snapshot, clock = with_longstrider(
+            request.state_snapshot, ruleset, source=HERO, target=FOE, seconds=7
+        )
+        clock = clock.consume(actor_id=HERO, phase="turn_end", turn_serial=state.turn_serial)
+        assert clock is not None
+        snapshot = snapshot.model_copy(
+            update={
+                "duration_clocks": (clock,),
+                "combat_state": state.model_copy(
+                    update={"last_ended_turn": (state.round_number, HERO)}
+                ),
+            }
+        )
+    close_request = RuleEvaluationRequest.model_validate(
+        request.model_copy(
+            update={
+                "actor_id": FOE,
+                "operation_kind": "combat.close",
+                "payload": CombatClosePayload(kind="combat.close"),
+                "ruleset_binding": ruleset.binding,
+                "state_snapshot": snapshot,
+                "configured_close": ConfiguredCloseFact(
+                    condition_id="test.switch",
+                    combat_id=state.combat_id,
+                    world_version=snapshot.world_version,
+                    satisfied=True,
+                ),
+            }
+        )
+    )
+    before = deepcopy(close_request)
+    result = execute(close_request, ruleset)
+    assert result.status == "accepted", result.error
+    assert result == RuleEvaluationResult.model_validate_json(result.model_dump_json())
+    assert result.proposed_events[-2:] == (
+        RoundEnded(round_number=state.round_number),
+        CombatEnded(reason="forced", condition_id="test.switch"),
+    )
+    closure = result.state_delta.operations[-1]
+    assert isinstance(closure, delta.CombatClose)
+    assert closure.historical.residual_hp == {
+        actor.entity_id: actor.hp_current
+        for actor in snapshot.character_states
+        if actor.entity_id in state.party_ids
+    }
+    assert not result.rng_transition.state_changed
+    assert close_request == before
+    if settled:
+        assert result.state_delta.operations == (closure,)
+        assert len(result.proposed_events) == 2
+        return
+    assert result.proposed_events[:-2] == (
+        TurnPhase(actor_id=HERO, phase="turn_end", round_number=state.round_number),
+        EffectExpired(
+            target_id=clock.identity[0],
+            effect_id=clock.identity[1],
+            origin=clock.identity[2],
+            reason="duration",
+        ),
+        TurnEnded(actor_id=HERO),
+    )
+    (clock_update,) = [
+        op
+        for op in result.state_delta.operations
+        if isinstance(op, delta.CombatDurationClockUpdate)
+    ]
+    assert clock_update.expected == clock
+    assert clock_update.value is None
+    (turn_update,) = [
+        op for op in result.state_delta.operations if isinstance(op, delta.TurnUpdate)
+    ]
+    assert turn_update.value == turn_update.expected.model_copy(
+        update={"last_ended_turn": (state.round_number, HERO)}
+    )
+    forged = close_request.model_copy(
+        update={
+            "state_snapshot": snapshot.model_copy(
+                update={"duration_clocks": (clock.model_copy(update={"anchor_actor_id": FOE}),)}
+            )
+        }
+    )
+    refused = execute(forged, ruleset)
+    assert refused.status == "unsupported"
+    assert refused.error.code == "closure.capability"
+    assert not refused.proposed_events
+    assert refused.state_delta is None
+    assert refused.rng_transition is None
+
+
+def test_nonterminal_and_alien_actor_rejected_without_proposals():
     request, _, _ = request_and_live()
     request = request.model_copy(
         update={
@@ -316,7 +437,6 @@ def test_nonterminal_and_alien_actor_rejected_without_rng(monkeypatch):
             "payload": CombatClosePayload(kind="combat.close"),
         }
     )
-    monkeypatch.setattr(RNGState, "restore", lambda self: pytest.fail("RNG restored"))
     for candidate, code in [
         (request, "closure.nonterminal"),
         (request.model_copy(update={"actor_id": "missing"}), "actor_invalid"),
@@ -327,6 +447,70 @@ def test_nonterminal_and_alien_actor_rejected_without_rng(monkeypatch):
         assert result.state_delta is None
         assert result.rng_transition is None
         assert not result.proposed_events
+
+
+def test_bound_world_passive_is_retained_by_direct_close():
+    from dnd5e_engine.evaluation_ruleset import freeze_ruleset, get_default_ruleset
+    from dnd5e_engine.evaluation_world_effect import (
+        WorldEffectApplicationRequest,
+        plan_longstrider_application,
+    )
+    from tests.test_spell_duration_overlay import project_overlay
+    from tests.test_stateless_spell_speed_effect import cast_request
+
+    request = cast_request()
+    ruleset = freeze_ruleset(get_default_ruleset(), overlay=project_overlay())
+    effect = plan_longstrider_application(
+        WorldEffectApplicationRequest(
+            schema_version="engine-world-effect/1",
+            session_id=request.session_id,
+            command_id="elapsed",
+            source_id=HERO,
+            target_id=FOE,
+            ruleset_binding=ruleset.binding,
+        ),
+        loader=ruleset,
+    ).effect
+    assert effect.duration.until_long_rest
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    actors = tuple(
+        actor.model_copy(update={"movement_remaining": actor.movement_remaining + 10})
+        if actor.entity_id == FOE
+        else actor
+        for actor in snapshot.character_states
+    )
+    request = RuleEvaluationRequest.model_validate(
+        request.model_copy(
+            update={
+                "operation_kind": "combat.close",
+                "payload": CombatClosePayload(kind="combat.close"),
+                "ruleset_binding": ruleset.binding,
+                "state_snapshot": snapshot.model_copy(
+                    update={"effect_states": (effect,), "character_states": actors}
+                ),
+                "configured_close": ConfiguredCloseFact(
+                    condition_id="test.switch",
+                    combat_id=state.combat_id,
+                    world_version=snapshot.world_version,
+                    satisfied=True,
+                ),
+            }
+        )
+    )
+
+    result = execute(request, ruleset)
+    assert result.status == "accepted", result.error
+    assert [type(op) for op in result.state_delta.operations] == [
+        delta.TurnUpdate,
+        delta.CombatClose,
+    ]
+    assert result.proposed_events == (
+        TurnPhase(actor_id=HERO, phase="turn_end", round_number=state.round_number),
+        TurnEnded(actor_id=HERO),
+        RoundEnded(round_number=state.round_number),
+        CombatEnded(reason="forced", condition_id="test.switch"),
+    )
 
 
 def test_verified_configured_closure_uses_forced_without_xp_and_terminal_precedes_it():
@@ -351,11 +535,18 @@ def test_verified_configured_closure_uses_forced_without_xp_and_terminal_precede
     )
     result = execute(configured)
     assert result.status == "accepted"
-    close = result.state_delta.operations[0]
+    turn, close = result.state_delta.operations
+    assert isinstance(turn, delta.TurnUpdate)
     assert close.reason == "forced"
     assert close.condition_id == "test.switch"
     assert close.xp_increments == {}
     assert result.proposed_events == (
+        TurnPhase(
+            actor_id=HERO,
+            phase="turn_end",
+            round_number=request.state_snapshot.combat_state.round_number,
+        ),
+        TurnEnded(actor_id=HERO),
         RoundEnded(round_number=request.state_snapshot.combat_state.round_number),
         CombatEnded(reason="forced", condition_id="test.switch"),
     )
@@ -374,7 +565,7 @@ def test_verified_configured_closure_uses_forced_without_xp_and_terminal_precede
             }
         )
     )
-    victory = execute(terminal).state_delta.operations[0]
+    victory = execute(terminal).state_delta.operations[-1]
     assert victory.reason == "victory"
     assert victory.condition_id is None
     assert victory.xp_increments
@@ -414,7 +605,7 @@ def test_living_zero_hp_character_is_not_a_recorded_death(stable, foe_dead):
     result = execute(RuleEvaluationRequest.model_validate_json(to_json(wire)))
     if foe_dead:
         assert result.status == "accepted", result.error
-        (close,) = result.state_delta.operations
+        close = result.state_delta.operations[-1]
         assert close.reason == "victory"
         assert close.historical.residual_hp[HERO] == 0
         assert close.xp_increments[HERO] > 0
@@ -501,7 +692,8 @@ def test_equipped_wizard_closure_with_recorded_death_save(monkeypatch, mutation)
 
     request = RuleEvaluationRequest.model_validate_json(to_json(wire))
     before = deepcopy(request)
-    monkeypatch.setattr(RNGState, "restore", lambda self: pytest.fail("RNG restored"))
+    if mutation != "dying":
+        monkeypatch.setattr(RNGState, "restore", lambda self: pytest.fail("RNG restored"))
     result = execute(request, loader)
     assert request == before
     if mutation:
@@ -650,10 +842,10 @@ def test_resources_and_zero_xp_are_informational_balances():
     closure = result.state_delta.operations[-1]
     assert closure.xp_increments == {}
     assert closure.historical.expended_resources == {HERO: {"1": 2}}
-    assert all(
-        isinstance(op, (delta.CombatClose, delta.DeathStateUpdate))
-        for op in result.state_delta.operations
-    )
+    assert [type(op) for op in result.state_delta.operations] == [
+        delta.TurnUpdate,
+        delta.CombatClose,
+    ]
     committed, xp = consume(request.state_snapshot, result)
     assert committed.combat_state.expended_resources == {HERO: {"1": 2}}
     assert xp == 10

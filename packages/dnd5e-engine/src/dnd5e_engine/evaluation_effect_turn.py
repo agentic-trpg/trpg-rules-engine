@@ -178,7 +178,7 @@ def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -
             ),
         }
     )
-    identity_failure = partial(
+    class_identity_failure = partial(
         concentration_identity_failure, snapshot=plain, loader=loader, composed=True
     )
     for actor in actors.values():
@@ -190,14 +190,38 @@ def effect_turn_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -
                 return failure
         elif expected_conditions:
             return "other conditions are not admitted in this effect slice"
-        failure = identity_failure(actor) or save_actor_failure(
-            actor, loader, reviewed_identity=True
+    # Remove only the completely validated slice to reuse existing conservative gates.
+    legacy_failure = next(
+        (
+            failure
+            for actor in actors.values()
+            if (failure := save_actor_failure(actor, loader)) is not None
+        ),
+        None,
+    ) or snapshot_support_failure(plain, turn_lifecycle=True, movement=True)
+    if legacy_failure is None:
+        return template_support_failure(plain, loader)
+    if not any(actor.classes or actor.class_slug for actor in actors.values()):
+        return legacy_failure
+
+    def reviewed_identity(actor: CharacterStateV2) -> str | None:
+        """Review complete class profiles while retaining old classless gates."""
+        if actor.classes or actor.class_slug:
+            return class_identity_failure(actor)
+        if actor.weapon_mastery_slugs:
+            return "trained weapon mastery execution is not migrated"
+        return None
+
+    for actor in actors.values():
+        failure = reviewed_identity(actor) or save_actor_failure(
+            actor,
+            loader,
+            reviewed_identity=bool(actor.classes or actor.class_slug),
         )
         if failure:
             return failure
-    # Remove only the completely validated slice to reuse existing conservative gates.
     return snapshot_support_failure(
-        plain, turn_lifecycle=True, movement=True, actor_dependencies=identity_failure
+        plain, turn_lifecycle=True, movement=True, actor_dependencies=reviewed_identity
     ) or template_support_failure(plain, loader)
 
 

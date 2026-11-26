@@ -12,7 +12,7 @@ from dnd5e_engine.effect_lifecycle import EffectIdentity, conditions_after_effec
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
 from dnd5e_engine.evaluation_concentration import concentration_delta
-from dnd5e_engine.evaluation_delta import StateDelta
+from dnd5e_engine.evaluation_delta import EffectLifecycleUpdate, StateDelta
 from dnd5e_engine.evaluation_dependencies import concentration_save_identity_failure
 from dnd5e_engine.evaluation_effect_turn import effect_turn_delta
 from dnd5e_engine.evaluation_effects import EffectState, explicit_effect_fields
@@ -252,7 +252,7 @@ class HasteComputation(HoldCastComputation):
 def haste_delta(
     before: CombatSnapshot, after: CombatSnapshot, follow_ups: Sequence[EffectFollowUpCreate]
 ) -> StateDelta:
-    """Project a normal guarded removal/clock change plus explicit follow-up applications."""
+    """Project ordered graph changes, including follow-ups opened and ended in one Pass."""
     if not before.combat_state.concentration_chain:
         if follow_ups:
             raise EvaluationInvariantError("Lethargy has no captured follow-up")
@@ -277,4 +277,20 @@ def haste_delta(
         }
     )
     base = concentration_delta(before, normalized)
-    return base.model_copy(update={"operations": (*base.operations, *follow_ups)})
+    surviving = {(effect.target_id, effect.id, effect.origin) for effect in after.effect_states}
+    expired = tuple(
+        EffectLifecycleUpdate(
+            kind="combat.effect_lifecycle_update",
+            combat_id=op.combat_id,
+            identity=op.lifecycle.identity,
+            expected_effect=op.effect,
+            effect=None,
+            expected_lifecycle=op.lifecycle,
+            lifecycle=None,
+            expected_lineage=op.lineage,
+            lineage=None,
+        )
+        for op in follow_ups
+        if op.lifecycle.identity not in surviving
+    )
+    return base.model_copy(update={"operations": (*base.operations, *follow_ups, *expired)})

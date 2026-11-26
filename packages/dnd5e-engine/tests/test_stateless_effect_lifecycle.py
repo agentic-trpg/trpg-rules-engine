@@ -24,8 +24,11 @@ from dnd5e_engine.evaluation_ruleset import RulesetBindingError, ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_evaluation_snapshot
 from dnd5e_engine.evaluation_state import CombatSnapshot, ConditionLink, LifecycleRecord
 from dnd5e_engine.events import (
+    CombatEvent,
     EffectApplied,
     EffectExpired,
+    RoundEnded,
+    RoundStarted,
     SaveRolled,
 )
 from dnd5e_engine.lib_loader import scoped_lib_loader
@@ -136,14 +139,26 @@ def apply_effect_delta(snapshot, result):
     return CombatSnapshot.model_validate_json(to_json(after.model_dump(mode="python")))
 
 
+def with_round_ends(events: tuple[CombatEvent, ...]) -> tuple[CombatEvent, ...]:
+    """Add the typed close of each round that Legacy incremented."""
+    expected = []
+    for event in events:
+        if isinstance(event, RoundStarted):
+            expected.append(RoundEnded(round_number=event.round_number - 1))
+        expected.append(event)
+    return tuple(expected)
+
+
 def parity(request, handle, live, loader, result, *, ability_modifier=2):
     with scoped_lib_loader(loader):
         asyncio.run(orch.submit_player_intent(handle, request.actor_id, request.payload))
     expected = capture_evaluation_snapshot(
         live, request.state_snapshot, GridScene(width=3, height=3)
     )
-    assert result.proposed_events == expected_repeat_save_events(
-        live.event_log, ability_modifier=ability_modifier, proficiency=2
+    assert result.proposed_events == with_round_ends(
+        expected_repeat_save_events(
+            live.event_log, ability_modifier=ability_modifier, proficiency=2
+        )
     )
     assert result.rng_transition.next_state == RNGState.capture(live.rng)
     assert apply_effect_delta(request.state_snapshot, result) == expected
@@ -188,7 +203,7 @@ def test_real_poison_pc_npc_save_expiry_and_full_legacy_parity(
     assert types[3:5] == (
         ["effect_expired", "condition_removed"]
         if success
-        else ["turn_ended", "round_started"]
+        else ["turn_ended", "round_ended"]
         if npc
         else ["turn_ended", "turn_started"]
     )

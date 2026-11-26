@@ -17,7 +17,7 @@ from tests.test_stateless_hold_turn import hold_case
 from tests.test_stateless_movement import move_case, parity
 from tests.test_stateless_opportunity import opportunity_case
 from tests.test_stateless_shield import shield_case
-from tests.test_stateless_turn import assert_parity, turn_case
+from tests.test_stateless_turn import turn_case
 
 
 def capture(monkeypatch, request, loader=None):
@@ -105,12 +105,21 @@ def test_pass_preserves_pre_reset_turn_started_and_real_round_boundary(monkeypat
 
 
 @pytest.mark.parametrize("seed", [31, 5, 0, 1])
-def test_ordinary_dying_pass_records_completed_counters_without_altering_parity(monkeypatch, seed):
-    request, handle, live = turn_case(npc=True, dying=True, seed=seed)
+def test_ordinary_dying_pass_records_completed_counters_before_start_effects(monkeypatch, seed):
+    request, _, _ = turn_case(npc=True, dying=True, seed=seed)
     result, facts = capture(monkeypatch, request)
     assert facts.coverage == "complete"
     finished = next(s for s in facts.stages if s.kind == "death_save_completed")
-    final = assert_parity(request, handle, live, result)
+    start = next(
+        i
+        for i, event in enumerate(result.proposed_events)
+        if event.type == "turn_phase" and event.phase == "turn_start"
+    )
+    roll = next(
+        i for i, event in enumerate(result.proposed_events) if event.type == "death_save_rolled"
+    )
+    assert start < roll < finished.event_cursor
+    final = apply_delta(request.state_snapshot, result)
     actor = next(a for a in final.character_states if a.entity_id == HERO)
     saved = views(request.state_snapshot, facts)[finished.sequence][0][HERO]
     assert saved.hp_current == actor.hp_current

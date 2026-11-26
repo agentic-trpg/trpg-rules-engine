@@ -7,7 +7,7 @@ from dnd5e_srd_data.loader import AssetLoader
 
 from dnd5e_engine.evaluation_burning import apply_burning_turn_start, burning_turn_input
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
-from dnd5e_engine.evaluation_computation import CombatComputation, TurnStartConflictError
+from dnd5e_engine.evaluation_computation import CombatComputation, TurnNoProgressError
 from dnd5e_engine.evaluation_contracts import (
     CombatIntentPayload,
     MultiSpellWillingnessChoice,
@@ -57,15 +57,11 @@ def _refuse(status: Literal["rejected", "unsupported"], code: str, reason: str) 
 
 
 def evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnEvaluation:
-    """Evaluate an explicit Pass and return the ordered, uncommitted handoff.
-
-    A simultaneous start boundary whose ordering remains undecided provides no
-    candidate, events or RNG transition.
-    """
+    """Evaluate an explicit Pass and return the ordered, uncommitted handoff."""
     try:
         return _evaluate_turn(request, loader)
-    except TurnStartConflictError as exc:
-        return _refuse("unsupported", "turn.start_order", str(exc))
+    except TurnNoProgressError as exc:
+        return _refuse("unsupported", "turn.no_progress", str(exc))
 
 
 def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnEvaluation:
@@ -85,6 +81,8 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
         return _refuse("rejected", "not_actor_turn", "actor does not own this turn")
     if request.actor_id in state.dead_ids:
         return _refuse("rejected", "actor_incapacitated", "recorded dead actors have no turn")
+    if state.last_ended_turn == (state.round_number, request.actor_id):
+        return _refuse("rejected", "turn.already_ended", "current turn has already ended")
     # Lazy import keeps the shared R15 Save core independent of turn dispatch.
     from dnd5e_engine.evaluation_concentration import concentration_delta
     from dnd5e_engine.evaluation_effect_turn import (
@@ -177,9 +175,7 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
         shield = ShieldComputation(source_snapshot, rng, loader, burning_sources=burning)
         shield.enable_stages()
         shield.emit(IntentSubmitted(actor_id=request.actor_id, intent_type="pass"))
-        # Shield resolves start entries during the TurnPhase emit in authority-list order.
-        # Retain the callback marker for the existing positive-HP knockout handoff.
-        shield.finish_turn(request.actor_id, start_effect=(lambda *_: None) if burning else None)
+        shield.finish_turn(request.actor_id)
         computed = shield.result()
         without_burning, _ = burning_turn_input(computed.candidate_state, loader)
         return dict(
@@ -220,6 +216,7 @@ def _evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnE
             equipped=True,
             reviewed_sap=not bool(state.pending_reactions),
             reviewed_fear_presence=True,
+            reviewed_turn_incapacity=True,
             allow_stowed_healing_potions=not (state.pending_reactions or state.sap_marks),
             reviewed_class_lifecycle=not (state.pending_reactions or state.sap_marks),
             reviewed_region_conditions=reviewed_regions,

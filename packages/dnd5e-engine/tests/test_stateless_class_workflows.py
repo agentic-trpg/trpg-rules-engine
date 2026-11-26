@@ -19,6 +19,7 @@ from dnd5e_engine.evaluation_state import (
     InventoryState,
     NonCombatSnapshot,
 )
+from dnd5e_engine.events import CombatEnded, IntentSubmitted, RoundEnded, TurnEnded, TurnPhase
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_stateless_attack import execute, pass_after_attack
@@ -152,9 +153,21 @@ def test_complete_class_encounter_rest_new_encounter_workflow(feature, monkeypat
         assert (
             snapshot.combat_state.initiative_ids[snapshot.combat_state.current_turn_index] == ALLY
         )
+        after_attack = snapshot
         passed, _ = pass_after_attack(current, result, snapshot, loader)
         snapshot = apply_healing(snapshot, passed)
         rng = rng.model_copy(update={"state": passed.rng_transition.next_state})
+    assert passed.proposed_events == (
+        IntentSubmitted(actor_id=ALLY, intent_type="pass"),
+        TurnPhase(actor_id=ALLY, phase="turn_end", round_number=2),
+        TurnEnded(actor_id=ALLY),
+    )
+    assert not passed.rng_transition.state_changed
+    combat = snapshot.combat_state
+    assert (combat.round_number, combat.current_turn_index, combat.turn_serial) == (2, 1, 5)
+    assert combat.movement_ledgers[HERO].spent_ft == 5
+    hero = next(actor for actor in snapshot.character_states if actor.entity_id == HERO)
+    assert hero.movement_remaining == 25
     legacy = capture_combat_snapshot(
         live,
         grid=GridScene(width=3, height=3),
@@ -164,9 +177,39 @@ def test_complete_class_encounter_rest_new_encounter_workflow(feature, monkeypat
         resource_state=snapshot.resource_state,
         casting_state=snapshot.casting_state,
     )
-    assert snapshot == legacy
+    # Legacy advances to Round 3 and refreshes the hero's movement at its fictional start.
+    assert legacy.combat_state.round_number == 3
+    assert legacy.combat_state.initiative_ids[legacy.combat_state.current_turn_index] == HERO
+    assert legacy.combat_state.turn_serial == combat.turn_serial + 1
+    assert legacy.combat_state.movement_ledgers[HERO].spent_ft == 0
+    assert (
+        next(
+            actor for actor in legacy.character_states if actor.entity_id == HERO
+        ).movement_remaining
+        == 30
+    )
+    assert snapshot == legacy.model_copy(
+        update={
+            "combat_state": legacy.combat_state.model_copy(
+                update={
+                    "round_number": 2,
+                    "current_turn_index": 1,
+                    "turn_serial": 5,
+                    "movement_ledgers": {
+                        **legacy.combat_state.movement_ledgers,
+                        HERO: after_attack.combat_state.movement_ledgers[HERO],
+                    },
+                }
+            ),
+            "character_states": tuple(
+                actor.model_copy(update={"movement_remaining": 25})
+                if actor.entity_id == HERO
+                else actor
+                for actor in legacy.character_states
+            ),
+        }
+    )
     assert rng.state == RNGState.capture(live.rng)
-    assert snapshot.combat_state.round_number == 3
     assert snapshot.combat_state.dead_ids == {FOE}
     assert snapshot.combat_state.pending_reactions == []
     assert snapshot.effect_states == ()
@@ -183,8 +226,13 @@ def test_complete_class_encounter_rest_new_encounter_workflow(feature, monkeypat
         isolate(scoped)
         closed = execute(close, loader)
         assert closed.status == "accepted", closed.error
+        assert closed.proposed_events == (
+            RoundEnded(round_number=2),
+            CombatEnded(reason="victory"),
+        )
         ended, _ = consume(snapshot, closed)
         assert ended.combat_state.ended
+        assert ended.combat_state.round_number == 2
         # Host chooses the relevant actor collection after the legal combat.close boundary.
         noncombat = NonCombatSnapshot(
             **ended.model_dump(

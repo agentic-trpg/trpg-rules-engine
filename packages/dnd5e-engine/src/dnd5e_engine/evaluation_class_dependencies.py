@@ -305,6 +305,7 @@ def operation_dependencies(
     equipped: bool = False,
     reviewed_sap: bool = False,
     reviewed_fear_presence: bool = False,
+    reviewed_turn_incapacity: bool = False,
     reviewed_world_effects: bool = False,
     reviewed_region_conditions: bool = False,
     allow_stowed_healing_potions: bool = False,
@@ -423,4 +424,5 @@ def operation_dependencies(
         reviewed_closure=reviewed_closure,
         reviewed_dying=reviewed_dying,
         reviewed_fear_presence=reviewed_fear_presence,
+        reviewed_turn_incapacity=reviewed_turn_incapacity,
     )

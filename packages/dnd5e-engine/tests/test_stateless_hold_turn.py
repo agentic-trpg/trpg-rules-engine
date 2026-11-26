@@ -16,13 +16,14 @@ from dnd5e_engine.evaluation_delta import ConcentrationUpdate, EffectLifecycleUp
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_snapshot import capture_evaluation_snapshot
 from dnd5e_engine.evaluation_state import CombatSnapshot
-from dnd5e_engine.events import EffectApplied, SaveRolled
+from dnd5e_engine.events import EffectApplied, IntentSubmitted, SaveRolled, TurnPhase, TurnStarted
 from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO, WEAPON
 from tests.repeat_save_parity import expected_repeat_save_events
 from tests.test_stateless_attack import apply_delta, execute, pass_after_attack
 from tests.test_stateless_attack_concentration import ATTACKER, attack_concentration_case
+from tests.test_stateless_effect_lifecycle import with_round_ends
 from tests.test_stateless_item_closure_core import forbidden, isolate
 
 
@@ -150,8 +151,26 @@ def step(request, loader, handle, live, monkeypatch, actor=None, intent=None):
         }
     )
     original = deepcopy(current)
-    offset = len(live.event_log)
-    asyncio.run(orch.submit_player_intent(handle, current.actor_id, current.payload))
+    legacy_events = []
+
+    def submit_legacy(actor_id, payload, *, automatic=False):
+        offset = len(live.event_log)
+        asyncio.run(orch.submit_player_intent(handle, actor_id, payload))
+        events = live.event_log[offset:]
+        if automatic:
+            declaration, *events = events
+            assert declaration == IntentSubmitted(actor_id=actor_id, intent_type="pass")
+        legacy_events.extend(events)
+
+    submit_legacy(current.actor_id, current.payload)
+    if current.payload.intent_type == "pass":
+        for _ in live.initiative:
+            entrant = live.initiative[live.current_turn_index]
+            if not any(condition.condition == "paralyzed" for condition in entrant.conditions):
+                break
+            submit_legacy(
+                entrant.entity_id, CombatIntentPayload(intent_type="pass"), automatic=True
+            )
     with monkeypatch.context() as scoped:
         isolated(scoped)
         result = execute(current, loader)
@@ -168,9 +187,27 @@ def step(request, loader, handle, live, monkeypatch, actor=None, intent=None):
     expected = capture_evaluation_snapshot(
         live, current.state_snapshot, GridScene(width=3, height=3)
     )
+    if current.payload.intent_type == "attack" and FOE in expected.combat_state.dead_ids:
+        # Legacy enters the released ally's turn even though the only foe is dead.
+        initial = current.state_snapshot.combat_state
+        assert legacy_events[-2:] == [
+            TurnStarted(actor_id=HERO),
+            TurnPhase(actor_id=HERO, phase="turn_start", round_number=initial.round_number),
+        ]
+        legacy_events = legacy_events[:-2]
+        expected = expected.model_copy(
+            update={
+                "combat_state": expected.combat_state.model_copy(
+                    update={
+                        "current_turn_index": initial.current_turn_index,
+                        "turn_serial": initial.turn_serial,
+                    }
+                )
+            }
+        )
     assert after == expected
-    assert events == expected_repeat_save_events(
-        live.event_log[offset:], ability_modifier=0, proficiency=0
+    assert events == with_round_ends(
+        expected_repeat_save_events(legacy_events, ability_modifier=0, proficiency=0)
     )
     assert transition.next_state == RNGState.capture(live.rng)
     assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
@@ -185,7 +222,9 @@ def step(request, loader, handle, live, monkeypatch, actor=None, intent=None):
 
 @pytest.mark.parametrize("pc", [False, True])
 @pytest.mark.parametrize("seed", [0, 1, 5, 31])
-def test_source_pass_then_correct_target_repeat_full_parity(pc, seed, monkeypatch):
+def test_held_target_runs_both_phases_and_repeats_on_the_previous_actors_pass(
+    pc, seed, monkeypatch
+):
     request, handle, live, loader = hold_case(seed=seed, pc=pc)
     original = request.state_snapshot
     request, source = step(request, loader, handle, live, monkeypatch)
@@ -193,9 +232,14 @@ def test_source_pass_then_correct_target_repeat_full_parity(pc, seed, monkeypatc
     assert not source.rng_transition.state_changed
     assert request.state_snapshot.combat_state.concentration_rounds_remaining == {FOE: 9}
     assert request.state_snapshot.effect_states == original.effect_states
-    request, free = step(request, loader, handle, live, monkeypatch)
-    assert not any(isinstance(e, SaveRolled) for e in free.proposed_events)
     request, target = step(request, loader, handle, live, monkeypatch)
+    assert target.proposed_events[0] == IntentSubmitted(actor_id=ATTACKER, intent_type="pass")
+    assert (
+        request.state_snapshot.combat_state.initiative_ids[
+            request.state_snapshot.combat_state.current_turn_index
+        ]
+        == FOE
+    )
     save = next(e for e in target.proposed_events if isinstance(e, SaveRolled))
     expected_rng = Random(seed)
     natural = expected_rng.randint(1, 20)
@@ -208,8 +252,24 @@ def test_source_pass_then_correct_target_repeat_full_parity(pc, seed, monkeypatc
     )
     assert save.succeeded is (natural >= 15)
     assert target.rng_transition.next_state == RNGState.capture(expected_rng)
+    phases = [
+        (event.actor_id, event.phase, event.round_number)
+        for event in target.proposed_events
+        if isinstance(event, TurnPhase)
+    ]
+    assert phases == [
+        (ATTACKER, "turn_end", 2),
+        (HERO, "turn_start", 2),
+        (HERO, "turn_end", 2),
+        (FOE, "turn_start", 2),
+    ]
+    assert [event.actor_id for event in target.proposed_events if event.type == "turn_ended"] == [
+        ATTACKER,
+        HERO,
+    ]
     kinds = [e.type for e in target.proposed_events]
-    assert kinds.index("turn_phase") < kinds.index("save_rolled") < kinds.index("turn_ended")
+    end = target.proposed_events.index(TurnPhase(actor_id=HERO, phase="turn_end", round_number=2))
+    assert target.proposed_events[end + 1] == save
     if save.succeeded:
         assert request.state_snapshot.effect_states == ()
         assert request.state_snapshot.combat_state.concentration_chain == {}
@@ -233,8 +293,9 @@ def test_source_duration_cleanup_and_legal_later_attack(remaining, multi, monkey
     request, handle, live, loader = hold_case(remaining=remaining, multi=multi)
     request, result = step(request, loader, handle, live, monkeypatch)
     if remaining == 2:
-        for _ in range(3):
-            request, result = step(request, loader, handle, live, monkeypatch)
+        if not multi:
+            request, _ = step(request, loader, handle, live, monkeypatch)
+        request, result = step(request, loader, handle, live, monkeypatch)
     after = request.state_snapshot
     assert after.effect_states == ()
     assert not after.combat_state.concentration_chain
@@ -262,7 +323,7 @@ def test_source_duration_cleanup_and_legal_later_attack(remaining, multi, monkey
 
 @pytest.mark.parametrize("multi", [False, True])
 def test_multiple_rounds_partial_and_final_success_cleanup(multi, monkeypatch):
-    request, handle, live, loader = hold_case(multi=multi)
+    request, handle, live, loader = hold_case(multi=multi, seed=5 if multi else 0)
     saves = []
     partial = False
     for _ in range(20):
@@ -275,7 +336,7 @@ def test_multiple_rounds_partial_and_final_success_cleanup(multi, monkeypatch):
             assert len(request.state_snapshot.combat_state.concentration_chain[FOE]) == 1
         if not request.state_snapshot.effect_states:
             break
-    assert saves == ([13, 14, 2, 9, 17, 16] if multi else [13, 14, 2, 9, 17])
+    assert saves == ([20, 9, 12, 17] if multi else [13, 14, 2, 9, 17])
     assert partial is multi
     assert not request.state_snapshot.combat_state.concentration_chain
     assert not request.state_snapshot.combat_state.effect_lifecycles
@@ -335,7 +396,7 @@ def test_replay_concurrent_stale_fault_and_old_envelope(monkeypatch):
         type(request).model_validate(value)
 
 
-def test_actual_source_death_cleans_graph_then_released_target_passes(monkeypatch):
+def test_actual_source_death_cleans_graph_without_starting_the_released_targets_turn(monkeypatch):
     request, handle, live, loader = attack_concentration_case(hp=1)
     request, result = step(
         request, loader, handle, live, monkeypatch, actor=ATTACKER, intent=request.payload
@@ -343,15 +404,14 @@ def test_actual_source_death_cleans_graph_then_released_target_passes(monkeypatc
     assert FOE in request.state_snapshot.combat_state.dead_ids
     assert not request.state_snapshot.effect_states
     assert any(e.type == "death" for e in result.proposed_events)
-    combat = request.state_snapshot.combat_state
-    assert combat.initiative_ids[combat.current_turn_index] == HERO
-    request, _ = step(request, loader, handle, live, monkeypatch)
-    assert (
-        request.state_snapshot.combat_state.initiative_ids[
-            request.state_snapshot.combat_state.current_turn_index
-        ]
-        == ATTACKER
+    released = next(
+        actor for actor in request.state_snapshot.character_states if actor.entity_id == HERO
     )
+    assert not released.conditions
+    combat = request.state_snapshot.combat_state
+    assert not combat.concentration_chain
+    assert (combat.round_number, combat.turn_serial) == (1, 1)
+    assert combat.initiative_ids[combat.current_turn_index] == ATTACKER
 
 
 @pytest.mark.parametrize(

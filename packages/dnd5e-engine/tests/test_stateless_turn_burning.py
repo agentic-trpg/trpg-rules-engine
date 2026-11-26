@@ -23,8 +23,8 @@ from tests.test_stateless_haste import apply_haste, haste_case, step
 from tests.test_stateless_turn import turn_case
 
 
-def burning_case(*, hp=1, dying=False, target=HERO, source=FOE, hp_temp=0):
-    request, _, _ = turn_case(npc=target == HERO, dying=dying, seed=0)
+def burning_case(*, hp=1, dying=False, target=HERO, source=FOE, hp_temp=0, seed=0):
+    request, _, _ = turn_case(npc=target == HERO, dying=dying, seed=seed)
     item = BundledAssetLoader().get_item("alchemists-fire")
     loader = MemoryAssetLoader(items=[synthetic_loader().get_item(WEAPON), item])
     return with_burning(request, loader, source, target, hp, hp_temp), loader
@@ -84,6 +84,7 @@ def test_burning_knockout_skips_the_turn_after_ending_it_without_a_death_save():
         "intent_submitted",
         "turn_phase",
         "turn_ended",
+        "round_ended",
         "round_started",
         "turn_phase",
         "turn_started",
@@ -150,16 +151,36 @@ def test_turn_start_death_can_use_normal_terminal_closure_without_another_handof
     assert [(d.target_id, d.killer_id) for d in outcome.historical.deaths] == [(FOE, HERO)]
 
 
-@pytest.mark.parametrize(
-    "mutation", ["conflicting_save", "bad_origin", "altered_effect", "multiple"]
-)
-def test_burning_refuses_unsettled_order_or_unverified_facts_without_results(mutation):
-    dying = mutation == "conflicting_save"
-    request, loader = burning_case(dying=dying, hp=0 if dying else 1)
+def test_natural_twenty_restores_hp_before_burning_knocks_entrant_out_again():
+    request, loader = burning_case(dying=True, hp=0, seed=5)
+    result = execute(request, loader)
+    assert result.status == "accepted", result.error
+    events = result.proposed_events
+    [save] = [e for e in events if isinstance(e, DeathSaveRolled)]
+    [damage] = [e for e in events if isinstance(e, DamageApplied)]
+    assert save.roll_total == 20
+    assert events.index(save) < events.index(damage)
+    rng = Random(5)
+    assert rng.randint(1, 20) == 20
+    assert damage.amount == rng.randint(1, 4)
+    assert result.rng_transition.next_state == RNGState.capture(rng)
+    hero = next(
+        a
+        for a in apply_delta(request.state_snapshot, result).character_states
+        if a.entity_id == HERO
+    )
+    assert hero.hp_current == 0
+    assert hero.is_alive
+    assert hero.death_saves is None or hero.death_saves.failures == 0
+    assert phases(result)[-2:] == [("turn_end", HERO, 2), ("turn_start", FOE, 2)]
+
+
+@pytest.mark.parametrize("mutation", ["bad_origin", "altered_effect", "multiple"])
+def test_burning_refuses_unverified_facts_without_results(mutation):
+    request, loader = burning_case()
     snapshot = request.state_snapshot
     [effect] = snapshot.effect_states
     effects = {
-        "conflicting_save": (effect,),
         "bad_origin": (effect.model_copy(update={"origin": "environment"}),),
         "altered_effect": (effect.model_copy(update={"disabled": True}),),
         "multiple": (effect, effect.model_copy(update={"origin": f"item:alchemists-fire:{HERO}"})),
@@ -169,7 +190,7 @@ def test_burning_refuses_unsettled_order_or_unverified_facts_without_results(mut
     )
     result = execute(request, loader)
     assert result.status == "unsupported", result.error
-    assert result.error.code == ("turn.start_order" if dying else "turn.burning")
+    assert result.error.code == "turn.burning"
     assert result.proposed_events == ()
     assert result.state_delta is result.rng_transition is None
 

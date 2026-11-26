@@ -25,6 +25,10 @@ from dnd5e_engine.events import (
     Death,
     EffectApplied,
     EffectExpired,
+    RoundEnded,
+    RoundStarted,
+    TurnPhase,
+    TurnStarted,
 )
 from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.live_movement import effective_speed
@@ -194,15 +198,21 @@ def test_movement_uses_reduced_budget_and_source_start_restores_unspent_speed():
         "intent_submitted",
         "turn_phase",
         "turn_ended",
+        "round_ended",
         "round_started",
         "turn_phase",
         "turn_started",
         "turn_phase",
         "effect_expired",
     ]
-    assert passed.proposed_events[5].actor_id == HERO
-    assert passed.proposed_events[6].phase == "turn_start"
-    assert passed.proposed_events[7].reason == "duration"
+    assert passed.proposed_events[3:-1] == (
+        RoundEnded(round_number=1),
+        RoundStarted(round_number=2),
+        TurnPhase(actor_id=None, phase="round_start", round_number=2),
+        TurnStarted(actor_id=HERO),
+        TurnPhase(actor_id=HERO, phase="turn_start", round_number=2),
+    )
+    assert passed.proposed_events[-1].reason == "duration"
     removed = adopt(advanced, passed)
     assert removed.effect_states == ()
     assert removed.combat_state.effect_lifecycles == ()

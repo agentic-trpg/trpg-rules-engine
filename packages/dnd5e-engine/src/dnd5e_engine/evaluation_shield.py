@@ -33,7 +33,6 @@ from dnd5e_engine.events import (
     EffectApplied,
     EffectExpired,
     ReactionTriggered,
-    TurnPhase,
 )
 from dnd5e_engine.reaction_effect_rules import (
     effect_ac_changes,
@@ -249,7 +248,7 @@ class ShieldComputation(CombatComputation):
         self.payments: list[ResourceUpdate] = []
 
     def emit(self, event: CombatEvent) -> None:
-        """Fold events, then settle matching TurnStart effects in authority-list order."""
+        """Fold candidate effects and their condition associations."""
         if isinstance(event, EffectApplied):
             effect = event.effect
             self.effects.append(effect_state(effect))
@@ -263,62 +262,53 @@ class ShieldComputation(CombatComputation):
                 }
             )
         super().emit(event)
-        if isinstance(event, TurnPhase) and event.phase == "turn_start":
-            pending = self.state.reaction_effects_pending_expiry.get(event.actor_id or "", [])
-            # The persisted effect list is the authority for this one start boundary.
-            # Each entry observes the candidate left by the preceding entry.
-            for active_entry in tuple(self.effects):
-                identity = (active_entry.target_id, active_entry.id, active_entry.origin)
-                if active_entry.target_id != event.actor_id or active_entry not in self.effects:
-                    continue
-                if active_entry.id == BURNING_EFFECT_ID and self.burning_sources:
-                    actor = self.actors[active_entry.target_id]
-                    eligible = (
-                        actor.entity_type == "Character"
-                        and actor.hp_current == 0
-                        and actor.is_alive
-                        and not actor.death_saves.get("is_stable")
-                    )
-                    apply_burning_turn_start(
-                        self.burning_sources, self.loader, self, active_entry.target_id, eligible
-                    )
-                    continue
-                if identity not in pending:
-                    continue
-                self.state = self.state.model_copy(
-                    update={
-                        "reaction_effects_pending_expiry": {
-                            k: v
-                            for k, v in self.state.reaction_effects_pending_expiry.items()
-                            if k != event.actor_id
-                        }
+
+    def on_turn_start(self, actor_id: str) -> None:
+        """Settle matching start effects in supplied authority-list order."""
+        pending = self.state.reaction_effects_pending_expiry.get(actor_id, [])
+        # The persisted effect list is the authority for this one start boundary.
+        # Each entry observes the candidate left by the preceding entry.
+        for active_entry in tuple(self.effects):
+            identity = (active_entry.target_id, active_entry.id, active_entry.origin)
+            if active_entry.target_id != actor_id or active_entry not in self.effects:
+                continue
+            if active_entry.id == BURNING_EFFECT_ID and self.burning_sources:
+                apply_burning_turn_start(self.burning_sources, self.loader, self, actor_id)
+                continue
+            if identity not in pending:
+                continue
+            self.state = self.state.model_copy(
+                update={
+                    "reaction_effects_pending_expiry": {
+                        k: v
+                        for k, v in self.state.reaction_effects_pending_expiry.items()
+                        if k != actor_id
                     }
+                }
+            )
+            self.effects = [e for e in self.effects if (e.target_id, e.id, e.origin) != identity]
+            self.state = self.state.model_copy(
+                update={
+                    "conditions_by_effect": tuple(
+                        link
+                        for link in self.state.conditions_by_effect
+                        if link.identity != identity
+                    ),
+                    "active_reaction_responses": [
+                        r
+                        for r in self.state.active_reaction_responses
+                        if r.effect_identity != identity
+                    ],
+                }
+            )
+            super().emit(
+                EffectExpired(
+                    target_id=identity[0],
+                    effect_id=identity[1],
+                    origin=identity[2],
+                    reason="duration",
                 )
-                self.effects = [
-                    e for e in self.effects if (e.target_id, e.id, e.origin) != identity
-                ]
-                self.state = self.state.model_copy(
-                    update={
-                        "conditions_by_effect": tuple(
-                            link
-                            for link in self.state.conditions_by_effect
-                            if link.identity != identity
-                        ),
-                        "active_reaction_responses": [
-                            r
-                            for r in self.state.active_reaction_responses
-                            if r.effect_identity != identity
-                        ],
-                    }
-                )
-                super().emit(
-                    EffectExpired(
-                        target_id=identity[0],
-                        effect_id=identity[1],
-                        origin=identity[2],
-                        reason="duration",
-                    )
-                )
+            )
 
     def record_death(self, event: Death, killer: str | None) -> None:
         """Record candidate death and remove the dead owner's pending reactions and

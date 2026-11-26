@@ -22,6 +22,13 @@ from dnd5e_engine.evaluation_shield_delta import ShieldStateTransition
 from dnd5e_engine.evaluation_shield_window import _checkpoint
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot, capture_evaluation_snapshot
 from dnd5e_engine.evaluation_state import CombatSnapshot
+from dnd5e_engine.events import (
+    DeathSaveRolled,
+    EffectExpired,
+    RoundEnded,
+    RoundStarted,
+    TurnStarted,
+)
 from dnd5e_engine.intents import PlayerIntent
 from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.specs import GridScene
@@ -206,7 +213,12 @@ def step(request, handle, live, loader, monkeypatch, intent=None):
             events = result.proposed_events
     rng = (passed or result).rng_transition
     assert after == capture_evaluation_snapshot(live, after, GridScene(width=3, height=3))
-    assert events == tuple(live.event_log[offset:])
+    assert tuple(e for e in events if not isinstance(e, RoundEnded)) == tuple(
+        live.event_log[offset:]
+    )
+    assert [e.round_number for e in events if isinstance(e, RoundEnded)] == [
+        e.round_number - 1 for e in events if isinstance(e, RoundStarted)
+    ]
     assert rng.next_state == RNGState.capture(live.rng)
     assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
     assert request == original
@@ -483,13 +495,46 @@ def test_shield_walking_does_not_admit_invalid_graphs_or_other_mechanics(change,
 
 
 @pytest.mark.parametrize("pc", [False, True])
-def test_shield_cannot_stop_crit_damage_and_death_or_dying(pc, monkeypatch):
-    request, handle, live, loader = shield_case(seed=5, pc=pc, hp=1)
-    after, result, _ = step(request, handle, live, loader, monkeypatch)
-    assert next(e for e in result.proposed_events if e.type == "attack_rolled").is_crit is True
-    assert (
-        next(a for a in after.state_snapshot.character_states if a.entity_id == FOE).hp_current == 0
+def test_shield_cannot_stop_crit_damage_and_death_or_dying(pc):
+    request, _, _, loader = shield_case(seed=5, pc=pc, hp=1, start=1)
+    attack = execute(request, loader)
+    assert attack.status == "accepted", attack.error
+    assert next(e for e in attack.proposed_events if e.type == "attack_rolled").is_crit
+    after = apply_shield(request.state_snapshot, attack)
+    assert next(a for a in after.character_states if a.entity_id == FOE).hp_current == 0
+    assert (FOE in after.combat_state.dead_ids) is not pc
+    passed = next_request(
+        request,
+        attack,
+        after,
+        command_id="shield:after-critical",
+        payload=CombatIntentPayload(intent_type="pass"),
     )
+    passed = passed.model_copy(
+        update={
+            "rng_context": passed.rng_context.model_copy(
+                update={"state": RNGState.capture(Random(5))}
+            )
+        }
+    )
+    result = execute(passed, loader)
+    assert result.status == "accepted", result.error
+    final = apply_shield(after, result)
+    if pc:
+        events = result.proposed_events
+        [save] = [e for e in events if isinstance(e, DeathSaveRolled)]
+        [expiry] = [e for e in events if isinstance(e, EffectExpired)]
+        assert save.roll_total == 20
+        assert events.index(save) < events.index(expiry)
+        assert next(a for a in final.character_states if a.entity_id == FOE).hp_current == 1
+        assert not final.effect_states
+    else:
+        assert not any(
+            isinstance(e, (TurnStarted, DeathSaveRolled, EffectExpired))
+            for e in result.proposed_events
+        )
+        assert final.combat_state.last_ended_turn == (1, HERO)
+        assert final.combat_state.dead_ids == {FOE}
 
 
 @pytest.mark.parametrize(

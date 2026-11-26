@@ -68,11 +68,13 @@ def turn_lifecycle_support_failure(
     *,
     reviewed_region_conditions: bool = False,
     reviewed_fear_presence: bool = False,
+    reviewed_turn_incapacity: bool = False,
 ) -> str | None:
     """Admit implied life conditions and direct durable fear in the reviewed slice.
 
     The optional fear profile carries no expiry, save hooks or effect lineage
-    through ordinary attack or explicit Pass processing.
+    through ordinary attack or explicit Pass processing. The Turn profile also
+    admits a permanent implied Incapacitated condition without lifecycle hooks.
     """
     for actor in snapshot.character_states:
         for condition in actor.conditions:
@@ -86,6 +88,12 @@ def turn_lifecycle_support_failure(
                 and condition.save_dc is None
                 and condition.source_effect_id is None
                 and not condition.source_entity_id.startswith("implied:")
+            ):
+                continue
+            if (
+                reviewed_turn_incapacity
+                and condition.condition == "incapacitated"
+                and _is_permanent_implied_combat_condition(condition)
             ):
                 continue
             if condition.condition not in {

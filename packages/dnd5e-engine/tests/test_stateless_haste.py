@@ -112,17 +112,46 @@ def apply_haste(snapshot, result):
     )
     if graph is None:
         return apply_existing(snapshot, result)
+    same_pass_expiry = next(
+        (
+            o
+            for o in result.state_delta.operations
+            if isinstance(graph, EffectFollowUpCreate)
+            and isinstance(o, EffectLifecycleUpdate)
+            and o.identity == graph.lifecycle.identity
+        ),
+        None,
+    )
+    if same_pass_expiry is not None:
+        assert same_pass_expiry.expected_effect == graph.effect
+        assert same_pass_expiry.expected_lifecycle == graph.lifecycle
+        assert same_pass_expiry.expected_lineage == graph.lineage
+        assert (
+            same_pass_expiry.effect
+            is same_pass_expiry.lifecycle
+            is same_pass_expiry.lineage
+            is None
+        )
+        assert result.state_delta.operations.index(graph) < result.state_delta.operations.index(
+            same_pass_expiry
+        )
     filtered = result.model_copy(
         update={
             "state_delta": result.state_delta.model_copy(
                 update={
-                    "operations": tuple(o for o in result.state_delta.operations if o is not graph)
+                    "operations": tuple(
+                        o
+                        for o in result.state_delta.operations
+                        if o is not graph and o is not same_pass_expiry
+                    )
                 }
             )
         }
     )
     initial = isinstance(graph, HasteGraphCreate)
     after = (apply_healing if initial else apply_existing)(snapshot, filtered)
+    if same_pass_expiry is not None:
+        return after
     state = after.combat_state
     updates = {
         "effect_lifecycles": (*state.effect_lifecycles, graph.lifecycle),
@@ -210,14 +239,32 @@ def test_self_haste_follow_up_survives_current_turn_and_expires_at_next_target_e
     events = [e.type for e in ended.proposed_events]
     i = events.index("effect_expired")
     assert events[i : i + 3] == ["effect_expired", "effect_applied", "condition_applied"]
-    assert request.state_snapshot.effect_states == (child,)
-    while current(request) != FOE:
-        request, _ = step(request, loader, actor_id=current(request))
+    if ending == "drop":
         assert request.state_snapshot.effect_states == (child,)
-    request, expired = step(request, loader, actor_id=FOE)
+        for _ in range(3):
+            request, advanced = step(request, loader, actor_id=current(request))
+            if not request.state_snapshot.effect_states:
+                expired = advanced
+                break
+        else:
+            pytest.fail("the child's target never completed its applicable end")
+    else:
+        # The parent ends on the caster's turn. The other actors may have their
+        # turns before the target returns, so stop at the actual later expiry.
+        expired = ended
+        for _ in range(3):
+            if not request.state_snapshot.effect_states:
+                break
+            request, expired = step(request, loader, actor_id=current(request))
+        else:
+            pytest.fail("the child's target never completed its applicable end")
     assert not request.state_snapshot.effect_states
-    assert not any(isinstance(o, EffectFollowUpCreate) for o in expired.state_delta.operations)
-    assert [e.type for e in expired.proposed_events].count("effect_expired") == 1
+    expiry_events = [e for e in expired.proposed_events if e.type == "effect_expired"]
+    assert [e.effect_id for e in expiry_events].count(child.id) == 1
+    lifecycle_ops = [
+        o for o in expired.state_delta.operations if isinstance(o, EffectLifecycleUpdate)
+    ]
+    assert [o.identity for o in lifecycle_ops].count(follow_up.lifecycle.identity) == 1
 
 
 def test_willing_target_and_immunity_are_resolved_before_and_after_haste():

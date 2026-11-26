@@ -37,6 +37,7 @@ from dnd5e_engine.events import (
     DamageApplied,
     Death,
     HealingApplied,
+    RoundEnded,
     RoundStarted,
     TurnEnded,
     TurnPhase,
@@ -44,7 +45,11 @@ from dnd5e_engine.events import (
 )
 from dnd5e_engine.movement import MovementMode, project_speeds, speed_for_mode
 from dnd5e_engine.outcome_rules import derive_ended_reason
-from dnd5e_engine.rules.conditions import active_condition_names, exhaustion_level_of
+from dnd5e_engine.rules.conditions import (
+    active_condition_names,
+    conditions_block_actions,
+    exhaustion_level_of,
+)
 from dnd5e_engine.turn_rules import (
     fresh_turn_budget,
     next_turn_index,
@@ -52,8 +57,8 @@ from dnd5e_engine.turn_rules import (
 from dnd5e_engine.types.combat import Combatant
 
 
-class TurnStartConflictError(ValueError):
-    """An ordered TurnStart would require a rule decision absent from the input."""
+class TurnNoProgressError(ValueError):
+    """Automatic Turn phases reached the same mechanical entry without progress."""
 
 
 @dataclass(frozen=True)
@@ -306,6 +311,7 @@ class CombatComputation:
         if (
             actor.entity_type != "Character"
             or actor.hp_current > 0
+            or not actor.is_alive
             or actor_id in self.state.dead_ids
             or actor.death_saves.get("is_stable")
         ):
@@ -322,32 +328,61 @@ class CombatComputation:
         self,
         actor_id: str,
         *,
-        start_effect: Callable[["CombatComputation", str, bool], None] | None = None,
+        start_effect: Callable[["CombatComputation", str], None] | None = None,
     ) -> None:
-        """Resolve TurnEnd and handoff, including any admitted start effect.
-
-        A positive-HP entrant brought to zero by that start effect reaches TurnEnd
-        before the next handoff, unless the damage settles the encounter. An eligible
-        death save uses the facts at entry, before resolving start effects.
-        """
+        """Resolve real end/start phases until a living actor can act or combat settles."""
+        previous_round = self.state.round_number
+        previous_progress: tuple[object, ...] | None = None
         while (entry := self._handoff(actor_id)) is not None:
+            if self.state.round_number != previous_round:
+                progress = self._handoff_progress()
+                if previous_progress == progress:
+                    raise TurnNoProgressError(
+                        "a complete automatic Round left no mechanical progress"
+                    )
+                previous_progress = progress
+                previous_round = self.state.round_number
+            self._start_turn(entry, start_effect)
             entrant = self.actors[entry]
-            death_save_eligible = (
-                entrant.entity_type == "Character"
-                and entrant.hp_current == 0
-                and entrant.is_alive
-                and not entrant.death_saves.get("is_stable")
-            )
-            self._start_turn(entry)
-            if start_effect is not None:
-                start_effect(self, entry, death_save_eligible)
-            if death_save_eligible:
-                self.death_save(entry)
-            if start_effect is None or entrant.hp_current <= 0 or self.actors[entry].hp_current > 0:
+            if entry in self.state.dead_ids and self.has_terminal_outcome():
                 return
-            if self.has_terminal_outcome():
+            if (
+                entrant.is_alive
+                and entrant.hp_current > 0
+                and not conditions_block_actions(active_condition_names(entrant.conditions))
+            ):
                 return
             actor_id = entry
+
+    def _handoff_progress(self) -> tuple[object, ...]:
+        """Compare Round boundaries by life facts and reachable effect deadlines."""
+        state = self.state
+        live = self.actors.keys() - state.dead_ids
+        return (
+            tuple(
+                (
+                    actor.entity_id,
+                    actor.hp_current,
+                    actor.temp_hp,
+                    actor.conditions,
+                    actor.death_saves,
+                )
+                for actor in self.actors.values()
+                if actor.entity_id in live
+            ),
+            tuple(
+                (
+                    record.identity,
+                    record.state.remaining_one_use_modifiers,
+                    max(0, record.state.expires_round - state.round_number)
+                    if record.state.expires_round is not None and record.identity[0] in live
+                    else None,
+                )
+                for record in state.effect_lifecycles
+            ),
+            state.concentration_rounds_remaining,
+            state.reaction_effects_pending_expiry,
+        )
 
     def has_terminal_outcome(self) -> bool:
         """Check whether recorded deaths settle victory or party defeat in the candidate."""
@@ -366,20 +401,26 @@ class CombatComputation:
         # No area hooks run: admission has excluded their state and effects.
         for key in self.actors:
             self.refresh_movement_remaining(key)
-        next_turn = next_turn_index(
-            self.state.initiative_ids, self.state.dead_ids, self.state.current_turn_index + 1
+        next_turn = (
+            None
+            if self.has_terminal_outcome()
+            else next_turn_index(
+                self.state.initiative_ids, self.state.dead_ids, self.state.current_turn_index + 1
+            )
         )
-        self.state = self.state.model_copy(
-            update={"last_ended_turn": (self.state.round_number, actor_id)}
-        )
+        ended_turn = (self.state.round_number, actor_id)
         if next_turn is None:
+            self.state = self.state.model_copy(update={"last_ended_turn": ended_turn})
             self.sample_stage("turn_advanced")
             return None
         index, new_round = next_turn
+        if new_round:
+            self.emit(RoundEnded(round_number=self.state.round_number))
         self.state = self.state.model_copy(
             update={
                 "current_turn_index": index,
                 "round_number": self.state.round_number + int(new_round),
+                "last_ended_turn": ended_turn,
             }
         )
         self.sample_stage("turn_advanced")
@@ -390,8 +431,17 @@ class CombatComputation:
             )
         return self.state.initiative_ids[index]
 
-    def _start_turn(self, next_actor: str) -> None:
-        """Open the selected turn and refresh its applicable budgets and expiry state."""
+    def _start_turn(
+        self,
+        next_actor: str,
+        start_effect: Callable[["CombatComputation", str], None] | None,
+    ) -> None:
+        """Resolve entry life, start effects and fresh budgets in that order."""
+        self.emit(TurnStarted(actor_id=next_actor))
+        self.emit(
+            TurnPhase(actor_id=next_actor, phase="turn_start", round_number=self.state.round_number)
+        )
+        self.death_save(next_actor)
         self.state = self.state.model_copy(
             update={
                 "pending_reactions": [
@@ -416,7 +466,6 @@ class CombatComputation:
         self.state = self.state.model_copy(
             update={"sap_marks": expire_sap(self.state.sap_marks, next_actor)}
         )
-        self.emit(TurnStarted(actor_id=next_actor))
         self.state = self.state.model_copy(
             update={
                 "turn_serial": self.state.turn_serial + 1,
@@ -429,6 +478,10 @@ class CombatComputation:
             }
         )
         start_event = self.on_turn_start(next_actor)
+        if start_event is not None:
+            self.emit(start_event)
+        if start_effect is not None:
+            start_effect(self, next_actor)
         self.actors[next_actor] = fresh_turn_budget(
             self.actors[next_actor], effective_speed=self.speed(self.actors[next_actor])
         )
@@ -436,11 +489,6 @@ class CombatComputation:
             if value.sneak_attack_spent_this_turn:
                 self.actors[key] = value.model_copy(update={"sneak_attack_spent_this_turn": False})
         self.sample_stage("budget_reset")
-        self.emit(
-            TurnPhase(actor_id=next_actor, phase="turn_start", round_number=self.state.round_number)
-        )
-        if start_event is not None:
-            self.emit(start_event)
 
     def candidate_state(self) -> CombatSnapshot:
         """Project this computation's working actors and components into a new candidate

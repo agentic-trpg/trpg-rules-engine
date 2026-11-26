@@ -8,7 +8,7 @@ from dnd5e_engine.activities.apply import apply_damage
 from dnd5e_engine.activities.context import ActivityResolutionContext
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.attack_rules import static_damage_modifiers
-from dnd5e_engine.evaluation_computation import CombatComputation, TurnStartConflictError
+from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 from dnd5e_engine.evaluation_state import CombatSnapshot
@@ -65,16 +65,11 @@ def apply_burning_turn_start(
     loader: AssetLoader,
     computation: CombatComputation,
     actor_id: str,
-    death_save_eligible: bool,
 ) -> None:
     """Apply SRD 5.2.1 p. 178 Burning through the shared candidate damage path."""
     source_id = sources.get(actor_id)
-    if source_id is None:
+    if source_id is None or actor_id in computation.state.dead_ids:
         return
-    if death_save_eligible:
-        raise TurnStartConflictError(
-            "Burning and a simultaneous death save require an ordering decision"
-        )
     target = computation.actors[actor_id]
     with scoped_lib_loader(loader):
         context = ActivityResolutionContext(

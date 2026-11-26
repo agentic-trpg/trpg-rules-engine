@@ -31,6 +31,7 @@ from dnd5e_engine.events import (
     DeathSaveRolled,
     DeathSaveStarted,
     IntentSubmitted,
+    RoundEnded,
     RoundStarted,
     Stabilized,
     TurnEnded,
@@ -275,7 +276,7 @@ def _event(
     elif isinstance(event, (TurnStarted, TurnEnded)):
         current = snapshot.combat_state.initiative_ids[combat.turn.current_turn_index]
         _require(event.actor_id == current, "turn event and sampled initiative disagree")
-    elif isinstance(event, (RoundStarted, TurnPhase)):
+    elif isinstance(event, (RoundEnded, RoundStarted, TurnPhase)):
         _require(
             event.round_number == combat.turn.round_number, "round event and sampled round disagree"
         )
@@ -434,6 +435,27 @@ def _final_delta(
     )
 
 
+def _turn_start_phase(
+    event: CombatEvent, owner: str | None, phase_open: bool
+) -> tuple[str | None, bool]:
+    """Track the real start marker and confine entry saves to its open phase."""
+    if isinstance(event, TurnStarted):
+        _require(owner is None, "turn started before previous budget reset")
+        return event.actor_id, False
+    if isinstance(event, TurnPhase) and event.phase == "turn_start":
+        _require(
+            owner == event.actor_id and not phase_open,
+            "turn-start phase lacks its matching real turn start",
+        )
+        return owner, True
+    if isinstance(event, DeathSaveRolled):
+        _require(
+            owner == event.target_id and phase_open,
+            "death save did not occur in the actual turn-start phase",
+        )
+    return owner, phase_open
+
+
 def verify_stage_result(
     facts: EventStageFacts,
     request: "RuleEvaluationRequest",
@@ -496,6 +518,9 @@ def verify_stage_result(
     used_steps: set[int] = set()
     executions = 0
     rolls = 0
+    rollovers = 0
+    started_owner: str | None = None
+    start_phase_open = False
     last_save: DeathSaveRolled | None = None
     counts = Counter(stage.kind for stage in facts.stages)
     for stage in facts.stages:
@@ -605,6 +630,9 @@ def verify_stage_result(
                 last_save,
             )
             rolls += int(isinstance(event, AttackRolled))
+            started_owner, start_phase_open = _turn_start_phase(
+                event, started_owner, start_phase_open
+            )
             if isinstance(event, DeathSaveRolled):
                 last_save = event
             if isinstance(event, ActorMoved):
@@ -681,13 +709,13 @@ def verify_stage_result(
             )
             steps[stage.sequence] = current
         elif stage.kind == "budget_reset":
-            _require(
-                intent in {"attack", "pass"}
-                and stage.event_cursor > 0
-                and isinstance(events[stage.event_cursor - 1], TurnStarted),
-                "budget reset lacks the preceding real turn start",
-            )
             owner = snapshot.combat_state.initiative_ids[combat.turn.current_turn_index]
+            _require(
+                intent in {"attack", "pass"} and started_owner == owner and start_phase_open,
+                "budget reset lacks the preceding real turn-start phase",
+            )
+            started_owner = None
+            start_phase_open = False
             for update in stage.actor_updates:
                 if update.actor_id == owner:
                     _bounded_actor(old[owner], update, {"budget", "movement"})
@@ -744,14 +772,22 @@ def verify_stage_result(
             )
         elif stage.kind == "turn_advanced":
             _actor_changes(stage, old, set(actors), {"budget"}, {"movement_remaining"})
+            rollover = combat.turn.round_number > prior_combat.turn.round_number
+            rollovers += int(rollover)
+            end_cursor = stage.event_cursor - int(rollover)
+            ended = events[end_cursor - 1] if end_cursor > 0 else None
             _require(
                 intent in {"attack", "pass"}
-                and stage.event_cursor > 0
-                and isinstance(events[stage.event_cursor - 1], TurnEnded),
+                and isinstance(ended, TurnEnded)
+                and (
+                    not rollover
+                    or events[end_cursor] == RoundEnded(round_number=prior_combat.turn.round_number)
+                ),
                 "turn advance lacks the preceding real turn end",
             )
+            assert isinstance(ended, TurnEnded)
             _require(
-                combat.turn.last_ended_turn == (prior_combat.turn.round_number, request.actor_id),
+                combat.turn.last_ended_turn == (prior_combat.turn.round_number, ended.actor_id),
                 "turn advance ended identity disagrees",
             )
         elif stage.kind == "damage_instance_completed":
@@ -833,6 +869,11 @@ def verify_stage_result(
         and counts["budget_reset"] == sum(isinstance(e, TurnStarted) for e in events)
         and counts["death_save_completed"] == sum(isinstance(e, DeathSaveRolled) for e in events),
         "duplicate or missing turn/save sampling boundary",
+    )
+    _require(
+        rollovers == sum(isinstance(e, RoundEnded) for e in events)
+        and rollovers == sum(isinstance(e, RoundStarted) for e in events),
+        "duplicate or missing Round lifecycle evidence",
     )
     damage_ids = {e.damage_instance_id for e in events if isinstance(e, DamageApplied)}
     _require(

@@ -12,7 +12,15 @@ from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluatio
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_snapshot import capture_evaluation_snapshot
 from dnd5e_engine.evaluation_state import DeathSaveRecord
-from dnd5e_engine.events import Death, DeathSaveRolled, RoundStarted, TurnStarted
+from dnd5e_engine.events import (
+    Death,
+    DeathSaveRolled,
+    RoundEnded,
+    RoundStarted,
+    TurnEnded,
+    TurnPhase,
+    TurnStarted,
+)
 from dnd5e_engine.outcome import DeathRecord
 from dnd5e_engine.specs import GridScene
 from dnd5e_engine.types.conditions import ActiveCondition
@@ -71,7 +79,12 @@ def assert_parity(request, handle, live, result):
         request.state_snapshot,
         GridScene.model_validate(request.state_snapshot.scene_state.grid.model_dump()),
     )
-    assert result.proposed_events == tuple(live.event_log[before_events:])
+    assert tuple(e for e in result.proposed_events if not isinstance(e, RoundEnded)) == tuple(
+        live.event_log[before_events:]
+    )
+    assert [e.round_number for e in result.proposed_events if isinstance(e, RoundEnded)] == [
+        e.round_number - 1 for e in result.proposed_events if isinstance(e, RoundStarted)
+    ]
     assert result.rng_transition.next_state == RNGState.capture(live.rng)
     assert apply_delta(request.state_snapshot, result) == expected
     return expected
@@ -121,7 +134,7 @@ def test_plain_pass_for_pc_and_npc_with_any_ordinary_action_budget(monkeypatch, 
 def test_dying_next_pc_natural_outcomes_and_full_delta(
     monkeypatch, seed, failures, successes, natural, outcome
 ):
-    request, handle, live = turn_case(
+    request, _, _ = turn_case(
         npc=True, seed=seed, dying=True, failures=failures, successes=successes
     )
     before = deepcopy(request)
@@ -133,7 +146,13 @@ def test_dying_next_pc_natural_outcomes_and_full_delta(
     rolled = next(e for e in result.proposed_events if isinstance(e, DeathSaveRolled))
     assert rolled.roll_total == natural
     assert rolled.outcome == outcome
-    after = assert_parity(request, handle, live, result)
+    after = apply_delta(request.state_snapshot, result)
+    assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnStarted)] == (
+        [HERO] if natural == 20 or failures == 2 else [HERO, FOE]
+    )
+    assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnEnded)] == (
+        [FOE] if natural == 20 or failures == 2 else [FOE, HERO]
+    )
     actor = after.character_states[0]
     if natural == 20:
         assert actor.hp_current == 1
@@ -151,19 +170,21 @@ def test_dying_next_pc_natural_outcomes_and_full_delta(
     assert request == before
 
 
-def test_stable_pc_has_no_draw_and_dead_actor_is_skipped(monkeypatch):
-    request, handle, live = turn_case(npc=True, dying=True, successes=3, stable=True)
+def test_stable_pc_completes_turn_and_passes_without_a_draw(monkeypatch):
+    request, _, _ = turn_case(npc=True, dying=True, successes=3, stable=True)
     with monkeypatch.context() as scoped:
         isolate(scoped)
         result = execute(request)
     assert result.status == "accepted"
     assert not result.rng_transition.state_changed
     assert not any(isinstance(e, DeathSaveRolled) for e in result.proposed_events)
-    assert_parity(request, handle, live, result)
+    assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnEnded)] == [FOE, HERO]
+    assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnStarted)] == [HERO, FOE]
 
 
-def test_recorded_dead_next_actor_skips_and_wraps_to_living_actor(monkeypatch):
-    request, handle, live = turn_case()
+@pytest.mark.parametrize("continuing", [False, True])
+def test_pass_checks_terminal_facts_then_skips_recorded_dead(monkeypatch, continuing):
+    request, _, live = turn_case()
     live.initiative[1] = live.initiative[1].model_copy(update={"hp_current": 0, "is_alive": False})
     live.tracked_hp[FOE] = 0
     live.dead_ids.add(FOE)
@@ -179,15 +200,118 @@ def test_recorded_dead_next_actor_skips_and_wraps_to_living_actor(monkeypatch):
     snapshot = capture_evaluation_snapshot(
         live, request.state_snapshot, GridScene(width=3, height=3)
     )
+    other = "npc:continuing"
+    if continuing:
+        state = snapshot.combat_state
+        snapshot = snapshot.model_copy(
+            update={
+                "character_states": (
+                    *snapshot.character_states,
+                    request.state_snapshot.character_states[1].model_copy(
+                        update={"entity_id": other}
+                    ),
+                ),
+                "combat_state": state.model_copy(
+                    update={
+                        "initiative_ids": (*state.initiative_ids, other),
+                        "encounter_ids": state.encounter_ids | {other},
+                        "actor_zone": {**state.actor_zone, other: "2,2"},
+                        "movement_ledgers": {
+                            **state.movement_ledgers,
+                            other: state.movement_ledgers[FOE],
+                        },
+                        "xp_value_by_entity": {**state.xp_value_by_entity, other: 0},
+                    }
+                ),
+            }
+        )
     request = request.model_copy(update={"state_snapshot": snapshot})
     with monkeypatch.context() as scoped:
         isolate(scoped)
         result = execute(request)
-    after = assert_parity(request, handle, live, result)
-    assert after.combat_state.round_number == 2
+    assert result.status == "accepted", result.error
+    after = apply_delta(snapshot, result)
+    assert after.combat_state.round_number == 1
+    assert after.combat_state.last_ended_turn == (1, HERO)
+    if continuing:
+        assert after.combat_state.turn_serial == snapshot.combat_state.turn_serial + 1
+        assert after.combat_state.current_turn_index == 2
+        assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnPhase)] == [
+            HERO,
+            other,
+        ]
+    else:
+        assert after.combat_state.current_turn_index == 0
+        assert after.combat_state.turn_serial == snapshot.combat_state.turn_serial
+        assert [e.type for e in result.proposed_events] == [
+            "intent_submitted",
+            "turn_phase",
+            "turn_ended",
+        ]
+        repeat = execute(request.model_copy(update={"state_snapshot": after}))
+        assert repeat.status == "rejected"
+        assert repeat.error.code == "turn.already_ended"
+        assert repeat.proposed_events == ()
+        assert repeat.state_delta is repeat.rng_transition is None
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_auto_handoff_follows_real_turns_until_recovery_or_no_progress(stable):
+    request, _, live = turn_case(
+        npc=True, dying=True, seed=9, successes=3 if stable else 0, stable=stable
+    )
+    condition = ActiveCondition(
+        condition="incapacitated", source_entity_id="implied:event", scope="combat"
+    )
+    live.initiative[1] = live.initiative[1].model_copy(update={"conditions": [condition]})
+    live.active_conditions[FOE] = {"incapacitated"}
+    snapshot = capture_evaluation_snapshot(
+        live, request.state_snapshot, GridScene(width=3, height=3)
+    )
+    request = request.model_copy(update={"state_snapshot": snapshot})
+    original = deepcopy(request)
+    result = execute(request)
+    assert request == original
+    if stable:
+        assert result.status == "unsupported"
+        assert result.error.code == "turn.no_progress"
+        assert result.proposed_events == ()
+        assert result.state_delta is result.rng_transition is None
+        return
+    assert result.status == "accepted", result.error
+    assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnStarted)] == [
+        HERO,
+        FOE,
+        HERO,
+    ]
+    assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnEnded)] == [
+        FOE,
+        HERO,
+        FOE,
+    ]
+    assert [
+        (e.phase, e.actor_id, e.round_number)
+        for e in result.proposed_events
+        if isinstance(e, TurnPhase)
+    ] == [
+        ("turn_end", FOE, 1),
+        ("round_start", None, 2),
+        ("turn_start", HERO, 2),
+        ("turn_end", HERO, 2),
+        ("turn_start", FOE, 2),
+        ("turn_end", FOE, 2),
+        ("round_start", None, 3),
+        ("turn_start", HERO, 3),
+    ]
+    assert [e.round_number for e in result.proposed_events if isinstance(e, RoundEnded)] == [1, 2]
+    assert [e.roll_total for e in result.proposed_events if isinstance(e, DeathSaveRolled)] == [
+        15,
+        20,
+    ]
+    after = apply_delta(snapshot, result)
+    assert after.combat_state.round_number == 3
     assert after.combat_state.current_turn_index == 0
-    assert [e.actor_id for e in result.proposed_events if isinstance(e, TurnStarted)] == [HERO]
-    assert len([e for e in result.proposed_events if isinstance(e, RoundStarted)]) == 1
+    assert after.character_states[0].hp_current == 1
 
 
 def test_two_rounds_repeat_concurrently_and_guard_stale_budget(monkeypatch):

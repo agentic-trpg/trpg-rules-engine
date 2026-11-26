@@ -84,6 +84,7 @@ def snapshot_support_failure(
     reviewed_closure: bool = False,
     reviewed_dying: bool = False,
     reviewed_linked_hold_conditions: bool = False,
+    reviewed_turn_incapacity: bool = False,
     reviewed_fear_presence: bool = False,
 ) -> str | None:
     """Return a reason when snapshot mechanics exceed the supported operation profile.
@@ -104,6 +105,7 @@ def snapshot_support_failure(
             snapshot,
             reviewed_region_conditions=reviewed_region_conditions,
             reviewed_fear_presence=reviewed_fear_presence,
+            reviewed_turn_incapacity=reviewed_turn_incapacity,
         )
     if failure:
         return failure

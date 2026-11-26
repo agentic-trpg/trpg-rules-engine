@@ -293,7 +293,9 @@ class EffectTurnComputation(CombatComputation):
         shared = {
             status
             for other in self.state.conditions_by_effect
-            if other.identity != identity and other.identity[1] == effect.id
+            if other.identity != identity
+            and other.identity[0] == effect.target_id
+            and other.identity[1] == effect.id
             for status in other.statuses
         }
         remaining = conditions_after_effect_expiry(

@@ -300,6 +300,60 @@ def test_stateless_boundary_reads_each_prior_effect_result_in_list_order(expiry_
     )
 
 
+def test_expiry_same_effect_id_on_other_actor_keeps_only_other_lineage():
+    """A matching effect ID on another target cannot preserve this target's condition."""
+    request, _, _, _ = effect_case()
+    snapshot = request.state_snapshot
+    first = snapshot.effect_states[0]
+    first_id = (first.target_id, first.id, first.origin)
+    other = first.model_copy(update={"target_id": HERO, "origin": "source:other-target"})
+    other_id = (other.target_id, other.id, other.origin)
+    other_condition = next(
+        actor.conditions[0]
+        for actor in snapshot.character_states
+        if actor.entity_id == first.target_id
+    )
+    snapshot = snapshot.model_copy(
+        update={
+            "effect_states": (first, other),
+            "character_states": tuple(
+                actor.model_copy(update={"conditions": [other_condition]})
+                if actor.entity_id == HERO
+                else actor
+                for actor in snapshot.character_states
+            ),
+            "combat_state": snapshot.combat_state.model_copy(
+                update={
+                    "effect_lifecycles": (
+                        *snapshot.combat_state.effect_lifecycles,
+                        LifecycleRecord(
+                            identity=other_id,
+                            state=replace(
+                                snapshot.combat_state.effect_lifecycles[0].state,
+                                identity=other_id,
+                            ),
+                        ),
+                    ),
+                    "conditions_by_effect": (
+                        *snapshot.combat_state.conditions_by_effect,
+                        ConditionLink(identity=other_id, statuses=["poisoned"]),
+                    ),
+                }
+            ),
+        }
+    )
+    candidate = evaluation_effect_turn.EffectTurnComputation(snapshot, Random(0))
+    candidate.expire_effect(first_id, "duration")
+    assert candidate.effects == [other]
+    assert [record.identity for record in candidate.state.effect_lifecycles] == [other_id]
+    assert [record.identity for record in candidate.state.conditions_by_effect] == [other_id]
+    assert not candidate.actors[first.target_id].conditions
+    assert [condition.condition for condition in candidate.actors[HERO].conditions] == ["poisoned"]
+    assert [event.target_id for event in candidate.events if event.type == "condition_removed"] == [
+        first.target_id
+    ]
+
+
 def test_source_turn_and_already_processed_target_boundary_do_not_draw(monkeypatch):
     request, handle, live, loader = effect_case(ended_target=False)
     with monkeypatch.context() as scoped:

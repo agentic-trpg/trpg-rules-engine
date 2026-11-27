@@ -329,6 +329,8 @@ def operation_dependencies(
     Other effects, reactions and non-class mechanics retain ordinary guards.
     Attacks and neutral turn progression admit only checked stat-block traits
     whose current attack rule or turn neutrality is reviewed.
+    Ordinary attacks also retain a permanent implied Incapacitated condition
+    on a neighboring enemy so ranged-close-combat eligibility can be checked.
     """
     from dnd5e_engine.evaluation_preflight import snapshot_support_failure
 
@@ -387,10 +389,11 @@ def operation_dependencies(
             if not reviewed_region_conditions and any(
                 c.condition != "prone"
                 and not (reviewed_fear_presence and c.condition == "frightened")
+                and not (reviewed_turn_incapacity and c.condition == "incapacitated")
                 for a in snapshot.character_states
                 for c in a.conditions
             ):
-                return "only reviewed permanent implied Prone can compose with Sap attacks"
+                return "only reviewed durable conditions can compose with Sap attacks"
             if any(
                 c.condition == "prone" for a in snapshot.character_states for c in a.conditions
             ) and loader.get_condition("prone") != canonical.get_condition("prone"):
@@ -406,10 +409,22 @@ def operation_dependencies(
                 not in (None, canonical.get_condition("frightened"))
             ):
                 return "Frightened condition differs from reviewed canonical clauses"
+            if (
+                reviewed_turn_incapacity
+                and any(
+                    c.condition == "incapacitated"
+                    for a in snapshot.character_states
+                    for c in a.conditions
+                )
+                and loader.get_condition("incapacitated")
+                != canonical.get_condition("incapacitated")
+            ):
+                return "Incapacitated condition differs from reviewed canonical clauses"
             if failure := turn_lifecycle_support_failure(
                 snapshot,
                 reviewed_region_conditions=reviewed_region_conditions,
                 reviewed_fear_presence=reviewed_fear_presence,
+                reviewed_turn_incapacity=reviewed_turn_incapacity,
             ):
                 return failure
         actors = {a.entity_id: a for a in snapshot.character_states}

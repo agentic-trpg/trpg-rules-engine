@@ -24,7 +24,14 @@ from tests.test_npc_availability import NPC_TEMPLATE, npc_case
 ALLY = "mon:123456789abc"
 
 
-def _trait_attack(*, adjacent: bool, sunlight: bool, amphibious: bool = False):
+def _trait_attack(
+    *,
+    adjacent: bool,
+    sunlight: bool,
+    amphibious: bool = False,
+    target_prone: bool = False,
+    target_sees_attacker: bool = True,
+):
     """Supply a bound NPC and current positions with one actual ally."""
     request, _, _, old_loader = npc_case()
     canonical = BundledAssetLoader()
@@ -32,7 +39,11 @@ def _trait_attack(*, adjacent: bool, sunlight: bool, amphibious: bool = False):
     if amphibious:
         traits = [*traits, canonical.get_monster("giant-toad").special_abilities[0]]
     monster = old_loader.get_monster(NPC_TEMPLATE).model_copy(update={"special_abilities": traits})
-    loader = MemoryAssetLoader(items=[old_loader.get_item(WEAPON)], monsters=[monster])
+    loader = MemoryAssetLoader(
+        items=[old_loader.get_item(WEAPON)],
+        monsters=[monster],
+        conditions=[canonical.get_condition("prone")] if target_prone else [],
+    )
     snapshot = request.state_snapshot
     actors = []
     for actor in snapshot.character_states:
@@ -45,6 +56,20 @@ def _trait_attack(*, adjacent: bool, sunlight: bool, amphibious: bool = False):
             weapon_grip="none",
             other_hand_occupied=False,
         )
+        if actor.entity_id == HERO and target_prone:
+            wire["conditions"] = [
+                *wire["conditions"],
+                ConditionRecord(
+                    condition="prone",
+                    source_entity_id="implied:event",
+                    scope="combat",
+                    duration_rounds=None,
+                    save_dc=None,
+                    applied_round=0,
+                    exhaustion_level=1,
+                    source_effect_id=None,
+                ),
+            ]
         actors.append(CharacterStateV2.model_validate(wire))
     actors = tuple(actors)
     foe = next(actor for actor in actors if actor.entity_id == FOE)
@@ -83,7 +108,11 @@ def _trait_attack(*, adjacent: bool, sunlight: bool, amphibious: bool = False):
         }
     )
     facts = tuple(
-        CreatureSightFact(need=need, visible=True) for need in attack_fact_needs(request, loader)
+        CreatureSightFact(
+            need=need,
+            visible=target_sees_attacker if need.observer_id == HERO else True,
+        )
+        for need in attack_fact_needs(request, loader)
     )
     request = request.model_copy(update={"creature_sight_facts": facts})
     query = ActionAvailabilityRequest(
@@ -129,6 +158,32 @@ def test_bound_monster_attack_traits_in_query_and_submit(
     assert roll.advantage == mode
     assert ("trait:PackTactics" in roll.advantage_sources) == advantage
     assert ("trait:SunlightSensitivity" in roll.disadvantage_sources) == disadvantage
+
+
+def test_four_distinct_bound_sources_keep_all_reasons_under_cancellation():
+    """Pack, Prone and unseen remain distinct against sunlight on one roll."""
+    request, query, loader = _trait_attack(
+        adjacent=True,
+        sunlight=True,
+        target_prone=True,
+        target_sees_attacker=False,
+    )
+    preview = query_action_availability(query, loader=loader)
+    assert preview.status == "available", preview.reason
+    assert preview.hit_preview.status == "known"
+    assert preview.hit_preview.mode == "normal"
+    assert set(preview.hit_preview.advantage_reasons) == {
+        "trait:PackTactics",
+        "target:Prone",
+        "unseen",
+    }
+    assert preview.hit_preview.disadvantage_reasons == ("trait:SunlightSensitivity",)
+    result = asyncio.run(evaluate(request, loader=loader))
+    assert result.status == "accepted", result.error
+    roll = next(event for event in result.proposed_events if isinstance(event, AttackRolled))
+    assert roll.advantage == "normal"
+    assert set(roll.advantage_sources) == {"trait:PackTactics", "target:Prone", "unseen"}
+    assert roll.disadvantage_sources == ["trait:SunlightSensitivity"]
 
 
 def test_sunlight_override_removes_only_sunlight_sensitivity():

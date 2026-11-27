@@ -21,7 +21,7 @@ from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_pre_attack import sanctuary_application
 from dnd5e_engine.evaluation_preflight import prepare_attack
 from dnd5e_engine.evaluation_state import CombatSnapshot
-from dnd5e_engine.events import AttackMissedPosition
+from dnd5e_engine.events import AttackMissedPosition, AttackRolled, DamageApplied, Death
 from dnd5e_engine.spatial import parse_cell
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_hit_preview import _current_attack
@@ -63,6 +63,10 @@ def test_empty_adjacent_aim_spends_attack_and_records_roll_without_target() -> N
     assert available.status == "available"
     assert available.hit_preview is not None
     assert available.hit_preview.status == "unknown"
+    occupied_query = query.model_copy(
+        update={"payload": query.payload.model_copy(update={"target_cell": state.actor_zone[FOE]})}
+    )
+    assert query_action_availability(occupied_query, loader=loader) == available
     needs = attack_fact_needs(request, loader)
     request = request.model_copy(
         update={
@@ -77,6 +81,81 @@ def test_empty_adjacent_aim_spends_attack_and_records_roll_without_target() -> N
     assert result.rng_transition.state_changed
     assert any(isinstance(event, AttackMissedPosition) for event in result.proposed_events)
     assert all(getattr(event, "target_id", None) is None for event in result.proposed_events)
+
+
+@pytest.mark.parametrize("target_hp", [100, 1])
+def test_occupied_aim_verifies_the_same_stages_as_a_named_target(target_hp: int) -> None:
+    """Bind occupied-cell roll, damage, and death evidence to the input occupant."""
+    base, loader = _current_attack(target_ac=1)
+    snapshot = base.state_snapshot
+    assert isinstance(snapshot, CombatSnapshot)
+    snapshot = snapshot.model_copy(
+        update={
+            "character_states": tuple(
+                actor.model_copy(update={"hp_current": target_hp})
+                if actor.entity_id == FOE
+                else actor
+                for actor in snapshot.character_states
+            )
+        }
+    )
+    named = RuleEvaluationRequest.model_validate(
+        base.model_copy(
+            update={
+                "schema_version": "engine-evaluation/49",
+                "state_snapshot": snapshot,
+                "faerie_fire_visual_facts": (),
+            }
+        )
+    )
+    named = named.model_copy(
+        update={
+            "creature_sight_facts": tuple(
+                CreatureSightFact(need=need, visible=True)
+                for need in attack_fact_needs(named, loader)
+            )
+        }
+    )
+    aimed = RuleEvaluationRequest.model_validate(
+        named.model_copy(
+            update={
+                "payload": named.payload.model_copy(
+                    update={"target_id": None, "target_cell": snapshot.combat_state.actor_zone[FOE]}
+                )
+            }
+        )
+    )
+    expected = asyncio.run(evaluate(named, loader=loader))
+    result = asyncio.run(evaluate(aimed, loader=loader))
+    assert expected.status == result.status == "accepted"
+    assert result.stage_facts is not None
+    assert result.stage_facts.coverage == "complete"
+    assert result.stage_facts == expected.stage_facts
+    assert result.proposed_events == expected.proposed_events
+    assert result.state_delta == expected.state_delta
+    assert result.rng_transition == expected.rng_transition
+    assert any(isinstance(event, DamageApplied) for event in result.proposed_events)
+    assert any(isinstance(event, Death) for event in result.proposed_events) == (target_hp == 1)
+    result.verify_request(aimed)
+
+    other_cell = aimed.model_copy(
+        update={"payload": aimed.payload.model_copy(update={"target_cell": "0,1"})}
+    )
+    with pytest.raises(ValueError, match="exactly one aim cell occupant"):
+        result.verify_request(other_cell)
+
+    forged = result.model_copy(
+        update={
+            "proposed_events": tuple(
+                event.model_copy(update={"target_id": HERO})
+                if isinstance(event, AttackRolled)
+                else event
+                for event in result.proposed_events
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="attack event differs from basic request"):
+        forged.verify_request(aimed)
 
 
 def test_ward_profile_accepts_canonical_application_and_rejects_tampered_dc() -> None:

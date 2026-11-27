@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from dnd5e_engine import evaluation_delta as delta
 from dnd5e_engine.activities.passive_stats import CombatantMovementModes
+from dnd5e_engine.evaluation_preflight import attack_position_occupants
 from dnd5e_engine.evaluation_stage_capture import stage_profile_reason
 from dnd5e_engine.evaluation_stages import (
     EventStageFacts,
@@ -49,7 +50,7 @@ from dnd5e_engine.spatial import GridTopology
 from dnd5e_engine.specs import GridScene
 
 if TYPE_CHECKING:
-    from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest
+    from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
 
 
 def _require(value: bool, reason: str) -> None:
@@ -456,6 +457,18 @@ def _turn_start_phase(
     return owner, phase_open
 
 
+def _requested_target(
+    snapshot: CombatSnapshot, actor_id: str, payload: "CombatIntentPayload"
+) -> str | None:
+    """Resolve a named target or the unique occupant required by complete attack stages."""
+    if payload.target_cell is None:
+        return payload.target_id
+    occupants = attack_position_occupants(snapshot.combat_state, actor_id, payload.target_cell)
+    _require(len(occupants) == 1, "complete attack stages require exactly one aim cell occupant")
+    (target_id,) = occupants
+    return target_id
+
+
 def verify_stage_result(
     facts: EventStageFacts,
     request: "RuleEvaluationRequest",
@@ -466,9 +479,10 @@ def verify_stage_result(
 
     Check participant coverage and stage/reference ordering, replay the supported actor
     and combat fact transitions, and validate event-specific semantics and movement
-    geometry. Compare the final projection with guarded Delta operations. Uncovered
-    metadata is handled explicitly; this check neither executes the action nor redraws
-    RNG.
+    geometry. For occupied-cell attacks, bind the events and consequences to the
+    occupant resolved from the original snapshot. Compare the final projection
+    with guarded Delta operations. Uncovered metadata is handled explicitly.
+    Verification uses only the supplied evidence and the fixed request.
     """
     if facts.coverage == "uncovered":
         return
@@ -488,6 +502,7 @@ def verify_stage_result(
         and stage_profile_reason(snapshot) is None,
         "request is outside the complete stage profile",
     )
+    target_id = _requested_target(snapshot, request.actor_id, payload)
     facts.verify_input(snapshot, events)
     _require(
         facts.participant_ids == tuple(sorted(a.entity_id for a in snapshot.character_states)),
@@ -587,7 +602,7 @@ def verify_stage_result(
                 )
                 _require(
                     all(
-                        identity == payload.target_id
+                        identity == target_id
                         and actors[identity].hp_current == 0
                         and (
                             event is None
@@ -624,7 +639,7 @@ def verify_stage_result(
                 old,
                 snapshot,
                 request.actor_id,
-                payload.target_id,
+                target_id,
                 intent,
                 steps,
                 last_save,
@@ -794,13 +809,13 @@ def verify_stage_result(
             _actor_changes(
                 stage,
                 old,
-                {payload.target_id or ""},
+                {target_id or ""},
                 {"death", "conditions", "budget"},
                 {"movement_remaining"},
             )
             _require(
                 intent == "attack"
-                and set(old) <= {payload.target_id}
+                and set(old) <= {target_id}
                 and any(isinstance(e, DamageApplied) for e in events[: stage.event_cursor]),
                 "damage completion lacks an actual damage instance",
             )

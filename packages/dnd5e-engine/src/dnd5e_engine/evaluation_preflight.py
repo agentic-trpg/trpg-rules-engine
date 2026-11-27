@@ -26,7 +26,7 @@ from dnd5e_engine.evaluation_death import (
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_reaction_state import OpportunityAttackState, OpportunityDeclineState
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset
-from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot
+from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot, CombatState
 from dnd5e_engine.events import AttackFailed, CastFailed, DamageType
 from dnd5e_engine.intents import IntentRejectedError
 from dnd5e_engine.spatial import GridTopology, parse_cell
@@ -791,6 +791,15 @@ def _attack_dependencies(
     )
 
 
+def attack_position_occupants(state: CombatState, actor_id: str, cell: str) -> tuple[str, ...]:
+    """Read the other occupants of an attack's aim cell from the fixed combat state."""
+    return tuple(
+        entity_id
+        for entity_id, position in state.actor_zone.items()
+        if position == cell and entity_id != actor_id
+    )
+
+
 def _empty_position_admission(
     snapshot: CombatSnapshot,
     actor: Combatant,
@@ -963,12 +972,7 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
                 stat_block_item_range,
                 actors,
             )
-        cell = intent.target_cell
-        occupants = tuple(
-            entity_id
-            for entity_id, position in state.actor_zone.items()
-            if position == cell and entity_id != actor_id
-        )
+        occupants = attack_position_occupants(state, actor_id, intent.target_cell)
         if len(occupants) > 1:
             return refused("unsupported", "attack.position", "aim cell has ambiguous occupancy")
         if not occupants:

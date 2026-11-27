@@ -395,6 +395,7 @@ def _evaluate_turn_phases(
             loader,
             turn_lifecycle=True,
             movement=True,
+            allow_authored_cover=True,
             reviewed_reactions=bool(state.pending_reactions),
             attack=bool(state.pending_reactions),
             equipped=True,

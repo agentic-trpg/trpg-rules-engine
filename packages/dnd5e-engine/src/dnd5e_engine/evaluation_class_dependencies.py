@@ -301,6 +301,7 @@ def operation_dependencies(
     turn_lifecycle: bool = False,
     allow_difficult_terrain: bool = False,
     attack: bool = False,
+    allow_authored_cover: bool = False,
     reviewed_reactions: bool = False,
     equipped: bool = False,
     reviewed_sap: bool = False,
@@ -317,6 +318,8 @@ def operation_dependencies(
     """Pass/reset, walking, initialization and closure do not activate these grants.
 
     Attack/AC/damage/save operations must supply their own reviewed profile.
+    Authored cover is an independent inert snapshot input for foundation and
+    neutral turn checks; callers opt in without enabling movement geometry.
     Any world effect must already have been verified by the requesting operation.
     Plain Pass can keep reviewed stowed healing potions in the equipment closure.
     Foundation admission and neutral Pass can opt in to the reviewed Lore Bard.
@@ -417,6 +420,7 @@ def operation_dependencies(
         turn_lifecycle=turn_lifecycle,
         allow_difficult_terrain=allow_difficult_terrain,
         attack_geometry=attack,
+        allow_authored_cover=allow_authored_cover,
         actor_dependencies=dependencies,
         reviewed_reactions=reviewed_reactions,
         reviewed_sap=reviewed_sap,

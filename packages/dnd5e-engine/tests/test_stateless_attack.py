@@ -169,7 +169,13 @@ def test_instance_attack_admits_difficult_terrain_with_other_grid_checks_intact(
     )
     availability = query_action_availability(query, loader=live.ruleset_loader)
     result = execute(request, live.ruleset_loader)
-    if obstruction:
+    if "cover_cells" in obstruction or "wall_segments" in obstruction:
+        assert (availability.status, result.status) == ("unavailable", "rejected")
+        assert availability.reason.code == result.error.code == "total_cover"
+        assert result.state_delta is None
+        assert result.proposed_events == ()
+        assert result.rng_transition is None
+    elif obstruction:
         assert (availability.status, result.status) == ("unknown", "unsupported")
         assert availability.reason.code == result.error.code == "snapshot.capability"
         assert result.state_delta is None

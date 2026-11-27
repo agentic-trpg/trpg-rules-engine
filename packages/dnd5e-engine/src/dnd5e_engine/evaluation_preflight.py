@@ -89,6 +89,7 @@ def snapshot_support_failure(
     movement: bool = False,
     allow_difficult_terrain: bool = False,
     attack_geometry: bool = False,
+    allow_authored_cover: bool = False,
     actor_dependencies: Callable[[CharacterStateV2], str | None] | None = None,
     reviewed_reactions: bool = False,
     reviewed_effects: bool = False,
@@ -106,6 +107,8 @@ def snapshot_support_failure(
 
     Movement evaluates terrain costs. Ordinary attacks can admit terrain as an
     independent input without enabling movement geometry.
+    Authored cover can be carried through a neutral phase once its cells are
+    validated; it does not enable walls, blocked cells or difficult terrain.
     Closure can admit reviewed implied life conditions of dead or dying Characters.
     A composed profile may independently validate a dying character's conditions.
     """
@@ -165,7 +168,7 @@ def snapshot_support_failure(
     if (
         (grid.blocked_cells and not (movement or attack_geometry))
         or (grid.wall_segments and not (movement or attack_geometry))
-        or (grid.cover_cells and not attack_geometry)
+        or (grid.cover_cells and not (attack_geometry or allow_authored_cover))
         or (grid.difficult_terrain_cells and not (movement or allow_difficult_terrain))
         or grid.lighting
         or grid.obscurement_cells
@@ -175,6 +178,15 @@ def snapshot_support_failure(
         or grid.magical_darkness_cells
     ):
         return "only a plain, brightly lit grid is admitted"
+    # Static cover is inert during neutral turn/foundation checks, but those
+    # checks must retain valid geometry for a later attack to adjudicate.
+    for cell in grid.cover_cells:
+        try:
+            col, row = parse_cell(cell)
+        except ValueError:
+            return "cover cells must be canonical cells within the supplied grid"
+        if cell != f"{col},{row}" or not (0 <= col < grid.width and 0 <= row < grid.height):
+            return "cover cells must be canonical cells within the supplied grid"
     for cell in state.actor_zone.values():
         col, row = parse_cell(cell)
         if cell != f"{col},{row}" or not (0 <= col < grid.width and 0 <= row < grid.height):

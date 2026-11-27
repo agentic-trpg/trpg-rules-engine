@@ -2,14 +2,29 @@
 
 import copy
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TypedDict
 
 from dnd5e_srd_data.loader import AssetLoader
 
+from dnd5e_engine import attack_rules
+from dnd5e_engine.action_policy import grant_payment_for_effect
 from dnd5e_engine.activities.context import AttackHitContext
-from dnd5e_engine.evaluation_attack import HasteAttackResult, attack_sight_values, execute_attack
+from dnd5e_engine.attack_advantage import (
+    faerie_fire_attack_sources,
+    faerie_fire_binding_failure,
+)
+from dnd5e_engine.evaluation_attack import (
+    HasteAttackResult,
+    attack_sight_values,
+    empty_position_advantage_sight_values,
+    execute_attack,
+    execute_empty_attack,
+)
+from dnd5e_engine.evaluation_check_facts import AttackVisualEffectFact, CreatureSightFact
 from dnd5e_engine.evaluation_checks import evaluate_check
 from dnd5e_engine.evaluation_closure import evaluate_closure
+from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import (
     CombatIntentPayload,
     EvaluationVersion,
@@ -20,14 +35,20 @@ from dnd5e_engine.evaluation_contracts import (
     RuleEvaluationRequest,
     RuleEvaluationResult,
 )
+from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_equipment_dependencies import snapshot_equipment_kind_failure
 from dnd5e_engine.evaluation_items import evaluate_exploration_item, evaluate_item
 from dnd5e_engine.evaluation_movement import evaluate_movement
 from dnd5e_engine.evaluation_opportunity import ordinary_attack_opportunity_failure
-from dnd5e_engine.evaluation_preflight import AttackPlan, prepare_attack
+from dnd5e_engine.evaluation_pre_attack import (
+    PreAttackResolution,
+    prepare_pre_attack,
+    resolve_pre_attack,
+)
+from dnd5e_engine.evaluation_preflight import AttackPlan, EmptyAttackPlan, prepare_attack
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
 from dnd5e_engine.evaluation_rest import evaluate_rest
-from dnd5e_engine.evaluation_rng import RNGTransition
+from dnd5e_engine.evaluation_rng import RNGContext, RNGState, RNGTransition
 from dnd5e_engine.evaluation_ruleset import RulesetBinding, get_default_ruleset, verify_ruleset
 from dnd5e_engine.evaluation_saves import _held_inspiration, evaluate_save
 from dnd5e_engine.evaluation_spell_termination import (
@@ -40,7 +61,13 @@ from dnd5e_engine.evaluation_spells import evaluate_invocation
 from dnd5e_engine.evaluation_stages import EventStageFacts
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd5e_engine.evaluation_turn import TurnEvaluation, _refuse, evaluate_turn
+from dnd5e_engine.events import IntentSubmitted
 from dnd5e_engine.lib_loader import scoped_lib_loader
+from dnd5e_engine.turn_rules import (
+    ordinary_action_payment,
+    record_budget_changes,
+    spend_attack_budget,
+)
 
 
 class _ResultIdentity(TypedDict):
@@ -119,7 +146,15 @@ def _attack_sight_rejection(
     """Refuse missing directional sight before attack payment or RNG restore."""
     if not isinstance(request.state_snapshot, CombatSnapshot):
         raise EvaluationInvariantError("attack sight requires a combat snapshot")
-    if attack_sight_values(request.state_snapshot, plan, request.creature_sight_facts) is None:
+    if (
+        attack_sight_values(
+            request.state_snapshot,
+            plan,
+            request.creature_sight_facts,
+            directional=request.schema_version == "engine-evaluation/49",
+        )
+        is None
+    ):
         return _turn_result(
             common,
             _refuse("unsupported", "attack.sight", "attack requires exact creature sight facts"),
@@ -183,6 +218,227 @@ def _evaluate_bound_save(
         result = _turn_result(common, evaluate_save(request, loader))
     result.verify_request(request, loader=loader)
     return result
+
+
+@dataclass(frozen=True)
+class PendingPreAttackChoice:
+    """Hold an uncommitted save prefix and RNG state for one in-process retarget choice."""
+
+    original_request: RuleEvaluationRequest
+    current_request: RuleEvaluationRequest
+    saves: tuple[PreAttackResolution, ...]
+    rng_state: RNGState
+    blocked_target_ids: frozenset[str]
+    action_grant: EffectState | None
+
+
+def _merge_pre_attack_result(
+    original: RuleEvaluationRequest,
+    current: RuleEvaluationRequest,
+    saves: tuple[PreAttackResolution, ...],
+    result: RuleEvaluationResult,
+) -> tuple[RuleEvaluationRequest, RuleEvaluationResult]:
+    """Attach earlier save evidence and the complete RNG transition to a final proposal."""
+    if result.status != "accepted" or result.rng_transition is None:
+        raise ValueError("a pre-attack save prefix requires accepted final attack resolution")
+    transition = RNGTransition(
+        stream_id=original.rng_context.stream_id,
+        input_version=original.rng_context.version,
+        input_state=original.rng_context.state,
+        next_state=result.rng_transition.next_state,
+        state_changed=original.rng_context.state != result.rng_transition.next_state,
+    )
+    merged = result.model_copy(
+        update={
+            "proposed_events": tuple(save.save for save in saves) + result.proposed_events,
+            "rng_transition": transition,
+            "stage_facts": EventStageFacts.uncovered("complex_mechanics"),
+        }
+    )
+    merged.verify_request(current)
+    return current, merged
+
+
+def _same_pre_attack_dependencies(before: CombatSnapshot, after: CombatSnapshot) -> bool:
+    """Allow a retarget ray refresh while keeping the already rolled save's facts fixed."""
+    return (
+        before.snapshot_schema_version == after.snapshot_schema_version
+        and before.session_id == after.session_id
+        and before.world_version == after.world_version
+        and before.character_states == after.character_states
+        and before.combat_state == after.combat_state
+        and before.effect_states == after.effect_states
+        and before.inventory_state == after.inventory_state
+        and before.resource_state == after.resource_state
+        and before.casting_state == after.casting_state
+        and before.scene_state.model_dump(exclude={"grid"})
+        == after.scene_state.model_dump(exclude={"grid"})
+    )
+
+
+async def _continue_pre_attack(
+    original: RuleEvaluationRequest,
+    current: RuleEvaluationRequest,
+    saves: tuple[PreAttackResolution, ...],
+    rng_state: RNGState,
+    blocked: frozenset[str],
+    loader: AssetLoader,
+) -> tuple[RuleEvaluationRequest, RuleEvaluationResult] | PendingPreAttackChoice:
+    """Recheck a chosen target, then continue from the saved RNG without rerolling."""
+    snapshot = current.state_snapshot
+    payload = current.payload
+    if not isinstance(snapshot, CombatSnapshot) or not isinstance(payload, CombatIntentPayload):
+        raise TypeError("pre-attack continuation requires a combat attack")
+    with scoped_lib_loader(loader):
+        admission = prepare_attack(snapshot, current.actor_id, payload, loader, common_weapons=True)
+        if admission.status != "accepted" or not isinstance(admission.plan, AttackPlan):
+            raise ValueError("chosen target failed attack admission")
+        sight = attack_sight_values(
+            snapshot, admission.plan, current.creature_sight_facts, directional=True
+        )
+        if sight is None:
+            raise ValueError("chosen target requires exact directed sight facts")
+        if (
+            faerie_fire_attack_sources(
+                current.faerie_fire_visual_facts,
+                target_id=admission.plan.target.entity_id,
+                attacker_sees_target=sight.attacker_sees_target,
+            )
+            is None
+        ):
+            raise ValueError("chosen target requires exact visual effect facts")
+        if failure := faerie_fire_binding_failure(current.faerie_fire_visual_facts, loader):
+            raise ValueError(failure)
+        gate = prepare_pre_attack(snapshot, admission.plan, loader)
+    if gate is not None:
+        rng = rng_state.restore()
+        resolution = resolve_pre_attack(gate, rng)
+        saves += (resolution,)
+        rng_state = RNGState.capture(rng)
+        if resolution.decision == "choose_or_lose":
+            return PendingPreAttackChoice(
+                original,
+                current,
+                saves,
+                rng_state,
+                blocked | {gate.target_id},
+                admission.plan.action_grant,
+            )
+    advanced = current.model_copy(
+        update={
+            "rng_context": RNGContext(
+                stream_id=current.rng_context.stream_id,
+                version=current.rng_context.version,
+                state=rng_state,
+            )
+        }
+    )
+    result = await _evaluate(advanced, loader=loader)
+    return _merge_pre_attack_result(original, current, saves, result)
+
+
+async def evaluate_attack_with_gate(
+    request: RuleEvaluationRequest, *, loader: AssetLoader | None = None
+) -> tuple[RuleEvaluationRequest, RuleEvaluationResult] | PendingPreAttackChoice:
+    """Evaluate an attack with any current pre-roll save and a private choice boundary."""
+    request = RuleEvaluationRequest.model_validate(copy.deepcopy(request))
+    if (
+        request.schema_version != "engine-evaluation/49"
+        or request.operation_kind != "combat.intent"
+        or not isinstance(request.state_snapshot, CombatSnapshot)
+        or not isinstance(request.payload, CombatIntentPayload)
+        or request.payload.intent_type != "attack"
+    ):
+        raise ValueError("gate evaluation requires an evaluation/49 combat attack")
+    assets = loader if loader is not None else get_default_ruleset()
+    verify_ruleset(request.ruleset_binding, assets)
+    if not any(effect.id == "effect:warded" for effect in request.state_snapshot.effect_states):
+        return request, await _evaluate(request, loader=assets)
+    return await _continue_pre_attack(
+        request,
+        request,
+        (),
+        request.rng_context.state,
+        frozenset(),
+        assets,
+    )
+
+
+async def resume_attack_after_gate(
+    pending: PendingPreAttackChoice,
+    target_id: str | None,
+    *,
+    loader: AssetLoader | None = None,
+    creature_sight_facts: tuple[CreatureSightFact, ...] = (),
+    state_snapshot: CombatSnapshot | None = None,
+    faerie_fire_visual_facts: tuple[AttackVisualEffectFact, ...] | None = None,
+) -> tuple[RuleEvaluationRequest, RuleEvaluationResult] | PendingPreAttackChoice:
+    """Forfeit or retarget a blocked attack using only its retained save/RNG prefix."""
+    assets = loader if loader is not None else get_default_ruleset()
+    original = pending.original_request
+    verify_ruleset(original.ruleset_binding, assets)
+    if target_id is None:
+        snapshot = original.state_snapshot
+        assert isinstance(snapshot, CombatSnapshot)
+        computation = CombatComputation(snapshot, pending.rng_state.restore())
+        before = computation.actors[original.actor_id]
+        computation.emit(
+            IntentSubmitted(
+                actor_id=original.actor_id,
+                intent_type="attack",
+                target_id=pending.current_request.payload.target_id,
+            )
+        )
+        if pending.action_grant is None:
+            actor = spend_attack_budget(
+                before,
+                new_action=attack_rules.attack_action_is_spent(before),
+                attacks=1,
+                payment=ordinary_action_payment(before),
+            )
+        else:
+            actor = before.model_copy(update=grant_payment_for_effect(before, pending.action_grant))
+        computation.actors[actor.entity_id] = record_budget_changes(before, actor)
+        candidate = computation.result().candidate_state
+        result = RuleEvaluationResult(
+            **_result_identity(original),
+            status="accepted",
+            state_delta=attack_delta(snapshot, candidate),
+            proposed_events=tuple(save.save for save in pending.saves) + tuple(computation.events),
+            stage_facts=EventStageFacts.uncovered("complex_mechanics"),
+            rng_transition=RNGTransition.between(original.rng_context, pending.rng_state.restore()),
+            choice=None,
+            error=None,
+        )
+        result.verify_request(original)
+        return original, result
+    if target_id in pending.blocked_target_ids:
+        raise ValueError("blocked target cannot be selected again")
+    original_snapshot = pending.current_request.state_snapshot
+    assert isinstance(original_snapshot, CombatSnapshot)
+    if state_snapshot is not None and not _same_pre_attack_dependencies(
+        original_snapshot, state_snapshot
+    ):
+        raise ValueError("retarget snapshot changed already resolved save dependencies")
+    payload = pending.current_request.payload
+    assert isinstance(payload, CombatIntentPayload)
+    current = pending.current_request.model_copy(
+        update={
+            "payload": payload.model_copy(update={"target_id": target_id, "target_cell": None}),
+            "creature_sight_facts": creature_sight_facts,
+            "faerie_fire_visual_facts": faerie_fire_visual_facts,
+            "state_snapshot": state_snapshot or original_snapshot,
+        }
+    )
+    current = RuleEvaluationRequest.model_validate(current)
+    return await _continue_pre_attack(
+        original,
+        current,
+        pending.saves,
+        pending.rng_state,
+        pending.blocked_target_ids,
+        assets,
+    )
 
 
 async def evaluate(
@@ -354,10 +610,70 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
             )
         if admission.plan is None:
             raise EvaluationInvariantError("accepted preflight lacks an attack plan")
+        if isinstance(admission.plan, EmptyAttackPlan):
+            if (
+                empty_position_advantage_sight_values(
+                    snapshot, admission.plan, request.creature_sight_facts
+                )
+                is None
+            ):
+                return _turn_result(
+                    common,
+                    _refuse("unsupported", "attack.sight", "empty aim requires exact sight facts"),
+                )
+            rng = request.rng_context.state.restore()
+            computed = execute_empty_attack(
+                snapshot,
+                request.payload,
+                admission.plan,
+                rng,
+                sight_facts=request.creature_sight_facts,
+                loader=assets,
+            )
+            result = RuleEvaluationResult(
+                **common,
+                status="accepted",
+                state_delta=attack_delta(snapshot, computed.candidate_state),
+                proposed_events=computed.proposed_events,
+                stage_facts=computed.stage_facts,
+                rng_transition=RNGTransition.between(request.rng_context, rng),
+                choice=None,
+                error=None,
+            )
+            result.verify_request(request)
+            return result
         if sight_rejection := _attack_sight_rejection(request, admission.plan, common):
             return sight_rejection
+        if (
+            request.schema_version == "engine-evaluation/49"
+            and request.faerie_fire_visual_facts is None
+        ):
+            return _turn_result(
+                common,
+                _refuse("unsupported", "attack.visual_facts", "target visual facts are required"),
+            )
+        if request.schema_version == "engine-evaluation/49":
+            sight = attack_sight_values(
+                snapshot, admission.plan, request.creature_sight_facts, directional=True
+            )
+            assert sight is not None
+            if failure := faerie_fire_binding_failure(request.faerie_fire_visual_facts, assets):
+                return _turn_result(common, _refuse("unsupported", "attack.visual_facts", failure))
+            try:
+                faerie_fire_attack_sources(
+                    request.faerie_fire_visual_facts,
+                    target_id=admission.plan.target.entity_id,
+                    attacker_sees_target=sight.attacker_sees_target,
+                )
+            except ValueError as error:
+                return _turn_result(
+                    common, _refuse("unsupported", "attack.visual_facts", str(error))
+                )
         profile = admission.plan.effect_profile
-        if profile == "haste" and request.schema_version != "engine-evaluation/30":
+        if profile == "haste" and request.schema_version not in {
+            "engine-evaluation/30",
+            "engine-evaluation/49",
+        }:
             return _turn_result(
                 common,
                 _refuse("unsupported", "attack.haste", "Haste Attack requires evaluation/30"),
@@ -371,6 +687,8 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
             loader=assets,
             before_hit=before_hit,
             sight_facts=request.creature_sight_facts,
+            directional=request.schema_version == "engine-evaluation/49",
+            visual_facts=request.faerie_fire_visual_facts,
         )
         after = computed.candidate_state
         if profile in {"held_target", "haste"} and any(

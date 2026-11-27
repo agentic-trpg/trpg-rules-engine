@@ -21,8 +21,11 @@ test scaffolding, future rules hooks) consumes zero draws.
 from __future__ import annotations
 
 import random
+from collections import Counter
 from dataclasses import dataclass
+from fractions import Fraction
 
+from dnd5e_engine.activities.arithmetic import Expression, parse_expression
 from dnd5e_engine.events import AdvantageMode, AdvantageSource
 
 
@@ -65,6 +68,229 @@ class D20Result:
     disadvantage_sources: tuple[AdvantageSource, ...] = ()
 
 
+@dataclass(frozen=True)
+class ExtraDieGroup:
+    """One pre-roll signed dice source; each face is drawn in group order."""
+
+    count: int
+    sides: int
+    sign: int
+    source: str
+
+    def __post_init__(self) -> None:
+        """Reject malformed dice before any candidate RNG draw."""
+        if (
+            type(self.count) is not int
+            or self.count < 1
+            or type(self.sides) is not int
+            or self.sides < 2
+            or type(self.sign) is not int
+            or self.sign not in (-1, 1)
+            or not isinstance(self.source, str)
+            or not self.source
+        ):
+            raise ValueError("invalid signed extra die group")
+
+
+@dataclass(frozen=True)
+class ExtraDieRoll:
+    """Ordered raw faces for one signed source, before applying its sign."""
+
+    group: ExtraDieGroup
+    faces: tuple[int, ...]
+
+    @property
+    def total(self) -> int:
+        """Signed contribution to the attack total."""
+        return self.group.sign * sum(self.faces)
+
+
+@dataclass(frozen=True)
+class AttackDiceResult:
+    """One d20 test and all extra dice drawn from the same candidate RNG."""
+
+    d20: D20Result
+    extra_rolls: tuple[ExtraDieRoll, ...]
+    total: int
+
+
+@dataclass(frozen=True)
+class HitOutcome:
+    """Initial attack outcome and the rule that decided it."""
+
+    is_crit: bool
+    is_hit: bool
+    reason: str
+
+
+def attack_dice_fact_check(
+    sources: AdvantageSources | None,
+    extra_dice: tuple[ExtraDieGroup, ...] | None,
+) -> tuple[str, ...]:
+    """Report only missing dice-mode and extra-dice facts; reject malformed facts."""
+    missing: list[str] = []
+    if sources is None:
+        missing.append("advantage_sources")
+    elif not isinstance(sources, AdvantageSources):
+        raise ValueError("invalid attack advantage sources")
+    if extra_dice is None:
+        missing.append("extra_dice")
+    elif any(not isinstance(group, ExtraDieGroup) for group in extra_dice):
+        raise ValueError("invalid signed extra die group")
+    return tuple(missing)
+
+
+def attack_hit_fact_check(
+    modifier: int | None, ac: int | None, critical_threshold: int | None
+) -> tuple[str, ...]:
+    """Report missing fixed-hit facts independently of dice preparation."""
+    missing: list[str] = []
+    for name, value in (("attack_modifier", modifier), ("effective_ac", ac)):
+        if value is None:
+            missing.append(name)
+        elif type(value) is not int:
+            raise ValueError(f"invalid {name}")
+    if critical_threshold is None:
+        missing.append("critical_threshold")
+    elif type(critical_threshold) is not int or not 1 <= critical_threshold <= 20:
+        raise ValueError("critical threshold must be in 1..20")
+    return tuple(missing)
+
+
+def parse_signed_extra_dice(expression: str, source: str) -> tuple[int, tuple[ExtraDieGroup, ...]]:
+    """Normalize an additive signed dice expression without drawing RNG.
+
+    Return its fixed contribution and ordered groups. Multiplication, min/max,
+    and other supported general arithmetic are intentionally outside this
+    attack-specific representation and raise ValueError.
+    """
+    if not source:
+        raise ValueError("extra die source is required")
+    fixed = 0
+    groups: list[ExtraDieGroup] = []
+
+    def visit(node: Expression, sign: int) -> None:
+        """Flatten additive AST nodes while retaining the original die order."""
+        nonlocal fixed
+        if node.op in ("+", "-"):
+            visit(node.args[0], sign)
+            visit(node.args[1], sign if node.op == "+" else -sign)
+        elif node.op in ("unary+", "unary-"):
+            visit(node.args[0], sign if node.op == "unary+" else -sign)
+        elif node.op == "int":
+            fixed += sign * node.value
+        elif node.op == "dice":
+            count = node.args[0].value
+            if count:
+                groups.append(ExtraDieGroup(count, node.value, sign, source))
+        else:
+            raise ValueError("attack extra dice require an additive expression")
+
+    visit(parse_expression(expression), 1)
+    return fixed, tuple(groups)
+
+
+def roll_attack_dice(
+    rng: random.Random,
+    modifier: int,
+    sources: AdvantageSources,
+    *,
+    extra_dice: tuple[ExtraDieGroup, ...] = (),
+    forced_natural: int | None = None,
+) -> AttackDiceResult:
+    """Draw d20 then ordered extra dice, retaining each source and raw face.
+
+    A forced natural is the existing test seam and consumes no d20 draw; extra
+    dice still draw normally. The caller owns RNG capture and publication.
+    """
+    groups = tuple(extra_dice)
+    if any(not isinstance(group, ExtraDieGroup) for group in groups):
+        raise ValueError("invalid signed extra die group")
+    d20 = roll_d20_test(rng, modifier, sources, forced_natural=forced_natural)
+    rolls = tuple(
+        ExtraDieRoll(group, tuple(rng.randint(1, group.sides) for _ in range(group.count)))
+        for group in groups
+    )
+    return AttackDiceResult(d20, rolls, d20.total + sum(roll.total for roll in rolls))
+
+
+def resolve_attack_hit(
+    natural: int,
+    total: int,
+    ac: int,
+    *,
+    critical_threshold: int = 20,
+    auto_crit_on_hit: bool = False,
+) -> HitOutcome:
+    """Apply natural 1, critical threshold, AC equality and crit-on-hit order."""
+    if type(natural) is not int or not 1 <= natural <= 20:
+        raise ValueError("natural d20 face must be in 1..20")
+    if type(critical_threshold) is not int or not 1 <= critical_threshold <= 20:
+        raise ValueError("critical threshold must be in 1..20")
+    if natural == 1:
+        return HitOutcome(False, False, "natural_1")
+    if natural >= critical_threshold:
+        return HitOutcome(True, True, "critical_threshold")
+    if total < ac:
+        return HitOutcome(False, False, "below_ac")
+    return HitOutcome(auto_crit_on_hit, True, "hit_auto_crit" if auto_crit_on_hit else "ac")
+
+
+def exact_attack_odds(
+    modifier: int,
+    ac: int,
+    sources: AdvantageSources,
+    *,
+    extra_dice: tuple[ExtraDieGroup, ...] = (),
+    critical_threshold: int = 20,
+    auto_crit_on_hit: bool = False,
+) -> Fraction:
+    """Return exact hit probability using the same initial hit predicate.
+
+    Convolve independent extra dice by signed sum, then weight normal or
+    two-d20 kept faces. No RNG is consumed. Crits count as hits.
+    """
+    groups = tuple(extra_dice)
+    if any(not isinstance(group, ExtraDieGroup) for group in groups):
+        raise ValueError("invalid signed extra die group")
+    # Validate the hit facts even if a particular distribution cannot reach them.
+    resolve_attack_hit(1, 1 + modifier, ac, critical_threshold=critical_threshold)
+    distribution: Counter[int] = Counter({0: 1})
+    denominator = 1
+    for group in groups:
+        for _ in range(group.count):
+            distribution = _convolve_die(distribution, group)
+            denominator *= group.sides
+    mode = resolve_mode(sources)
+    faces = (
+        (face, 1 if mode == "normal" else (2 * face - 1 if mode == "advantage" else 41 - 2 * face))
+        for face in range(1, 21)
+    )
+    d20_denominator = 20 if mode == "normal" else 400
+    hits = sum(
+        weight * count
+        for natural, weight in faces
+        for extra, count in distribution.items()
+        if resolve_attack_hit(
+            natural,
+            natural + modifier + extra,
+            ac,
+            critical_threshold=critical_threshold,
+            auto_crit_on_hit=auto_crit_on_hit,
+        ).is_hit
+    )
+    return Fraction(hits, d20_denominator * denominator)
+
+
+def _convolve_die(distribution: Counter[int], group: ExtraDieGroup) -> Counter[int]:
+    """Add one die to an exact signed-sum distribution."""
+    result: Counter[int] = Counter()
+    for total, count in distribution.items():
+        for face in range(1, group.sides + 1):
+            result[total + group.sign * face] += count
+    return result
+
+
 def legacy_sources(sources: AdvantageSources) -> tuple[AdvantageSource, ...]:
     """Keep flattened event tokens stable while directional evidence names each rule."""
 
@@ -89,8 +315,26 @@ def legacy_sources(sources: AdvantageSources) -> tuple[AdvantageSource, ...]:
                     # directional evidence distinguished the weapon property.
                     if "trait" not in values:
                         result.append("trait")
+                elif value in (
+                    "flag:AttackerAttack",
+                    "flag:AttackerStrengthAttack",
+                    "flag:TargetAttackAgainst",
+                    "flag:AttackerDisadvantage",
+                ):
+                    if "flag" not in result:
+                        result.append("flag")
                 else:
-                    result.append("trait" if value == "trait:MagicResistance" else value)
+                    if value in (
+                        "trait:MagicResistance",
+                        "trait:Vex",
+                        "trait:Sap",
+                        "trait:PackTactics",
+                        "trait:SunlightSensitivity",
+                    ):
+                        if "trait" not in result:
+                            result.append("trait")
+                    else:
+                        result.append(value)
         return tuple(result)
 
     return collapse(sources.advantage) + collapse(sources.disadvantage)

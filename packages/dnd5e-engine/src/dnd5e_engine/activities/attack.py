@@ -10,8 +10,8 @@ of Smiting (+1 weapon, base ``1d6`` bludgeoning, ``damage.critical.bonus == "7"`
 
 MIRRORS, does not import from, ``effects/attack.py`` + ``effects/damage.py``:
 
-* The natural-d20 roll goes through the single SRD 5.2 D20 Test primitive
-  ``activities/d20.py::roll_d20_test``, honoring ``ctx.variables["force_d20"]``
+* The natural-d20 roll goes through the shared SRD 5.2 attack dice primitive
+  ``activities/d20.py::roll_attack_dice``, honoring ``ctx.variables["force_d20"]``
   (the test seam, first target only) as ``forced_natural``. Advantage /
   disadvantage is LIVE (F2b): the mode is resolved from two typed source
   families — the attacker's own ``flags.advantage.attack`` /
@@ -27,7 +27,7 @@ MIRRORS, does not import from, ``effects/attack.py`` + ``effects/damage.py``:
   below. Prone (distance-aware via ``ctx.target_distance_ft``) and Grappled (via
   ``ctx.attacker_grappler_id``) are live since C12; unseen / long-range sources
   are C15/C16b.
-* Hit / crit / miss mirrors ``effects/attack.py:_resolve_hit_outcome``: natural
+* Hit / crit / miss uses ``activities/d20.py::resolve_attack_hit``: natural
   20 → auto crit+hit, natural 1 → auto miss, else ``total >= AC`` (SRD §Rolling
   1 or 20 / §Making an Attack). The crit threshold is ``attack.critical.threshold
   or 20``.
@@ -61,6 +61,7 @@ baked in, so the mod is added here, not double-counted.
 from __future__ import annotations
 
 import logging
+import random
 import re
 from collections import defaultdict
 from dataclasses import replace
@@ -78,7 +79,16 @@ from dnd5e_engine.activities.context import (
     AttackRollModifier,
     DamageInstanceContext,
 )
-from dnd5e_engine.activities.d20 import AdvantageSources, roll_d20_test
+from dnd5e_engine.activities.d20 import (
+    AdvantageSources,
+    AttackDiceResult,
+    ExtraDieGroup,
+    ExtraDieRoll,
+    parse_signed_extra_dice,
+    resolve_attack_hit,
+    roll_attack_dice,
+    roll_d20_test,
+)
 from dnd5e_engine.activities.dice import roll_damage_part, roll_expr
 from dnd5e_engine.activities.effects import apply_activity_effects
 from dnd5e_engine.activities.forced_movement import request_forced_movement
@@ -92,6 +102,8 @@ from dnd5e_engine.events import (
     DamageApplied,
     RollD20Detail,
     RollDetail,
+    RollDieModifier,
+    RollFixedModifier,
 )
 from dnd5e_engine.rules.armor_class import apply_armor_class_floor
 from dnd5e_engine.rules.conditions import (
@@ -117,6 +129,89 @@ _IN_CRIT = "in_crit"
 
 # SRD 5.2 Archery: "You gain a +2 bonus to attack rolls you make with Ranged weapons."
 _ARCHERY_BONUS: Final = 2
+
+
+def _normalized_attack_bonus(
+    terms: tuple[tuple[str, str], ...],
+) -> tuple[int, tuple[ExtraDieGroup, ...]]:
+    """Split each attack sidecar into fixed and dice terms with its own source."""
+    fixed = 0
+    groups: list[ExtraDieGroup] = []
+    for source, expression in terms:
+        value, dice = parse_signed_extra_dice(expression, source)
+        fixed += value
+        groups.extend(dice)
+    return fixed, tuple(groups)
+
+
+def sourced_attack_bonus_terms(
+    expression: str | None,
+    sourced: tuple[tuple[str, str], ...],
+    fallback_source: str,
+) -> tuple[tuple[str, str], ...]:
+    """Prefer verified per-effect terms; reject disagreement with their aggregate."""
+    if not expression:
+        if sourced:
+            raise ValueError("sourced attack bonus has no aggregate expression")
+        return ()
+    if not sourced:
+        return ((fallback_source, expression),)
+    joined = " ".join(value for _, value in sourced).lstrip("+").strip()
+    if joined != expression.strip():
+        raise ValueError("sourced attack bonus disagrees with aggregate expression")
+    return sourced
+
+
+def _roll_attack_bonus(
+    rng: random.Random,
+    modifier: int,
+    sources: AdvantageSources,
+    terms: tuple[tuple[str, str], ...],
+    *,
+    forced_natural: int | None = None,
+) -> AttackDiceResult:
+    """Use sourced additive dice, preserving general legacy formula semantics.
+
+    A general expression remains executable by the established arithmetic
+    evaluator. Its faces cannot be represented as signed additive terms, so
+    that compatibility path retains the total without claiming face provenance.
+    """
+    try:
+        fixed, groups = _normalized_attack_bonus(terms)
+    except ValueError:
+        # Existing direct contexts and projected effects may use min/max or
+        # multiplication. Preserve the old combined expression and draw order.
+        expression = " + ".join(value for _, value in terms)
+        roll = roll_d20_test(rng, modifier, sources, forced_natural=forced_natural)
+        return AttackDiceResult(roll, (), roll.total + roll_expr(expression, rng))
+    return roll_attack_dice(
+        rng, modifier + fixed, sources, extra_dice=groups, forced_natural=forced_natural
+    )
+
+
+def _attack_bonus_details(
+    terms: tuple[tuple[str, str], ...], rolls: tuple[ExtraDieRoll, ...]
+) -> list[RollFixedModifier | RollDieModifier]:
+    """Project every fixed term and signed face into existing event evidence."""
+    try:
+        fixed = [
+            RollFixedModifier(source=source, value=value)
+            for source, expression in terms
+            if (value := parse_signed_extra_dice(expression, source)[0])
+        ]
+    except ValueError:
+        return []
+    dice = [
+        RollDieModifier(
+            source=roll.group.source,
+            sides=roll.group.sides,
+            face=face,
+            value=roll.group.sign * face,
+        )
+        for roll in rolls
+        for face in roll.faces
+    ]
+    return [*fixed, *dice]
 
 
 def _fighting_style_attack_bonus(ctx: ActivityResolutionContext, weapon: Weapon | None) -> int:
@@ -154,21 +249,30 @@ def resolve_attack(
     # rolls (keyed on the attacker). Rolled once per attack so each swing draws a
     # fresh d4 in the seeded stream — mirrors save_primitive's passive_save_bonus.
     attack_bonus_expr = ctx.passive_attack_bonus.get(ctx.caster.entity_id)
+    bonus_terms: list[tuple[str, str]] = []
+    bonus_terms.extend(
+        sourced_attack_bonus_terms(
+            attack_bonus_expr,
+            ctx.passive_attack_bonus_sources.get(ctx.caster.entity_id, ()),
+            "effect:attack_bonus",
+        )
+    )
     # SRD §Making an Attack / §Magic Items — a magic weapon's bonus applies to
     # BOTH the attack roll and the damage roll made with it (the to-hit
     # analogue of ``passive_weapon_damage_bonus``, gated on a weapon being
     # present so it never leaks into a spell attack). Folded into the SAME
-    # signed-dice-expr sum as the Bless/Bane bonus above so both draws land in
-    # one roll_expr call, keeping the seeded stream shape unchanged when
-    # neither sidecar is populated (the default/empty case).
+    # signed extra dice sequence after the d20, keeping the seeded stream
+    # shape unchanged when neither sidecar is populated (the default case).
     if weapon is not None:
         weapon_attack_bonus_expr = ctx.passive_weapon_attack_bonus.get(ctx.caster.entity_id)
-        if weapon_attack_bonus_expr:
-            attack_bonus_expr = (
-                f"{attack_bonus_expr} + {weapon_attack_bonus_expr}"
-                if attack_bonus_expr
-                else weapon_attack_bonus_expr
+        bonus_terms.extend(
+            sourced_attack_bonus_terms(
+                weapon_attack_bonus_expr,
+                ctx.passive_weapon_attack_bonus_sources.get(ctx.caster.entity_id, ()),
+                "weapon:attack_bonus",
             )
+        )
+    attack_bonus_terms = tuple(bonus_terms)
 
     # SRD 5.2 Heavy — ability-score-invariant per attack (see docstring);
     # computed once, outside the per-target loop.
@@ -201,11 +305,16 @@ def resolve_attack(
         if attack_bonus is None:
             attack_bonus = _attack_roll_flat_bonus(activity, ctx, weapon, governing_ability)
         roll_bonus += attack_bonus
-        roll = roll_d20_test(ctx.rng, roll_bonus, sources, forced_natural=_forced_d20(ctx, index))
+        dice = _roll_attack_bonus(
+            ctx.rng,
+            roll_bonus,
+            sources,
+            attack_bonus_terms,
+            forced_natural=_forced_d20(ctx, index),
+        )
+        roll = dice.d20
         mode: AdvantageMode = roll.mode
-        natural, total = roll.kept, roll.total
-        if attack_bonus_expr:
-            total += roll_expr(attack_bonus_expr, ctx.rng)
+        natural, total = roll.kept, dice.total
         # SRD 5.2 §Cover — half (+2) / three-quarters (+5) cover raises the
         # target's EFFECTIVE AC for this attack only; total cover is filtered
         # upstream (the target is never reachable as a resolver target at all).
@@ -261,6 +370,9 @@ def resolve_attack(
                 sources=list(roll.sources),
                 advantage_sources=list(sources.advantage),
                 disadvantage_sources=list(sources.disadvantage),
+                visual_effect_instances=ctx.target_visual_effect_instances.get(
+                    target.entity_id, ()
+                ),
                 roll_detail=RollDetail(
                     status="rolled",
                     d20=RollD20Detail(
@@ -268,6 +380,7 @@ def resolve_attack(
                         kept_index=roll.kept_index,
                         origin="forced" if roll.forced else "rng",
                     ),
+                    modifiers=_attack_bonus_details(attack_bonus_terms, dice.extra_rolls),
                 ),
             )
         )
@@ -307,7 +420,7 @@ def resolve_attack(
                     ctx.cleave_candidate,
                     governing_ability,
                     attack_bonus,
-                    attack_bonus_expr,
+                    attack_bonus_terms,
                     heavy_disadvantage=heavy_disadvantage,
                 )
         else:
@@ -321,7 +434,7 @@ def _resolve_cleave_chain(
     candidate: Combatant,
     governing_ability: str | None,
     attack_bonus: int,
-    attack_bonus_expr: str | None,
+    attack_bonus_terms: tuple[tuple[str, str], ...],
     *,
     heavy_disadvantage: bool,
 ) -> None:
@@ -379,10 +492,9 @@ def _resolve_cleave_chain(
         activity, ctx, candidate, weapon, governing_ability, sources
     )
     roll_bonus = attack_bonus + extra_bonus
-    roll = roll_d20_test(ctx.rng, roll_bonus, sources, forced_natural=None)
-    total = roll.total
-    if attack_bonus_expr:
-        total += roll_expr(attack_bonus_expr, ctx.rng)
+    dice = _roll_attack_bonus(ctx.rng, roll_bonus, sources, attack_bonus_terms)
+    roll = dice.d20
+    total = dice.total
     effective_ac = _target_effective_ac(ctx, candidate)
     auto_crit = conditions_auto_crit_within_5ft(candidate_conditions, distance_ft=distance_ft)
     is_crit, is_hit = _resolve_hit_outcome(
@@ -413,6 +525,7 @@ def _resolve_cleave_chain(
             sources=list(roll.sources),
             advantage_sources=list(sources.advantage),
             disadvantage_sources=list(sources.disadvantage),
+            visual_effect_instances=ctx.target_visual_effect_instances.get(cid, ()),
             roll_detail=RollDetail(
                 status="rolled",
                 d20=RollD20Detail(
@@ -420,6 +533,7 @@ def _resolve_cleave_chain(
                     kept_index=roll.kept_index,
                     origin="forced" if roll.forced else "rng",
                 ),
+                modifiers=_attack_bonus_details(attack_bonus_terms, dice.extra_rolls),
             ),
         )
     )
@@ -566,7 +680,7 @@ _TARGET_DISADVANTAGE_REASONS: dict[str, AdvantageSource] = {
 def _attack_roll_sources(
     activity: AttackActivity,
     ctx: ActivityResolutionContext,
-    target: Combatant,
+    target: Combatant | None,
     weapon: Weapon | None,
     *,
     distance_ft: int | None,
@@ -574,8 +688,11 @@ def _attack_roll_sources(
     governing_ability: str | None,
     heavy_disadvantage: bool,
 ) -> tuple[AdvantageSources, bool]:
-    """Collect every advantage / disadvantage source for ONE attack roll by
-    ``ctx.caster`` against ``target`` — the per-target half of
+    """Collect advantage / disadvantage for one roll against a target or cell.
+
+    ``None`` denotes a legal blind-position attack at an empty cell. It keeps
+    attacker and range causes but never reads target-owned facts or invents a
+    creature. For a creature this is the per-target half of
     ``resolve_attack`` (source ORDER is load-bearing: it is the order
     ``AttackRolled.sources`` reports). Returns the typed sources plus the
     target-keyed Vex flag (which ``resolve_attack`` ALSO feeds into the
@@ -589,40 +706,44 @@ def _attack_roll_sources(
     # the roll. This preserves every applicable cause without stacking its mode.
     adv_sources: list[AdvantageSource] = []
     dis_sources: list[AdvantageSource] = []
-    flag_sources = attack_effect_sources(ctx, target.entity_id, governing_ability)
+    target_id = target.entity_id if target is not None else ""
+    flag_sources = attack_effect_sources(ctx, target_id, governing_ability)
     adv_sources.extend(flag_sources.advantage)
     dis_sources.extend(flag_sources.disadvantage)
+    if target is not None and ctx.target_visual_attack_advantage.get(target_id):
+        adv_sources.append("effect")
     for name, grants_advantage, imposes_disadvantage in condition_attack_source_modes(
         ctx.attacker_conditions,
         side="attacker",
         grappler_id=ctx.attacker_grappler_id,
-        target_id=target.entity_id,
-        invisibility_pierced=ctx.attacker_invisibility_pierced_by.get(target.entity_id, False),
+        target_id=target_id,
+        invisibility_pierced=ctx.attacker_invisibility_pierced_by.get(target_id, False),
         fear_source_in_sight=ctx.attacker_fear_source_in_sight,
     ):
-        if grants_advantage:
+        if grants_advantage and not (target is None and name == "invisible"):
             adv_sources.append(
                 "attacker:Invisible" if name == "invisible" else "condition:attacker"
             )
         if imposes_disadvantage:
             dis_sources.append(_ATTACKER_DISADVANTAGE_REASONS.get(name, "condition:attacker"))
-    for name, grants_advantage, imposes_disadvantage in condition_attack_source_modes(
-        target_conditions,
-        side="target",
-        distance_ft=distance_ft,
-        invisibility_pierced=ctx.target_invisibility_pierced.get(target.entity_id, False),
-    ):
-        if grants_advantage:
-            adv_sources.append(_TARGET_ADVANTAGE_REASONS.get(name, "condition:target"))
-        if imposes_disadvantage:
-            dis_sources.append(_TARGET_DISADVANTAGE_REASONS.get(name, "condition:target"))
+    if target is not None:
+        for name, grants_advantage, imposes_disadvantage in condition_attack_source_modes(
+            target_conditions,
+            side="target",
+            distance_ft=distance_ft,
+            invisibility_pierced=ctx.target_invisibility_pierced.get(target_id, False),
+        ):
+            if grants_advantage:
+                adv_sources.append(_TARGET_ADVANTAGE_REASONS.get(name, "condition:target"))
+            if imposes_disadvantage:
+                dis_sources.append(_TARGET_DISADVANTAGE_REASONS.get(name, "condition:target"))
     # C16b — SRD 5.2 "Unseen Attackers and Targets": "When you make an
     # attack roll against a target you can't see, you have Disadvantage";
     # "When a creature can't see you, you have Advantage on attack rolls
     # against it." Both present cancel to normal in ``resolve_mode``.
-    if ctx.attacker_unseen_by.get(target.entity_id):
+    if target is not None and ctx.attacker_unseen_by.get(target_id):
         adv_sources.append("unseen")
-    if ctx.target_unseen.get(target.entity_id):
+    if target is None or ctx.target_unseen.get(target_id):
         dis_sources.append("unseen")
     # SRD 5.2 §Actions in Combat — Dodge: "any attack roll made against
     # you has Disadvantage if you can see the attacker". The "can see
@@ -630,14 +751,14 @@ def _attack_roll_sources(
     # the orchestrator ANDs ``_dodge_benefit_active`` (SRD loss clause:
     # Incapacitated / Speed 0) with ``_combatant_can_see(live, target,
     # attacker)`` before this resolver ever sees the flag (C16b).
-    if ctx.target_dodging.get(target.entity_id):
+    if target is not None and ctx.target_dodging.get(target_id):
         dis_sources.append("dodge")
     # SRD 5.2 §Range — "Your attack roll has Disadvantage when your
     # target is beyond normal range" (a target beyond a weapon's LONG
     # range is illegal and never reaches this resolver at all — gated
     # upstream, ``_pc_attack_out_of_range``). Pre-resolved per-target by
     # the orchestrator (``_target_beyond_normal_range_map``).
-    if ctx.target_beyond_normal_range.get(target.entity_id):
+    if ctx.target_beyond_normal_range.get(target_id):
         dis_sources.append("range:long")
     # SRD 5.2 "Ranged Attacks in Close Combat" (C15 Task 3): "you have
     # Disadvantage on the roll if you are within 5 feet of an enemy who
@@ -672,23 +793,23 @@ def _attack_roll_sources(
     # ally-of-this-attacker grant (orchestrator-side); the one-use pop
     # happens after resolution regardless of hit/miss/cancellation — see
     # ``target_help_advantage`` docstring.
-    if ctx.target_help_advantage.get(target.entity_id):
+    if target is not None and ctx.target_help_advantage.get(target_id):
         adv_sources.append("help")
     # SRD 5.2 §Weapon Mastery — Vex (C15 Task 6): "you have Advantage on
     # your next attack roll against that creature". No dedicated
-    # ``AdvantageSource`` exists for this mastery rider, so it retains the
-    # shared ``trait`` label. Heavy uses its distinct equipment label.
+    # Preserve this mastery separately from other trait grants. The legacy
+    # flattened event projection still uses its historical ``trait`` label.
     # ``target_attacker_has_advantage`` (below) folds this into the SAME
     # boolean ``sneak_attack_triggers`` reads, so a vex-advantaged Rogue
     # swing can Sneak Attack.
-    target_vex_advantage = bool(ctx.attacker_vex_advantage.get(target.entity_id))
+    target_vex_advantage = bool(target is not None and ctx.attacker_vex_advantage.get(target_id))
     if target_vex_advantage:
-        adv_sources.append("trait")
+        adv_sources.append("trait:Vex")
     # SRD 5.2 §Weapon Mastery — Sap (C15 Task 6): "that creature has
     # Disadvantage on its next attack roll". Per-ATTACKER (the acting
     # caster may itself be sapped); reuses the existing trait source.
     if ctx.attacker_sapped:
-        dis_sources.append("trait")
+        dis_sources.append("trait:Sap")
     # C18 §Monster action economy — SRD 5.2 stat-block trait "Pack
     # Tactics": "Advantage on an attack roll against a creature if at
     # least one of the [monster]'s allies is within 5 feet of the
@@ -700,9 +821,10 @@ def _attack_roll_sources(
     # ``AdvantageSource`` for this trait).
     if (
         MonsterTraitMechanic.PACK_TACTICS in ctx.caster.trait_mechanics
-        and ctx.pack_tactics_ally_adjacent.get(target.entity_id)
+        and target is not None
+        and ctx.pack_tactics_ally_adjacent.get(target_id)
     ):
-        adv_sources.append("trait")
+        adv_sources.append("trait:PackTactics")
     # C18 §Monster action economy — SRD 5.2 stat-block trait "Sunlight
     # Sensitivity" (bundled corpus text): "While in sunlight, the monster
     # has Disadvantage on ability checks and attack rolls." This is the
@@ -713,9 +835,8 @@ def _attack_roll_sources(
         MonsterTraitMechanic.SUNLIGHT_SENSITIVITY in ctx.caster.trait_mechanics
         and ctx.attacker_in_sunlight
     ):
-        dis_sources.append("trait")
-    # Sources remain set-like when multiple causes share a label (for example
-    # Sap and Sunlight Sensitivity); Heavy now has its own equipment label.
+        dis_sources.append("trait:SunlightSensitivity")
+    # Exact repeated rule labels collapse; distinct trait causes remain.
     return (
         AdvantageSources(
             advantage=tuple(_dedupe_preserve_order(adv_sources)),
@@ -726,10 +847,7 @@ def _attack_roll_sources(
 
 
 def _dedupe_preserve_order(sources: list[AdvantageSource]) -> list[AdvantageSource]:
-    """Drop repeated entries from ``sources`` while preserving first-seen
-    order (F3) — used because multiple advantage/disadvantage causes can
-    share a closed ``AdvantageSource`` token (e.g. Sap and Sunlight
-    Sensitivity both reuse ``"trait"``)."""
+    """Drop repeated identical rule labels while preserving distinct causes."""
     seen: set[AdvantageSource] = set()
     deduped: list[AdvantageSource] = []
     for source in sources:
@@ -780,17 +898,26 @@ def _active_attack_flags(ctx: ActivityResolutionContext, actor_id: str) -> set[s
 def attack_effect_sources(
     ctx: ActivityResolutionContext, target_id: str, governing_ability: str | None
 ) -> AdvantageSources:
-    """Project current generic effect flags without consuming any roll or grant."""
+    """Project each applicable attack flag key without consuming a grant.
+
+    Distinct rule keys remain separate directional causes even when they yield
+    the same mode. Instance-level identity is still owned by the effect list;
+    this projection does not invent an instance ID for its legacy flag token.
+    """
     attacker_flags = _active_attack_flags(ctx, ctx.caster.entity_id)
-    target_flags = _active_attack_flags(ctx, target_id)
-    advantage = (
-        "flags.advantage.attack" in attacker_flags
-        or (governing_ability == "str" and "flags.advantage.attack.strength" in attacker_flags)
-        or "flags.advantage.attack_against" in target_flags
-    )
+    target_flags = _active_attack_flags(ctx, target_id) if target_id else set()
+    advantage: list[AdvantageSource] = []
+    if "flags.advantage.attack" in attacker_flags:
+        advantage.append("flag:AttackerAttack")
+    if governing_ability == "str" and "flags.advantage.attack.strength" in attacker_flags:
+        advantage.append("flag:AttackerStrengthAttack")
+    if "flags.advantage.attack_against" in target_flags:
+        advantage.append("flag:TargetAttackAgainst")
     return AdvantageSources(
-        advantage=("flag",) if advantage else (),
-        disadvantage=("flag",) if "flags.disadvantage.attack" in attacker_flags else (),
+        advantage=tuple(advantage),
+        disadvantage=("flag:AttackerDisadvantage",)
+        if "flags.disadvantage.attack" in attacker_flags
+        else (),
     )
 
 
@@ -1089,13 +1216,14 @@ def _resolve_hit_outcome(
     Unconscious: "Any attack roll that hits you is a Critical Hit if the attacker
     is within 5 feet of you").
     """
-    if natural == 1:
-        return False, False
-    threshold = activity.attack.critical.threshold or 20
-    if natural >= threshold:
-        return True, True
-    is_hit = total >= target_ac
-    return (is_hit and auto_crit_on_hit), is_hit
+    outcome = resolve_attack_hit(
+        natural,
+        total,
+        target_ac,
+        critical_threshold=activity.attack.critical.threshold or 20,
+        auto_crit_on_hit=auto_crit_on_hit,
+    )
+    return outcome.is_crit, outcome.is_hit
 
 
 # ── on-hit damage ────────────────────────────────────────────────────────────

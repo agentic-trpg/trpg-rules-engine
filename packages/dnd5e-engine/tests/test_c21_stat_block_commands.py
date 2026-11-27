@@ -153,7 +153,7 @@ def test_a_host_driven_attacker_gets_its_pack_tactics(ally_col: int, advantage: 
     act(handle, "mon:tough", intent_type="attack", target_id="char:hero", weapon_id="mace")
     (roll,) = events(live, AttackRolled)
     assert (roll.attacker_id, roll.advantage) == ("mon:tough", advantage)
-    assert roll.advantage_sources == (["trait"] if advantage == "advantage" else [])
+    assert roll.advantage_sources == (["trait:PackTactics"] if advantage == "advantage" else [])
     assert roll.natural == (19 if advantage == "advantage" else 5)
 
 

@@ -1088,7 +1088,7 @@ def test_f3_heavy_plus_sap_retain_distinct_disadvantage_reasons() -> None:
     resolve_activity(activity, ctx, weapon=greataxe)
 
     rolled = next(e for e in events if isinstance(e, AttackRolled))
-    assert rolled.disadvantage_sources == ["weapon:Heavy", "trait"]
+    assert rolled.disadvantage_sources == ["weapon:Heavy", "trait:Sap"]
     assert rolled.sources == ["trait"]
     assert rolled.advantage == "disadvantage"
 

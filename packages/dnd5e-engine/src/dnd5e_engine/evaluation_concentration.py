@@ -570,7 +570,27 @@ class ConcentrationComputation(CombatComputation):
 
 
 def concentration_delta(before: CombatSnapshot, after: CombatSnapshot) -> StateDelta:
-    """Project the admitted concentration candidate into guarded Delta operations."""
+    """Project the admitted concentration candidate into guarded Delta operations.
+
+    A separately admitted Sanctuary ward is inert to the concentration graph.
+    Keep its exact ordered effect values fixed, then derive guarded operations
+    from the concentration owner's own effect identities.
+    """
+    wards_before = tuple(e for e in before.effect_states if e.id == "effect:warded")
+    if wards_before:
+        wards_after = tuple(e for e in after.effect_states if e.id == "effect:warded")
+        if wards_before != wards_after:
+            raise EvaluationInvariantError("Sanctuary ward changed during concentration attack")
+        before = before.model_copy(
+            update={
+                "effect_states": tuple(e for e in before.effect_states if e.id != "effect:warded")
+            }
+        )
+        after = after.model_copy(
+            update={
+                "effect_states": tuple(e for e in after.effect_states if e.id != "effect:warded")
+            }
+        )
     state, new = before.combat_state, after.combat_state
     source = next(iter(state.concentration_chain))
     identities = {(e.target_id, e.id, e.origin) for e in after.effect_states}

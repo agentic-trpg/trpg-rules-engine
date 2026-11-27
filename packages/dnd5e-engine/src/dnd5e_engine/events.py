@@ -76,6 +76,10 @@ AdvantageMode = Literal["advantage", "disadvantage", "normal"]
 # Reliable Talent, Elven Accuracy) that key off *which* source applied.
 AdvantageSource = Literal[
     "flag",
+    "flag:AttackerAttack",
+    "flag:AttackerStrengthAttack",
+    "flag:TargetAttackAgainst",
+    "flag:AttackerDisadvantage",
     "effect",
     "condition:attacker",
     "condition:target",
@@ -97,6 +101,10 @@ AdvantageSource = Literal[
     "target:Grappled",
     "target:Poisoned",
     "trait:MagicResistance",
+    "trait:Vex",
+    "trait:Sap",
+    "trait:PackTactics",
+    "trait:SunlightSensitivity",
     "weapon:Heavy",
     "cover",
     "range:long",
@@ -341,10 +349,28 @@ class AttackRolled(BaseModel):
     # unchanged for backward compatibility.
     advantage_sources: list[AdvantageSource] = Field(default_factory=list)
     disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
-    # Ordinary resolver attacks retain the ordered d20 faces. Optional attack
-    # bonus dice are not represented as modifier faces unless their provenance
-    # was captured at draw time; ``roll_total`` remains authoritative.
+    # Exact World-owned Faerie Fire instances that supplied the generic effect
+    # advantage token. The pair is (source_id, effect_id), in fact-list order.
+    visual_effect_instances: tuple[tuple[str, str], ...] = Field(default=())
+    # Ordinary resolver attacks retain ordered d20 faces and captured
+    # modifier dice with their sources. ``roll_total`` remains authoritative.
     roll_detail: RollDetail | None = None
+
+
+class AttackMissedPosition(BaseModel):
+    """Record a paid attack roll at an empty guessed cell without an entity target."""
+
+    type: Literal["attack_missed_position"] = "attack_missed_position"
+    attacker_id: str
+    target_cell: str
+    roll_total: int
+    advantage: AdvantageMode
+    natural: int
+    modifier: int
+    sources: list[AdvantageSource] = Field(default_factory=list)
+    advantage_sources: list[AdvantageSource] = Field(default_factory=list)
+    disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
+    roll_detail: RollDetail
 
 
 class RiderResourceSpent(BaseModel):
@@ -414,11 +440,10 @@ class RollDieModifier(BaseModel):
 
 
 class RollDetail(BaseModel):
-    """Describe captured d20 faces and available modifier contributions.
+    """Describe captured d20 faces and resolved modifier contributions.
 
-    Check and save paths capture their resolved contributions. Attack paths
-    currently capture the d20 only; an empty modifier list makes no claim
-    about optional bonus dice. Automatic outcomes have no d20 or modifiers.
+    Attack, check and save paths include contributions they capture while
+    resolving the roll. Automatic outcomes have no d20 or modifiers.
     """
 
     status: Literal["rolled", "automatic_failure", "automatic_success"]
@@ -1198,6 +1223,7 @@ CombatEvent = Annotated[
     | TurnPhase
     | IntentSubmitted
     | AttackRolled
+    | AttackMissedPosition
     | AttackRiderTriggered
     | EffectModifiersConsumed
     | SaveRolled
@@ -1254,6 +1280,7 @@ ALL_COMBAT_EVENT_TYPES: tuple[type[BaseModel], ...] = (
     TurnPhase,
     IntentSubmitted,
     AttackRolled,
+    AttackMissedPosition,
     AttackRiderTriggered,
     EffectModifiersConsumed,
     SaveRolled,
@@ -1310,6 +1337,7 @@ __all__ = [
     "AreaShape",
     "AreaTargeted",
     "AttackFailed",
+    "AttackMissedPosition",
     "AttackRiderTriggered",
     "AttackRolled",
     "CastFailed",

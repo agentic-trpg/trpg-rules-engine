@@ -1,0 +1,217 @@
+"""The pre-roll gate must be derived from a real bound applied spell."""
+
+import random
+
+import pytest
+from dnd5e_srd_data.loader import BundledAssetLoader, MemoryAssetLoader
+
+from dnd5e_engine.activities.effects import passive_effect_to_active_effect
+from dnd5e_engine.evaluation_actor import combatant
+from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_effects import effect_state
+from dnd5e_engine.evaluation_pre_attack import (
+    is_sanctuary_application,
+    prepare_pre_attack,
+    preview_pre_attack,
+    resolve_pre_attack,
+    sanctuary_application,
+)
+from dnd5e_engine.evaluation_preflight import prepare_attack
+from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
+from dnd5e_engine.evaluation_state import CombatSnapshot, InventoryState
+from dnd5e_engine.specs import GridScene
+from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_combat, synthetic_loader
+from tests.test_stateless_attack import execute
+from tests.test_stateless_haste import apply_haste, haste_case
+
+
+def _case():
+    """Make one admitted attack with a bound canonical Sanctuary application."""
+    _, live = synthetic_combat()
+    snapshot = capture_combat_snapshot(
+        live,
+        resource_state=None,
+        casting_state=None,
+        inventory_state=InventoryState(entries=()),
+        grid=GridScene(width=3, height=3),
+        world_version=7,
+        combat_id="combat:sanctuary",
+    )
+    bundled = BundledAssetLoader()
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_weapon(WEAPON)],
+        spells=[bundled.get_spell("sanctuary")],
+    )
+    caster = combatant(next(actor for actor in snapshot.character_states if actor.entity_id == FOE))
+    ward = sanctuary_application(caster, FOE, "wis", loader)
+    snapshot = CombatSnapshot.model_validate_json(
+        snapshot.model_copy(update={"effect_states": (ward,)}).model_dump_json()
+    )
+    actor = next(actor for actor in snapshot.character_states if actor.entity_id == HERO)
+    assert actor.is_alive
+    intent = CombatIntentPayload(intent_type="attack", weapon_id=WEAPON, target_id=FOE)
+    # The existing attack preflight has its own effect-profile admission; this
+    # stage exercises the gate against an otherwise admitted ordinary plan.
+    plain = snapshot.model_copy(update={"effect_states": ()})
+    admission = prepare_attack(plain, HERO, intent, loader)
+    assert admission.status == "accepted", admission.error
+    return snapshot, admission.plan, loader, ward
+
+
+def test_sanctuary_gate_uses_applied_cast_dc_and_draws_only_on_resolution():
+    """The ward stores a sourced DC; Query is pure and a save retains dice."""
+    snapshot, plan, loader, ward = _case()
+    assert is_sanctuary_application(ward, loader)
+    gate = prepare_pre_attack(snapshot, plan, loader)
+    assert gate is not None
+    assert gate.effect_origin == ward.origin
+    assert gate.dc == ward.flags["sanctuary_save_dc"]
+    rng = random.Random(17)
+    before = rng.getstate()
+    assert preview_pre_attack(gate) == ("sanctuary", "wis")
+    assert rng.getstate() == before
+    outcome = resolve_pre_attack(gate, rng)
+    assert rng.getstate() != before
+    assert outcome.save.dc == gate.dc
+    assert outcome.save.natural is not None
+    assert outcome.save.roll_detail is not None
+    assert outcome.decision == ("continue_attack" if outcome.save.succeeded else "choose_or_lose")
+
+
+def test_sanctuary_rejects_unbound_or_tampered_application():
+    """A matching name with a forged or absent captured DC cannot trigger."""
+    snapshot, plan, loader, ward = _case()
+    for flags in ({}, {"sanctuary_save_dc": 99, "other": True}):
+        bad = ward.model_copy(update={"flags": flags})
+        changed = snapshot.model_copy(update={"effect_states": (bad,)})
+        with pytest.raises(ValueError, match="valid applied bound effect"):
+            prepare_pre_attack(changed, plan, loader)
+    disabled = ward.model_copy(update={"disabled": True})
+    assert (
+        prepare_pre_attack(snapshot.model_copy(update={"effect_states": (disabled,)}), plan, loader)
+        is None
+    )
+
+
+@pytest.mark.parametrize("spell_id,sign", [("bless", 1), ("bane", -1)])
+def test_sanctuary_nested_save_uses_current_canonical_bonus_die(spell_id, sign):
+    """A current applied save modifier reaches the nested save with provenance."""
+    snapshot, plan, _, ward = _case()
+    bundled = BundledAssetLoader()
+    spell = bundled.get_spell(spell_id)
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_weapon(WEAPON)],
+        spells=[bundled.get_spell("sanctuary"), spell],
+    )
+    bonus = effect_state(
+        passive_effect_to_active_effect(
+            spell.passive_effects[0],
+            target_id=HERO,
+            caster_id="caster:blessing",
+            concentration=True,
+        )
+    )
+    current = snapshot.model_copy(update={"effect_states": (ward, bonus)})
+    gate = prepare_pre_attack(current, plan, loader)
+    assert gate is not None
+    assert [(die.source, die.sides, die.sign) for die in gate.bonus_dice] == [
+        (f"{bonus.id}@{bonus.origin}", 4, sign)
+    ]
+    outcome = resolve_pre_attack(gate, random.Random(3))
+    assert outcome.save.roll_detail is not None
+    assert any(
+        modifier.source == f"{bonus.id}@{bonus.origin}"
+        for modifier in outcome.save.roll_detail.modifiers
+    )
+
+
+def test_unknown_save_effect_fails_before_rng():
+    """An unreviewed effect on the saving actor cannot be treated as no effect."""
+    snapshot, plan, loader, ward = _case()
+    unknown = ward.model_copy(update={"target_id": HERO, "id": "effect:unreviewed"})
+    current = snapshot.model_copy(update={"effect_states": (ward, unknown)})
+    with pytest.raises(ValueError, match="unsupported save effect"):
+        prepare_pre_attack(current, plan, loader)
+
+
+def test_overlapping_sanctuary_selects_highest_dc_then_latest_application():
+    """Same-spell effects do not stack; tied potency uses stable list recency."""
+    snapshot, plan, loader, original = _case()
+    low_caster = plan.target.model_copy(update={"entity_id": "caster:low", "wisdom": 10})
+    high_caster = plan.target.model_copy(update={"entity_id": "caster:high", "wisdom": 18})
+    low = sanctuary_application(low_caster, FOE, "wis", loader).model_copy(
+        update={"effect_instance_id": "ward:low"}
+    )
+    high = sanctuary_application(high_caster, FOE, "wis", loader).model_copy(
+        update={"effect_instance_id": "ward:high"}
+    )
+    assert low.flags["sanctuary_save_dc"] < high.flags["sanctuary_save_dc"]
+    for order in ((low, high), (high, low)):
+        gate = prepare_pre_attack(
+            snapshot.model_copy(update={"effect_states": order}), plan, loader
+        )
+        assert gate is not None
+        assert gate.effect_instance_id == "ward:high"
+    later_equal = sanctuary_application(
+        high_caster.model_copy(update={"entity_id": "caster:later"}), FOE, "wis", loader
+    ).model_copy(update={"effect_instance_id": "ward:later"})
+    tied = prepare_pre_attack(
+        snapshot.model_copy(update={"effect_states": (high, later_equal)}), plan, loader
+    )
+    assert tied is not None
+    assert tied.effect_instance_id == "ward:later"
+    assert (
+        prepare_pre_attack(snapshot.model_copy(update={"effect_states": ()}), plan, loader) is None
+    )
+    malformed = original.model_copy(update={"flags": {}})
+    with pytest.raises(ValueError, match="valid applied bound effects"):
+        prepare_pre_attack(
+            snapshot.model_copy(update={"effect_states": (low, malformed, high)}),
+            plan,
+            loader,
+        )
+
+
+def test_actual_haste_on_saver_is_neutral_to_sanctuary_wisdom_save():
+    """A public Haste cast supplies a verified graph without a Wisdom modifier."""
+    request, haste_loader = haste_case(target=HERO)
+    cast_result = execute(request, haste_loader)
+    assert cast_result.status == "accepted", cast_result.error
+    hasted = apply_haste(request.state_snapshot, cast_result)
+    canonical = BundledAssetLoader()
+    loader = MemoryAssetLoader(
+        items=[haste_loader.get_item(s) for s in haste_loader.list_slugs("items")],
+        spells=[haste_loader.get_spell(s) for s in haste_loader.list_slugs("spells")]
+        + [canonical.get_spell("sanctuary"), canonical.get_spell("bless")],
+        classes=[haste_loader.get_class(s) for s in haste_loader.list_slugs("classes")],
+        subclasses=[haste_loader.get_subclass(s) for s in haste_loader.list_slugs("subclasses")],
+        features=[haste_loader.get_feature(s) for s in haste_loader.list_slugs("features")],
+        conditions=[haste_loader.get_condition(s) for s in haste_loader.list_slugs("conditions")],
+    )
+    caster = combatant(next(a for a in hasted.character_states if a.entity_id == FOE))
+    ward = sanctuary_application(caster, FOE, "wis", loader)
+    combined = hasted.model_copy(update={"effect_states": (*hasted.effect_states, ward)})
+    _, plan, _, _ = _case()
+    gate = prepare_pre_attack(combined, plan, loader)
+    assert gate is not None
+    assert gate.bonus_dice == ()
+    assert gate.advantage == ()
+    bless = effect_state(
+        passive_effect_to_active_effect(
+            canonical.get_spell("bless").passive_effects[0],
+            target_id=HERO,
+            caster_id="caster:bless",
+            concentration=True,
+        )
+    )
+    with_bless = combined.model_copy(update={"effect_states": (*hasted.effect_states, bless, ward)})
+    blessed_gate = prepare_pre_attack(with_bless, plan, loader)
+    assert blessed_gate is not None
+    assert [(die.source, die.sign) for die in blessed_gate.bonus_dice] == [
+        (f"{bless.id}@{bless.origin}", 1)
+    ]
+    haste = next(effect for effect in hasted.effect_states if effect.id == "effect:hasted")
+    corrupted = haste.model_copy(update={"flags": {"unreviewed": True}})
+    altered = combined.model_copy(update={"effect_states": (corrupted, ward)})
+    with pytest.raises(ValueError, match="unsupported save effect"):
+        prepare_pre_attack(altered, plan, loader)

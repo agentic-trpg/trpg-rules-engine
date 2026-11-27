@@ -307,6 +307,11 @@ class ActivityResolutionContext:
     # stream as the attack d20. Absent → +0. Empty default keeps the golden
     # corpus identical.
     passive_attack_bonus: dict[str, str] = field(default_factory=dict)
+    # Ordered per-effect attack expressions retained by the active-effect
+    # projection. When absent, direct callers still use the aggregate string.
+    passive_attack_bonus_sources: dict[str, tuple[tuple[str, str], ...]] = field(
+        default_factory=dict
+    )
     # Per-ATTACKER additive WEAPON-ONLY to-hit bonus, keyed entity_id -> a
     # signed dice-expression STRING. The to-hit analogue of
     # ``passive_weapon_damage_bonus``: a +N weapon / weapon-tagged
@@ -320,6 +325,9 @@ class ActivityResolutionContext:
     # with ``passive_weapon_damage_bonus``. Absent attacker → +0. Empty
     # default keeps the golden corpus identical.
     passive_weapon_attack_bonus: dict[str, str] = field(default_factory=dict)
+    passive_weapon_attack_bonus_sources: dict[str, tuple[tuple[str, str], ...]] = field(
+        default_factory=dict
+    )
     # Per-ATTACKER additive MELEE-WEAPON damage bonus, keyed entity_id -> a signed
     # numeric/dice STRING (Rage's ``+2`` at L5; stacked sources pre-joined). The
     # melee-damage analogue of ``passive_attack_bonus``: Foundry's
@@ -462,6 +470,10 @@ class ActivityResolutionContext:
     # attacker's Invisible-target disadvantage against that one target. Empty
     # default keeps the golden corpus identical.
     target_invisibility_pierced: dict[str, bool] = field(default_factory=dict)
+    target_visual_attack_advantage: dict[str, bool] = field(default_factory=dict)
+    target_visual_effect_instances: dict[str, tuple[tuple[str, str], ...]] = field(
+        default_factory=dict
+    )
     # C16b — SRD 5.2 Frightened line-of-sight gate (plan ruling R5): is the
     # ATTACKER's own fear source in sight (or unknown/dead/untracked, in
     # which case the penalty stays — SRD-conservative)? A single flag, not a

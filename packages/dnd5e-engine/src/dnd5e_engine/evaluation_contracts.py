@@ -14,7 +14,7 @@ from dnd5e_engine.evaluation_cast_activity import (
     ExplorationCastActivityPayload as ExplorationCastActivityPayload,
 )
 from dnd5e_engine.evaluation_cast_activity import WorldCastActivityBegin
-from dnd5e_engine.evaluation_check_facts import CreatureSightFact
+from dnd5e_engine.evaluation_check_facts import AttackVisualEffectFact, CreatureSightFact
 from dnd5e_engine.evaluation_delta import (
     CombatEffectCreate,
     InventorySpendCharge,
@@ -73,6 +73,7 @@ from dnd5e_engine.rules.skills import Skill
 from dnd5e_engine.types.checks import CheckRequest, GrantedDie
 
 SCHEMA_VERSION = "engine-evaluation/30"
+ATTACK_RESOLUTION_SCHEMA_VERSION = "engine-evaluation/49"
 ENVIRONMENTAL_SPELL_SCHEMA_VERSION = "engine-evaluation/31"
 FOG_CLOUD_SCHEMA_VERSION = "engine-evaluation/46"
 FAERIE_FIRE_SCHEMA_VERSION = "engine-evaluation/47"
@@ -107,6 +108,7 @@ EvaluationVersion = Literal[
     "engine-evaluation/46",
     "engine-evaluation/47",
     "engine-evaluation/48",
+    "engine-evaluation/49",
 ]
 
 
@@ -488,6 +490,9 @@ class CombatIntentPayload(PlayerIntent):
     weapon_instance_id: Annotated[str, Field(min_length=1)] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    target_cell: Annotated[str, Field(min_length=1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RuleEvaluationRequest(EvaluationModel):
@@ -546,6 +551,9 @@ class RuleEvaluationRequest(EvaluationModel):
     )
     creature_sight_facts: tuple[CreatureSightFact, ...] = Field(
         default=(), exclude_if=lambda value: not value
+    )
+    faerie_fire_visual_facts: tuple[AttackVisualEffectFact, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
     save_geometry: SaveGeometryFact | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -639,11 +647,18 @@ class RuleEvaluationRequest(EvaluationModel):
         return value
 
     @model_validator(mode="after")
-    def operation_payload(self) -> Self:
+    def operation_payload(self) -> Self:  # noqa: C901 - validates the versioned operation union
         """Require the payload type and shape matching the operation tag."""
         if self.session_id != self.state_snapshot.session_id:
             raise ValueError("request and snapshot session identities differ")
         self._validate_creature_sight_facts()
+        if self.faerie_fire_visual_facts is not None and (
+            self.schema_version != ATTACK_RESOLUTION_SCHEMA_VERSION
+            or self.operation_kind != "combat.intent"
+            or not isinstance(self.payload, CombatIntentPayload)
+            or self.payload.intent_type != "attack"
+        ):
+            raise ValueError("Faerie Fire visual facts require evaluation/49 attack")
         if self.schema_version == SPELL_TERMINATION_SCHEMA_VERSION:
             self.without_spell_ends()
             return self
@@ -657,6 +672,7 @@ class RuleEvaluationRequest(EvaluationModel):
             "engine-evaluation/28": "engine-snapshot/20",
             "engine-evaluation/29": "engine-snapshot/20",
             "engine-evaluation/30": "engine-snapshot/20",
+            ATTACK_RESOLUTION_SCHEMA_VERSION: "engine-snapshot/20",
             ENVIRONMENTAL_SPELL_SCHEMA_VERSION: "engine-snapshot/20",
             FOG_CLOUD_SCHEMA_VERSION: "engine-snapshot/20",
             FAERIE_FIRE_SCHEMA_VERSION: "engine-snapshot/20",
@@ -708,6 +724,12 @@ class RuleEvaluationRequest(EvaluationModel):
         if self.operation_kind == "combat.intent":
             if not isinstance(self.payload, CombatIntentPayload):
                 raise ValueError("combat.intent requires a typed combat payload")
+            if self.payload.target_cell is not None and (
+                self.schema_version != ATTACK_RESOLUTION_SCHEMA_VERSION
+                or self.payload.intent_type != "attack"
+                or self.payload.target_id is not None
+            ):
+                raise ValueError("target_cell requires a position attack on evaluation/49")
             if not isinstance(self.state_snapshot, CombatSnapshot):
                 raise ValueError("combat.intent requires a combat snapshot")
             if self.payload.source_id is not None and self.payload.source_id != self.actor_id:
@@ -742,7 +764,9 @@ class RuleEvaluationRequest(EvaluationModel):
         if roller is None or len(self.creature_sight_facts) > (
             len(roller.conditions)
             if check
-            else len(self.state_snapshot.character_states) + len(roller.conditions)
+            else len(self.state_snapshot.character_states)
+            + len(roller.conditions)
+            + (2 if self.schema_version == ATTACK_RESOLUTION_SCHEMA_VERSION else 0)
         ):
             raise ValueError("creature sight facts exceed this roll's dependencies")
         needs = {fact.need for fact in self.creature_sight_facts}
@@ -1401,11 +1425,49 @@ class RuleEvaluationResult(EvaluationModel):
                 if isinstance(operation, WorldRestEffectEnd):
                     if request.operation_kind != "rules.rest":
                         raise ValueError("only a Long Rest can end rest-bound effects")
-                elif isinstance(operation, (HasteGraphCreate, EffectFollowUpCreate)):
+                elif isinstance(operation, HasteGraphCreate):
                     if request.schema_version != "engine-evaluation/30":
-                        raise ValueError("new combat effect operations require evaluation/30")
-                    if isinstance(operation, HasteGraphCreate):
-                        verify_haste_creation(operation, request, self._combat_events())
+                        raise ValueError("Haste creation requires evaluation/30")
+                    verify_haste_creation(operation, request, self._combat_events())
+                elif isinstance(operation, EffectFollowUpCreate):
+                    if request.schema_version not in {
+                        "engine-evaluation/30",
+                        "engine-evaluation/49",
+                    }:
+                        raise ValueError("combat effect follow-up requires evaluation/30 or /49")
+                    if request.schema_version == "engine-evaluation/49":
+                        from dnd5e_engine.evaluation_haste_delta import canonical_haste_effect
+                        from dnd5e_engine.events import EffectExpired
+
+                        snapshot = request.state_snapshot
+                        payload = request.payload
+                        parent = next(
+                            (
+                                effect
+                                for effect in snapshot.effect_states
+                                if (effect.target_id, effect.id, effect.origin)
+                                == operation.ended_identity
+                            ),
+                            None,
+                        )
+                        if (
+                            request.operation_kind != "combat.intent"
+                            or not isinstance(snapshot, CombatSnapshot)
+                            or not isinstance(payload, CombatIntentPayload)
+                            or payload.intent_type != "attack"
+                            or parent is None
+                            or parent.lifecycle is None
+                            or parent
+                            != canonical_haste_effect(parent.lifecycle.source_id, parent.target_id)
+                            or len(parent.end_effects) != 1
+                            or operation.effect != parent.end_effects[0]
+                            or not any(
+                                isinstance(event, EffectExpired)
+                                and event.identity == operation.ended_identity
+                                for event in self.proposed_events
+                            )
+                        ):
+                            raise ValueError("Haste follow-up differs from admitted attack graph")
                 elif isinstance(operation, SpellMaterialConsume):
                     if (
                         request.schema_version != MATERIAL_SPELL_SCHEMA_VERSION

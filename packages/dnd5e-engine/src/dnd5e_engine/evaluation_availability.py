@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Callable
-from fractions import Fraction
 from typing import Annotated, Any, Literal, Self
 
 from dnd5e_srd_data.loader import AssetLoader
@@ -18,11 +17,16 @@ from dnd5e_engine.evaluation_attack import (
     preview_attack_hit,
 )
 from dnd5e_engine.evaluation_base import EvaluationModel
-from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
+from dnd5e_engine.evaluation_check_facts import (
+    AttackVisualEffectFact,
+    CreatureSightFact,
+    CreatureSightNeed,
+)
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleError
 from dnd5e_engine.evaluation_equipment_dependencies import snapshot_equipment_kind_failure
 from dnd5e_engine.evaluation_opportunity import ordinary_attack_opportunity_failure
-from dnd5e_engine.evaluation_preflight import prepare_attack, refused
+from dnd5e_engine.evaluation_pre_attack import prepare_pre_attack, preview_pre_attack
+from dnd5e_engine.evaluation_preflight import AttackPlan, prepare_attack, refused
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError
 from dnd5e_engine.evaluation_ruleset import RulesetBinding, get_default_ruleset, verify_ruleset
 from dnd5e_engine.evaluation_state import CombatSnapshot
@@ -34,6 +38,7 @@ AvailabilityVersion = Literal[
     "engine-availability/15",
     "engine-availability/16",
     "engine-availability/17",
+    "engine-availability/18",
 ]
 
 
@@ -51,6 +56,9 @@ class ActionAvailabilityRequest(EvaluationModel):
     creature_sight_facts: tuple[CreatureSightFact, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    faerie_fire_visual_facts: tuple[AttackVisualEffectFact, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     # Pydantic uses the model's field schema when this wrapper has no return annotation.
     @model_serializer(mode="wrap")
@@ -59,9 +67,11 @@ class ActionAvailabilityRequest(EvaluationModel):
     ):
         """Omit the /17 preview opt-in from legacy request serialization."""
         value = handler(self)
-        if self.schema_version != "engine-availability/17":
+        if self.schema_version not in {"engine-availability/17", "engine-availability/18"}:
             value.pop("include_hit_preview", None)
             value.pop("creature_sight_facts", None)
+        if self.schema_version != "engine-availability/18":
+            value.pop("faerie_fire_visual_facts", None)
         return value
 
     @model_validator(mode="after")
@@ -77,16 +87,27 @@ class ActionAvailabilityRequest(EvaluationModel):
             "engine-availability/15": "engine-snapshot/19",
             "engine-availability/16": "engine-snapshot/20",
             "engine-availability/17": "engine-snapshot/20",
+            "engine-availability/18": "engine-snapshot/20",
         }
         if self.state_snapshot.snapshot_schema_version != version_pairs[self.schema_version]:
             raise ValueError("availability and snapshot versions differ")
         if self.creature_sight_facts and (
-            self.schema_version != "engine-availability/17"
+            self.schema_version not in {"engine-availability/17", "engine-availability/18"}
             or self.payload.intent_type != "attack"
             or len({fact.need for fact in self.creature_sight_facts})
             != len(self.creature_sight_facts)
         ):
             raise ValueError("availability sight facts require unique attack pairs")
+        if self.payload.target_cell is not None and (
+            self.schema_version != "engine-availability/18"
+            or self.payload.intent_type != "attack"
+            or self.payload.target_id is not None
+        ):
+            raise ValueError("target_cell requires a position attack on availability/18")
+        if self.faerie_fire_visual_facts is not None and (
+            self.schema_version != "engine-availability/18" or self.payload.intent_type != "attack"
+        ):
+            raise ValueError("Faerie Fire visual facts require availability/18 attack")
         return self
 
 
@@ -102,6 +123,7 @@ class ActionAvailabilityResult(EvaluationModel):
     status: Literal["available", "unavailable", "unknown"]
     reason: RuleError
     hit_preview: AttackHitPreview | None = None
+    pre_attack_gate: AttackPreRollGatePreview | None = None
 
     # Pydantic uses the model's field schema when this wrapper has no return annotation.
     @model_serializer(mode="wrap")
@@ -110,9 +132,28 @@ class ActionAvailabilityResult(EvaluationModel):
     ):
         """Keep the /13–/16 wire shape unchanged when serializing results."""
         value = handler(self)
-        if self.schema_version != "engine-availability/17":
+        if self.schema_version not in {"engine-availability/17", "engine-availability/18"}:
             value.pop("hit_preview", None)
+        if self.schema_version != "engine-availability/18":
+            value.pop("pre_attack_gate", None)
         return value
+
+
+class AttackPreRollGatePreview(EvaluationModel):
+    """Disclose an authorized pre-roll condition without a save die or private DC."""
+
+    status: Literal["known", "none", "unknown"]
+    rule: str | None = None
+    ability: str | None = None
+
+    @model_validator(mode="after")
+    def complete_known(self) -> Self:
+        """Keep incomplete or unsupported rule details out of the public query."""
+        if self.status == "known" and (not self.rule or not self.ability):
+            raise ValueError("known pre-roll gate requires a rule and saving ability")
+        if self.status != "known" and (self.rule is not None or self.ability is not None):
+            raise ValueError("non-known pre-roll gate cannot disclose rule details")
+        return self
 
 
 class AttackHitPreview(EvaluationModel):
@@ -160,15 +201,42 @@ def availability_attack_fact_needs(
             request.payload,
             loader,
             common_weapons=True,
+            position_only=True,
         )
-    if admission.status != "accepted" or admission.plan is None:
+    if admission.status != "accepted" or not isinstance(admission.plan, AttackPlan):
         return ()
     supplied = {fact.need for fact in request.creature_sight_facts}
     return tuple(
         need
-        for need in attack_sight_needs(request.state_snapshot, admission.plan)
+        for need in attack_sight_needs(
+            request.state_snapshot,
+            admission.plan,
+            directional=request.schema_version == "engine-availability/18",
+        )
         if need not in supplied
     )
+
+
+def availability_attack_visual_fact_target(
+    request: ActionAvailabilityRequest, loader: AssetLoader
+) -> str | None:
+    """Name an admitted creature for read-only World visual fact hydration."""
+    verify_ruleset(request.ruleset_binding, loader)
+    if (
+        request.schema_version != "engine-availability/18"
+        or request.payload.intent_type != "attack"
+        or request.payload.target_cell is not None
+    ):
+        return None
+    with scoped_lib_loader(loader):
+        admission = prepare_attack(
+            request.state_snapshot,
+            request.actor_id,
+            request.payload,
+            loader,
+            common_weapons=True,
+        )
+    return admission.plan.target.entity_id if isinstance(admission.plan, AttackPlan) else None
 
 
 def query_action_availability(
@@ -193,7 +261,10 @@ def query_action_availability(
             status="unknown",
             reason=RuleError(code="snapshot.capability", reason=failure),
             hit_preview=AttackHitPreview(status="unknown")
-            if request.schema_version == "engine-availability/17"
+            if request.schema_version in {"engine-availability/17", "engine-availability/18"}
+            else None,
+            pre_attack_gate=AttackPreRollGatePreview(status="unknown")
+            if request.schema_version == "engine-availability/18" and request.include_hit_preview
             else None,
         )
     with scoped_lib_loader(assets):
@@ -207,6 +278,7 @@ def query_action_availability(
                 request.payload,
                 assets,
                 common_weapons=True,
+                position_only=True,
             )
         )
         status: Literal["available", "unavailable", "unknown"]
@@ -227,13 +299,21 @@ def query_action_availability(
                 code="attack.choice_required", reason="an explicit weapon choice is required"
             )
     preview = None
-    if request.schema_version == "engine-availability/17":
+    if request.schema_version in {"engine-availability/17", "engine-availability/18"}:
         if (
             request.include_hit_preview
             and status == "available"
-            and admission.plan is not None
+            and isinstance(admission.plan, AttackPlan)
+            and request.payload.target_cell is None
+            and (
+                request.schema_version != "engine-availability/18"
+                or request.faerie_fire_visual_facts is not None
+            )
             and attack_sight_values(
-                request.state_snapshot, admission.plan, request.creature_sight_facts
+                request.state_snapshot,
+                admission.plan,
+                request.creature_sight_facts,
+                directional=request.schema_version == "engine-availability/18",
             )
             is not None
         ):
@@ -244,22 +324,40 @@ def query_action_availability(
                         request.payload,
                         admission.plan,
                         request.creature_sight_facts,
+                        directional=request.schema_version == "engine-availability/18",
+                        loader=assets,
+                        visual_facts=request.faerie_fire_visual_facts,
                     )
-            except PreviewDiceDrawError:
+            except (PreviewDiceDrawError, ValueError):
                 computed = None
             if computed is not None:
                 chance, mode, advantage_reasons, disadvantage_reasons = computed
-                fraction = Fraction(chance, 400 if mode != "normal" else 20)
                 preview = AttackHitPreview(
                     status="known",
-                    probability_numerator=fraction.numerator,
-                    probability_denominator=fraction.denominator,
+                    probability_numerator=chance.numerator,
+                    probability_denominator=chance.denominator,
                     mode=mode,
                     advantage_reasons=advantage_reasons,
                     disadvantage_reasons=disadvantage_reasons,
                 )
         if preview is None:
             preview = AttackHitPreview(status="unknown")
+    pre_attack_gate = None
+    if request.schema_version == "engine-availability/18" and request.include_hit_preview:
+        pre_attack_gate = AttackPreRollGatePreview(status="unknown")
+        if status == "available" and isinstance(admission.plan, AttackPlan):
+            try:
+                with scoped_lib_loader(assets):
+                    gate = prepare_pre_attack(request.state_snapshot, admission.plan, assets)
+                if gate is None:
+                    pre_attack_gate = AttackPreRollGatePreview(status="none")
+                else:
+                    rule, ability = preview_pre_attack(gate)
+                    pre_attack_gate = AttackPreRollGatePreview(
+                        status="known", rule=rule, ability=ability
+                    )
+            except ValueError:
+                pass
     return ActionAvailabilityResult(
         schema_version=request.schema_version,
         session_id=request.session_id,
@@ -270,4 +368,5 @@ def query_action_availability(
         status=status,
         reason=reason,
         hit_preview=preview,
+        pre_attack_gate=pre_attack_gate,
     )

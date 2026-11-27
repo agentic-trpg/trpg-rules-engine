@@ -43,7 +43,7 @@ class AttackAdmission:
     status: Literal["accepted", "rejected", "needs_choice", "unsupported"]
     error: RuleError | None = None
     choice: PreflightChoice | None = None
-    plan: AttackPlan | None = None
+    plan: AttackPlan | EmptyAttackPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +61,20 @@ class AttackPlan:
     target_ac_floor: int | None = None
     action_grant: EffectState | None = None
     participants: tuple[Combatant, ...] = field(kw_only=True)
+    cover: Literal["none", "half", "three_quarters"] = field(default="none", kw_only=True)
+
+
+@dataclass(frozen=True)
+class EmptyAttackPlan:
+    """A legal position guess with no occupant and no fabricated target entity."""
+
+    actor: Combatant
+    weapon: Weapon | None
+    activity: AttackActivity
+    target_cell: str
+    distance_ft: int
+    range_bands_ft: tuple[int, int] | None
+    participants: tuple[Combatant, ...]
 
 
 def refused(status: Literal["rejected", "unsupported"], code: str, reason: str) -> AttackAdmission:
@@ -74,6 +88,7 @@ def snapshot_support_failure(
     turn_lifecycle: bool = False,
     movement: bool = False,
     allow_difficult_terrain: bool = False,
+    attack_geometry: bool = False,
     actor_dependencies: Callable[[CharacterStateV2], str | None] | None = None,
     reviewed_reactions: bool = False,
     reviewed_effects: bool = False,
@@ -148,9 +163,9 @@ def snapshot_support_failure(
         return "every actor requires an explicit combat side"
     grid = snapshot.scene_state.grid
     if (
-        (grid.blocked_cells and not movement)
-        or (grid.wall_segments and not movement)
-        or grid.cover_cells
+        (grid.blocked_cells and not (movement or attack_geometry))
+        or (grid.wall_segments and not (movement or attack_geometry))
+        or (grid.cover_cells and not attack_geometry)
         or (grid.difficult_terrain_cells and not (movement or allow_difficult_terrain))
         or grid.lighting
         or grid.obscurement_cells
@@ -612,6 +627,56 @@ def _attack_dependencies(
     target_walk_bonus = 0
     target_ac_floor = None
     reviewed_world_effects = False
+    if current_snapshot and any(
+        effect.id == "effect:warded" and not effect.disabled for effect in snapshot.effect_states
+    ):
+        from dnd5e_engine.evaluation_beacon import is_reviewed_beacon_effect
+        from dnd5e_engine.evaluation_pre_attack import is_sanctuary_application
+        from dnd5e_engine.evaluation_saves import project_save_bonus_dice
+
+        wards = [
+            effect
+            for effect in snapshot.effect_states
+            if effect.id == "effect:warded" and not effect.disabled
+        ]
+        if any(not is_sanctuary_application(effect, loader) for effect in wards):
+            return "ordinary", 0, None, "Sanctuary application differs from bound rule"
+        without_wards = snapshot.model_copy(
+            update={"effect_states": tuple(e for e in snapshot.effect_states if e not in wards)}
+        )
+        if has_haste_effects(without_wards) or state.concentration_chain:
+            profile, walk_bonus, ac_floor, failure = _attack_dependencies(
+                without_wards, intent, loader
+            )
+            if failure is None and profile in {"haste", "concentration", "held_target"}:
+                return profile, walk_bonus, ac_floor, None
+        # RUO101-T01: specialized graphs that fail their own projected owner
+        # admission (notably Shield's one-effect response graph) remain blocked.
+        save_dice_effects = [
+            effect
+            for effect in snapshot.effect_states
+            if not effect.disabled
+            and effect not in wards
+            and not is_reviewed_beacon_effect(effect, loader)
+        ]
+        try:
+            project_save_bonus_dice(save_dice_effects, loader)
+        except ValueError as error:
+            return "ordinary", 0, None, str(error)
+        return (
+            "ordinary",
+            0,
+            None,
+            operation_dependencies(
+                snapshot,
+                loader,
+                attack=True,
+                reviewed_sap=True,
+                reviewed_fear_presence=True,
+                allow_difficult_terrain=True,
+                reviewed_effects=True,
+            ),
+        )
     if current_snapshot and has_haste_effects(snapshot):
         return "haste", 0, None, haste_support_failure(snapshot, loader, attack=True)
     reviewed_regions = supports_fixed_combat_regions(snapshot, loader)
@@ -683,13 +748,74 @@ def _attack_dependencies(
     )
 
 
-def prepare_attack(
+def _empty_position_admission(
+    snapshot: CombatSnapshot,
+    actor: Combatant,
+    intent: CombatIntentPayload,
+    weapon: Weapon | None,
+    stat_block_activity: AttackActivity | None,
+    stat_block_item_range: Range | None,
+    actors: dict[str, Combatant],
+) -> AttackAdmission:
+    """Admit an unoccupied, canonical aim cell without exposing occupancy as a target."""
+    cell = intent.target_cell
+    if cell is None:
+        raise ValueError("empty-position admission requires an aim cell")
+    grid = snapshot.scene_state.grid
+    col, row = parse_cell(cell)
+    if cell != f"{col},{row}" or not (0 <= col < grid.width and 0 <= row < grid.height):
+        return refused("rejected", "target_cell_invalid", "aim cell is outside the scene")
+    try:
+        failure = action_economy_gate_failure(
+            actor, intent, is_bonus_action=False, is_reaction_cast=False, extra_action=False
+        )
+    except IntentRejectedError as error:
+        return refused("rejected", error.reason, str(error))
+    if failure is not None:
+        return refused("rejected", str(failure.reason), "shared action economy refused the intent")
+    activity, range_bands, maximum, range_failure = attack_range_for_plan(
+        actor, stat_block_activity, stat_block_item_range, weapon
+    )
+    if range_failure is not None:
+        return range_failure
+    topology = GridTopology(GridScene.model_validate(grid.model_dump()))
+    origin = snapshot.combat_state.actor_zone.get(actor.entity_id)
+    if origin is None:
+        return refused("unsupported", "attack.position", "attacker position is unknown")
+    distance = topology.distance_ft(origin, cell)
+    if distance is None or (
+        maximum is not None and not topology.within_range(origin, cell, maximum)
+    ):
+        return refused("rejected", "out_of_range", "aim cell exceeds attack reach or range")
+    if not topology.has_line_of_sight(origin, cell):
+        return refused("rejected", "total_cover", "aim cell is blocked from the attacker")
+    cover = topology.cover_between(
+        origin,
+        cell,
+        occupied_cells=(
+            position
+            for entity_id, position in snapshot.combat_state.actor_zone.items()
+            if entity_id != actor.entity_id
+        ),
+    )
+    if cover == "total":
+        return refused("rejected", "total_cover", "aim cell has total cover")
+    return AttackAdmission(
+        status="accepted",
+        plan=EmptyAttackPlan(
+            actor, weapon, activity, cell, distance, range_bands, tuple(actors.values())
+        ),
+    )
+
+
+def prepare_attack(  # noqa: C901 - one bounded admission path combines source, economy and geometry
     snapshot: CombatSnapshot,
     actor_id: str,
     intent: CombatIntentPayload,
     loader: AssetLoader,
     *,
     common_weapons: bool = False,
+    position_only: bool = False,
 ) -> AttackAdmission:
     """Prepare attack qualification, target, payment and resolution inputs before RNG use."""
     profile, target_walk_bonus, target_ac_floor, support = _attack_dependencies(
@@ -721,6 +847,7 @@ def prepare_attack(
         allowed.add("weapon_instance_id")
     if common_weapons:
         allowed.add("two_handed")
+    allowed.add("target_cell")
     if intent.intent_type != "attack" or any(
         getattr(intent, name) != getattr(basic, name)
         for name in type(intent).model_fields
@@ -731,10 +858,17 @@ def prepare_attack(
         )
     grant = None
     if intent.action_grant is not None:
-        (effect,) = snapshot.effect_states
+        effect = next(
+            (
+                effect
+                for effect in snapshot.effect_states
+                if (effect.id, effect.origin) == intent.action_grant
+            ),
+            None,
+        )
         if (
             intent.stat_block_action_id is not None
-            or intent.action_grant != (effect.id, effect.origin)
+            or effect is None
             or not available_grant(current, effect, "attack")
         ):
             return refused("rejected", "action_restricted", "invalid or spent Haste Attack grant")
@@ -775,6 +909,36 @@ def prepare_attack(
         weapon = loader.get_weapon(weapon_intent.weapon_id) if weapon_intent.weapon_id else None
     if input_admission is not None:
         return input_admission
+    if intent.target_cell is not None:
+        if position_only:
+            return _empty_position_admission(
+                snapshot,
+                current,
+                intent,
+                weapon,
+                stat_block_activity,
+                stat_block_item_range,
+                actors,
+            )
+        cell = intent.target_cell
+        occupants = tuple(
+            entity_id
+            for entity_id, position in state.actor_zone.items()
+            if position == cell and entity_id != actor_id
+        )
+        if len(occupants) > 1:
+            return refused("unsupported", "attack.position", "aim cell has ambiguous occupancy")
+        if not occupants:
+            return _empty_position_admission(
+                snapshot,
+                current,
+                intent,
+                weapon,
+                stat_block_activity,
+                stat_block_item_range,
+                actors,
+            )
+        intent = intent.model_copy(update={"target_id": occupants[0]})
     target = actors.get(intent.target_id or "")
     if (
         target is None
@@ -812,9 +976,26 @@ def prepare_attack(
         origin
         and destination
         and maximum is not None
-        and not attack_rules.in_range_with_los(topology, origin, destination, maximum)
+        and not topology.within_range(origin, destination, maximum)
     ):
         return refused("rejected", "out_of_range", "target is beyond the attack reach or range")
+    if origin and destination and not topology.has_line_of_sight(origin, destination):
+        return refused("rejected", "total_cover", "target has total cover from the attacker")
+    cover = (
+        topology.cover_between(
+            origin,
+            destination,
+            occupied_cells=(
+                cell
+                for entity_id, cell in state.actor_zone.items()
+                if entity_id not in {actor_id, target.entity_id}
+            ),
+        )
+        if origin and destination
+        else "none"
+    )
+    if cover == "total":
+        return refused("rejected", "total_cover", "target has total cover from the attacker")
     return AttackAdmission(
         status="accepted",
         plan=AttackPlan(
@@ -829,5 +1010,6 @@ def prepare_attack(
             target_ac_floor,
             grant,
             participants=tuple(actors.values()),
+            cover=cover,
         ),
     )

@@ -19,3 +19,19 @@ class CreatureSightFact(EvaluationModel):
 
     need: CreatureSightNeed
     visible: bool
+
+
+class AttackVisualEffectFact(EvaluationModel):
+    """One fixed World visual row for the selected attack target.
+
+    An empty collection confirms no rows; a missing collection is unknown.
+    This typed branch covers the reviewed Faerie Fire visual effect.
+    """
+
+    source_id: Annotated[str, Field(min_length=1)]
+    effect_id: Annotated[str, Field(min_length=1)]
+    spell_id: Annotated[str, Field(min_length=1)]
+    target_id: Annotated[str, Field(min_length=1)]
+    active: bool
+    visible_attack_advantage: bool
+    suppresses_invisible: bool

@@ -228,6 +228,8 @@ def build_activity_context(
     sneak_attack_spent: dict[str, bool] | None = None,
     sneak_attack_ally_adjacent: dict[str, bool] | None = None,
     target_unseen: dict[str, bool] | None = None,
+    target_visual_attack_advantage: dict[str, bool] | None = None,
+    target_visual_effect_instances: dict[str, tuple[tuple[str, str], ...]] | None = None,
     attacker_unseen_by: dict[str, bool] | None = None,
     suppress_positive_ability_damage_mod: bool = False,
     use_versatile_damage: bool = False,
@@ -360,6 +362,7 @@ def build_activity_context(
     # (a signed dice string); lift it into its own typed sidecar so attack.py can
     # roll it without reaching into the resistance-shaped damage dict.
     passive_attack_bonus: dict[str, str] = {}
+    passive_attack_bonus_sources: dict[str, tuple[tuple[str, str], ...]] = {}
     # Per-attacker WEAPON-ONLY to-hit bonus (a +N weapon / weapon-tagged
     # ``attack.roll.bonus`` change). The orchestrator fold lands it on
     # ``passive_damage_modifiers[id]["passive_weapon_to_hit_bonus"]`` (a
@@ -367,6 +370,7 @@ def build_activity_context(
     # attacks); lift it into its own typed sidecar so attack.py can add it to
     # any weapon swing, symmetric with ``passive_weapon_damage_bonus``.
     passive_weapon_attack_bonus: dict[str, str] = {}
+    passive_weapon_attack_bonus_sources: dict[str, tuple[tuple[str, str], ...]] = {}
     # Per-attacker MELEE-WEAPON damage bonus (Rage +2). The orchestrator fold
     # lands it on ``passive_damage_modifiers[id]["passive_melee_damage_bonus"]``
     # (a signed numeric/dice string); lift it into its own typed sidecar so
@@ -396,9 +400,19 @@ def build_activity_context(
         to_hit: object = dmg_entry.get("passive_to_hit_bonus")
         if isinstance(to_hit, str) and to_hit:
             passive_attack_bonus[entity_id] = to_hit
+            sourced = dmg_entry.get("passive_to_hit_bonus_sources")
+            if sourced:
+                passive_attack_bonus_sources[entity_id] = tuple(
+                    (str(source), str(expression)) for source, expression in sourced
+                )
         weapon_to_hit: object = dmg_entry.get("passive_weapon_to_hit_bonus")
         if isinstance(weapon_to_hit, str) and weapon_to_hit:
             passive_weapon_attack_bonus[entity_id] = weapon_to_hit
+            sourced = dmg_entry.get("passive_weapon_to_hit_bonus_sources")
+            if sourced:
+                passive_weapon_attack_bonus_sources[entity_id] = tuple(
+                    (str(source), str(expression)) for source, expression in sourced
+                )
         melee_dmg: object = dmg_entry.get("passive_melee_damage_bonus")
         if isinstance(melee_dmg, str) and melee_dmg:
             passive_melee_damage_bonus[entity_id] = melee_dmg
@@ -514,7 +528,9 @@ def build_activity_context(
         passive_save_modifiers=passive_save_modifiers,
         passive_save_bonus=passive_save_bonus,
         passive_attack_bonus=passive_attack_bonus,
+        passive_attack_bonus_sources=passive_attack_bonus_sources,
         passive_weapon_attack_bonus=passive_weapon_attack_bonus,
+        passive_weapon_attack_bonus_sources=passive_weapon_attack_bonus_sources,
         passive_melee_damage_bonus=passive_melee_damage_bonus,
         passive_weapon_damage_bonus=passive_weapon_damage_bonus,
         passive_ranged_damage_bonus=passive_ranged_damage_bonus,
@@ -533,6 +549,8 @@ def build_activity_context(
         # builder never touches the spatial seam; absent (``None``) → empty,
         # leaving the golden corpus identical (no lighting ⇒ everyone seen).
         target_unseen=target_unseen or {},
+        target_visual_attack_advantage=target_visual_attack_advantage or {},
+        target_visual_effect_instances=target_visual_effect_instances or {},
         attacker_unseen_by=attacker_unseen_by or {},
         target_distance_ft=target_distance_ft or {},
         # SRD 5.2 §Actions in Combat — Dodge (C14 Task 3): PRE-RESOLVED

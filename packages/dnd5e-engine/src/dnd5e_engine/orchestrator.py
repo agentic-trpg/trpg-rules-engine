@@ -5452,6 +5452,13 @@ def _fold_active_effect_changes(
                 per_target_dmg[field] = (
                     f"{existing} {signed_str}" if existing else signed_str.lstrip("+")
                 )
+                # Keep the ordered identity of each effect beside the legacy
+                # aggregate string; attack evidence can name the actual source
+                # while old projection consumers retain their current value.
+                sourced_field = f"{field}_sources"
+                sourced = list(per_target_dmg.get(sourced_field, ()))
+                sourced.append((active_effect.effect_instance_id or active_effect.id, signed_str))
+                per_target_dmg[sourced_field] = sourced
                 dmg_dirty = True
             elif key == "save.bonus":
                 # project ONLY the

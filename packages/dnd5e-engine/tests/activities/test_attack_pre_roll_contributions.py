@@ -112,8 +112,14 @@ def test_pre_roll_observes_complete_sources_after_consuming_one_use() -> None:
     )
     resolve_attack(activity, ctx, weapon=weapon)
     plan = seen[0]
-    assert plan.advantage_sources == ("flag", "unseen", "help", "trait", "effect")
-    assert plan.disadvantage_sources == ("flag", "attacker:Restrained")
+    assert plan.advantage_sources == (
+        "flag:AttackerAttack",
+        "unseen",
+        "help",
+        "trait:Vex",
+        "effect",
+    )
+    assert plan.disadvantage_sources == ("flag:AttackerDisadvantage", "attacker:Restrained")
     assert (plan.governing_ability, plan.weapon_slug, plan.weapon_category) == (
         "str",
         "longsword",
@@ -127,7 +133,7 @@ def test_pre_roll_observes_complete_sources_after_consuming_one_use() -> None:
     assert (plan.attack_origin, plan.turn_serial, plan.unarmed) == ("action", 12, False)
     roll = next(e for e in events if isinstance(e, AttackRolled))
     assert roll.advantage == "normal"
-    assert roll.disadvantage_sources == ["flag", "attacker:Restrained"]
+    assert roll.disadvantage_sources == ["flag:AttackerDisadvantage", "attacker:Restrained"]
     assert roll.sources == [
         "flag",
         "unseen",
@@ -179,7 +185,7 @@ def test_forgo_clears_all_existing_and_new_advantage_and_retains_disadvantage() 
     assert roll.natural == natural
     assert roll.advantage == "disadvantage"
     assert roll.advantage_sources == []
-    assert roll.disadvantage_sources == ["trait"]
+    assert roll.disadvantage_sources == ["trait:Sap"]
     assert ctx.rng.getstate() == expected.getstate()
 
 
@@ -256,7 +262,7 @@ def test_live_projection_refreshes_chained_cleave_after_first_roll_declares_effe
     resolve_attack(activity, ctx, weapon=weapon)
     assert len(plans) == 2
     assert plans[0].advantage_sources == ()
-    assert plans[1].advantage_sources == ("flag",)
+    assert plans[1].advantage_sources == ("flag:AttackerStrengthAttack",)
     assert plans[1].target_id == "chain-target"
     assert [e.advantage for e in events if isinstance(e, AttackRolled)] == [
         "advantage",

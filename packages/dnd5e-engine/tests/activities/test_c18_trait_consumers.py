@@ -86,7 +86,7 @@ def test_pack_tactics_adds_trait_advantage_only_with_an_adjacent_ally():
     )
     rolled = _attack_rolled(with_ally)
     assert rolled.advantage == "advantage"
-    assert rolled.advantage_sources == ["trait"]
+    assert rolled.advantage_sources == ["trait:PackTactics"]
 
     solo: list = []
     resolve_activity(
@@ -182,7 +182,7 @@ def test_sunlight_sensitivity_adds_trait_disadvantage_only_in_sunlight():
     )
     rolled = _attack_rolled(sunlit)
     assert rolled.advantage == "disadvantage"
-    assert rolled.disadvantage_sources == ["trait"]
+    assert rolled.disadvantage_sources == ["trait:SunlightSensitivity"]
 
     shaded: list = []
     resolve_activity(

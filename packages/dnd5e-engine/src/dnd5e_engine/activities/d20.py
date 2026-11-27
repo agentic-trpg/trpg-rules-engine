@@ -145,11 +145,21 @@ def attack_hit_fact_check(
 ) -> tuple[str, ...]:
     """Report missing fixed-hit facts independently of dice preparation."""
     missing: list[str] = []
-    for name, value in (("attack_modifier", modifier), ("effective_ac", ac)):
-        if value is None:
-            missing.append(name)
-        elif type(value) is not int:
-            raise ValueError(f"invalid {name}")
+    if modifier is None:
+        missing.append("attack_modifier")
+    elif type(modifier) is not int:
+        raise ValueError("invalid attack_modifier")
+    missing.extend(attack_hit_static_fact_check(ac, critical_threshold))
+    return tuple(missing)
+
+
+def attack_hit_static_fact_check(ac: int | None, critical_threshold: int | None) -> tuple[str, ...]:
+    """Validate known hit dependencies before a bound bonus formula can draw."""
+    missing: list[str] = []
+    if ac is None:
+        missing.append("effective_ac")
+    elif type(ac) is not int:
+        raise ValueError("invalid effective_ac")
     if critical_threshold is None:
         missing.append("critical_threshold")
     elif type(critical_threshold) is not int or not 1 <= critical_threshold <= 20:

@@ -1,11 +1,14 @@
 """RUO-104 exact attack dice, provenance, hit order and read-only odds."""
 
+import asyncio
 import random
+from dataclasses import replace
 from fractions import Fraction
 
 import pytest
 from dnd5e_srd_data.loader import BundledAssetLoader
 
+from dnd5e_engine.activities import attack as attack_module
 from dnd5e_engine.activities.attack import _roll_attack_bonus, sourced_attack_bonus_terms
 from dnd5e_engine.activities.context import ActivityResolutionContext
 from dnd5e_engine.activities.d20 import (
@@ -13,16 +16,25 @@ from dnd5e_engine.activities.d20 import (
     ExtraDieGroup,
     attack_dice_fact_check,
     attack_hit_fact_check,
+    attack_hit_static_fact_check,
     exact_attack_odds,
     parse_signed_extra_dice,
     resolve_attack_hit,
     roll_attack_dice,
 )
 from dnd5e_engine.activities.resolver import resolve_activity
+from dnd5e_engine.evaluation import evaluate
+from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
+from dnd5e_engine.evaluation_rng import RNGContext, RNGState
+from dnd5e_engine.evaluation_ruleset import ruleset_binding
+from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
+from dnd5e_engine.evaluation_state import InventoryState
 from dnd5e_engine.events import AttackRolled, RollDieModifier
 from dnd5e_engine.orchestrator import _fold_active_effect_changes
+from dnd5e_engine.specs import GridScene
 from dnd5e_engine.types.combat import Combatant
 from dnd5e_engine.types.effects import ActiveEffect, ActiveEffectChange
+from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_combat
 
 
 @pytest.mark.parametrize(
@@ -129,6 +141,8 @@ def test_dice_and_hit_fact_checks_are_independent():
     assert attack_hit_fact_check(3, 13, None) == ("critical_threshold",)
     assert attack_dice_fact_check(AdvantageSources(), ()) == ()
     assert attack_hit_fact_check(3, 13, 20) == ()
+    assert attack_hit_static_fact_check(None, 20) == ("effective_ac",)
+    assert attack_hit_static_fact_check(13, None) == ("critical_threshold",)
 
 
 def test_bound_bless_bane_keep_independent_instance_sources():
@@ -193,7 +207,7 @@ def test_sourced_bonus_rejects_conflicting_aggregate():
         sourced_attack_bonus_terms("1d4", (("instance:bless", "-1d4"),), "legacy")
 
 
-def test_public_activity_attack_emits_signed_instance_faces():
+def test_public_activity_attack_emits_signed_instance_faces(monkeypatch):
     loader = BundledAssetLoader()
     weapon = loader.get_weapon("dagger")
     assert weapon is not None
@@ -229,7 +243,27 @@ def test_public_activity_attack_emits_signed_instance_faces():
             attacker.entity_id: (("instance:bless", "+1d4"), ("instance:bane", "-1d4"))
         },
     )
+    checked: list[tuple[str, object]] = []
+    original_dice_check = attack_module.attack_dice_fact_check
+    original_hit_check = attack_module.attack_hit_fact_check
+
+    def check_dice(sources, extra_dice):
+        checked.append(("dice", tuple(extra_dice)))
+        return original_dice_check(sources, extra_dice)
+
+    def check_hit(modifier, ac, threshold):
+        checked.append(("hit", (modifier, ac, threshold)))
+        return original_hit_check(modifier, ac, threshold)
+
+    monkeypatch.setattr(attack_module, "attack_dice_fact_check", check_dice)
+    monkeypatch.setattr(attack_module, "attack_hit_fact_check", check_hit)
     resolve_activity(activity, ctx, weapon=weapon)
+    assert [stage for stage, _ in checked] == ["dice", "hit"]
+    assert [(group.source, group.sign) for group in checked[0][1]] == [
+        ("instance:bless", 1),
+        ("instance:bane", -1),
+    ]
+    assert checked[1][1][1:] == (15, 20)
     roll = next(event for event in events if isinstance(event, AttackRolled))
     assert roll.roll_detail is not None
     dice = [
@@ -240,3 +274,132 @@ def test_public_activity_attack_emits_signed_instance_faces():
         ("instance:bane", 4, -dice[1].face),
     ]
     assert roll.roll_total == roll.natural + roll.modifier + sum(die.value for die in dice)
+
+    # A missing hit dependency is found before this attack consumes RNG.
+    rejecting_rng = random.Random(8)
+    before = rejecting_rng.getstate()
+    rejecting_ctx = replace(
+        ctx,
+        rng=rejecting_rng,
+        targets=[target.model_copy(deep=True)],
+        event_emitter=lambda _event: None,
+    )
+    monkeypatch.setattr(attack_module, "attack_hit_fact_check", lambda *_facts: ("effective_ac",))
+    with pytest.raises(ValueError, match="attack hit facts are incomplete"):
+        resolve_activity(activity, rejecting_ctx, weapon=weapon)
+    assert rejecting_rng.getstate() == before
+
+
+def test_formal_attack_invokes_dice_and_hit_checks(monkeypatch):
+    _handle, live = synthetic_combat(ac=15)
+    snapshot = capture_combat_snapshot(
+        live,
+        resource_state=None,
+        casting_state=None,
+        inventory_state=InventoryState(entries=()),
+        grid=GridScene(width=3, height=3),
+        world_version=7,
+        combat_id="combat:synthetic",
+    )
+    request = RuleEvaluationRequest(
+        schema_version="engine-evaluation/24",
+        session_id=live.session_id,
+        command_id="command:ruo104-checks",
+        operation_kind="combat.intent",
+        actor_id=HERO,
+        payload=CombatIntentPayload(intent_type="attack", weapon_id=WEAPON, target_id=FOE),
+        state_snapshot=snapshot,
+        ruleset_binding=ruleset_binding(live.ruleset_loader),
+        rng_context=RNGContext(stream_id="main", version=3, state=RNGState.capture(live.rng)),
+    )
+    observed = []
+    original_dice = attack_module.attack_dice_fact_check
+    original_hit = attack_module.attack_hit_fact_check
+
+    def check_dice(sources, dice):
+        observed.append("dice")
+        return original_dice(sources, dice)
+
+    def check_hit(modifier, ac, threshold):
+        observed.append("hit")
+        return original_hit(modifier, ac, threshold)
+
+    monkeypatch.setattr(attack_module, "attack_dice_fact_check", check_dice)
+    monkeypatch.setattr(attack_module, "attack_hit_fact_check", check_hit)
+    result = asyncio.run(evaluate(request, loader=live.ruleset_loader))
+    assert result.status == "accepted", result.error
+    assert observed == ["dice", "hit"]
+    assert any(isinstance(event, AttackRolled) for event in result.proposed_events)
+
+
+def _dice_bonus_activity_context(extra: str):
+    """Construct a typed direct Activity attack with a legal dice-valued bonus."""
+    weapon = BundledAssetLoader().get_weapon("dagger")
+    assert weapon is not None
+    original = next(item for item in weapon.activities if item.kind == "attack")
+    activity = original.model_copy(
+        update={"attack": original.attack.model_copy(update={"bonus": "1d4"})}
+    )
+    attacker = Combatant(
+        entity_id="char:hero",
+        entity_type="Character",
+        name="Hero",
+        initiative=10,
+        hp_current=20,
+        hp_max=20,
+    )
+    target = Combatant(
+        entity_id="mon:target",
+        entity_type="Monster",
+        name="Target",
+        initiative=1,
+        hp_current=40,
+        hp_max=40,
+        ac=999,
+    )
+    events = []
+    rng = random.Random(7)
+    ctx = ActivityResolutionContext(
+        rng=rng,
+        caster=attacker,
+        targets=[target],
+        event_emitter=events.append,
+        caster_abilities={"str": 10, "dex": 16, "con": 10, "int": 10, "wis": 10, "cha": 10},
+        caster_proficiency_bonus=2,
+        caster_level=1,
+        passive_attack_bonus={attacker.entity_id: extra},
+    )
+    return activity, weapon, ctx, rng, events
+
+
+def test_dice_valued_bound_attack_bonus_keeps_existing_rng_order():
+    activity, weapon, ctx, rng, events = _dice_bonus_activity_context("1d6")
+    expected = random.Random(7)
+    bound_bonus = expected.randint(1, 4)
+    natural = expected.randint(1, 20)
+    extra = expected.randint(1, 6)
+    assert natural != 20
+    resolve_activity(activity, ctx, weapon=weapon)
+    rolled = next(event for event in events if isinstance(event, AttackRolled))
+    assert rolled.natural == natural
+    assert rolled.roll_total == natural + rolled.modifier + extra
+    assert rolled.modifier == bound_bonus + 3 + 2  # DEX and proficiency
+    assert rng.getstate() == expected.getstate()
+
+
+def test_invalid_extra_formula_precedes_bound_bonus_rng():
+    activity, weapon, ctx, rng, _events = _dice_bonus_activity_context("1d0")
+    before = rng.getstate()
+    with pytest.raises(ValueError):
+        resolve_activity(activity, ctx, weapon=weapon)
+    assert rng.getstate() == before
+
+
+def test_missing_ac_precedes_bound_bonus_rng_with_synthetic_missing_fact(monkeypatch):
+    # Formal snapshots require AC; this test double checks the local call order.
+    activity, weapon, ctx, rng, _events = _dice_bonus_activity_context("1d6")
+    before = rng.getstate()
+    monkeypatch.setattr(attack_module, "_target_effective_ac", lambda *_args: None)
+    with pytest.raises(ValueError, match="attack hit facts are incomplete"):
+        resolve_activity(activity, ctx, weapon=weapon)
+    assert rng.getstate() == before

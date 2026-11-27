@@ -84,12 +84,15 @@ from dnd5e_engine.activities.d20 import (
     AttackDiceResult,
     ExtraDieGroup,
     ExtraDieRoll,
+    attack_dice_fact_check,
+    attack_hit_fact_check,
+    attack_hit_static_fact_check,
     parse_signed_extra_dice,
     resolve_attack_hit,
     roll_attack_dice,
     roll_d20_test,
 )
-from dnd5e_engine.activities.dice import roll_damage_part, roll_expr
+from dnd5e_engine.activities.dice import roll_damage_part, roll_expr, validate_expression
 from dnd5e_engine.activities.effects import apply_activity_effects
 from dnd5e_engine.activities.forced_movement import request_forced_movement
 from dnd5e_engine.activities.formula import resolve_damage_block, resolve_roll_data
@@ -144,6 +147,21 @@ def _normalized_attack_bonus(
     return fixed, tuple(groups)
 
 
+def _checked_attack_bonus_terms(
+    terms: tuple[tuple[str, str], ...],
+) -> tuple[int, tuple[ExtraDieGroup, ...]] | None:
+    """Prepare additive bonus dice or validate a legal general formula, without RNG."""
+    if any(not isinstance(source, str) or not source for source, _ in terms):
+        raise ValueError("attack extra die source is missing")
+    try:
+        return _normalized_attack_bonus(terms)
+    except ValueError:
+        # Direct contexts may use min/max or multiplication. Their established
+        # evaluator retains the draw order, but malformed input fails now.
+        validate_expression(" + ".join(value for _, value in terms))
+        return None
+
+
 def sourced_attack_bonus_terms(
     expression: str | None,
     sourced: tuple[tuple[str, str], ...],
@@ -169,6 +187,8 @@ def _roll_attack_bonus(
     terms: tuple[tuple[str, str], ...],
     *,
     forced_natural: int | None = None,
+    prepared: tuple[int, tuple[ExtraDieGroup, ...]] | None = None,
+    prechecked: bool = False,
 ) -> AttackDiceResult:
     """Use sourced additive dice, preserving general legacy formula semantics.
 
@@ -176,14 +196,15 @@ def _roll_attack_bonus(
     evaluator. Its faces cannot be represented as signed additive terms, so
     that compatibility path retains the total without claiming face provenance.
     """
-    try:
-        fixed, groups = _normalized_attack_bonus(terms)
-    except ValueError:
+    if prepared is None and not prechecked:
+        prepared = _checked_attack_bonus_terms(terms)
+    if prepared is None:
         # Existing direct contexts and projected effects may use min/max or
         # multiplication. Preserve the old combined expression and draw order.
         expression = " + ".join(value for _, value in terms)
         roll = roll_d20_test(rng, modifier, sources, forced_natural=forced_natural)
         return AttackDiceResult(roll, (), roll.total + roll_expr(expression, rng))
+    fixed, groups = prepared
     return roll_attack_dice(
         rng, modifier + fixed, sources, extra_dice=groups, forced_natural=forced_natural
     )
@@ -302,15 +323,32 @@ def resolve_attack(
         sources, roll_bonus = _prepare_attack_roll(
             activity, ctx, target, weapon, governing_ability, sources
         )
+        # The prepared sources, bonus and existing AC projection are the facts
+        # this actual roll consumes. Check dice facts before bonus-formula RNG,
+        # then hit facts before drawing its d20.
+        # General legacy bonus arithmetic remains executable in _roll_attack_bonus;
+        # it has no additive face decomposition to assert here.
+        prepared = _checked_attack_bonus_terms(attack_bonus_terms)
+        fixed, extra_dice = prepared if prepared is not None else (0, ())
+        if attack_dice_fact_check(sources, extra_dice):
+            raise ValueError("attack dice facts are incomplete")
+        effective_ac = _target_effective_ac(ctx, target)
+        threshold = activity.attack.critical.threshold or 20
+        if attack_hit_static_fact_check(effective_ac, threshold):
+            raise ValueError("attack hit facts are incomplete")
         if attack_bonus is None:
             attack_bonus = _attack_roll_flat_bonus(activity, ctx, weapon, governing_ability)
         roll_bonus += attack_bonus
+        if attack_hit_fact_check(roll_bonus + fixed, effective_ac, threshold):
+            raise ValueError("attack hit facts are incomplete")
         dice = _roll_attack_bonus(
             ctx.rng,
             roll_bonus,
             sources,
             attack_bonus_terms,
             forced_natural=_forced_d20(ctx, index),
+            prepared=prepared,
+            prechecked=True,
         )
         roll = dice.d20
         mode: AdvantageMode = roll.mode
@@ -322,7 +360,6 @@ def resolve_attack(
         # attack" a pre-armed reaction can land an AC-bonus active
         # effect on the target between the trigger and this comparison; the
         # natural roll itself is never touched, only this comparison.
-        effective_ac = _target_effective_ac(ctx, target)
         auto_crit = conditions_auto_crit_within_5ft(
             ctx.target_conditions.get(target.entity_id, []), distance_ft=distance_ft
         )
@@ -492,10 +529,21 @@ def _resolve_cleave_chain(
         activity, ctx, candidate, weapon, governing_ability, sources
     )
     roll_bonus = attack_bonus + extra_bonus
-    dice = _roll_attack_bonus(ctx.rng, roll_bonus, sources, attack_bonus_terms)
+    prepared = _checked_attack_bonus_terms(attack_bonus_terms)
+    fixed, extra_dice = prepared if prepared is not None else (0, ())
+    if attack_dice_fact_check(sources, extra_dice):
+        raise ValueError("attack dice facts are incomplete")
+    effective_ac = _target_effective_ac(ctx, candidate)
+    threshold = activity.attack.critical.threshold or 20
+    if attack_hit_static_fact_check(effective_ac, threshold):
+        raise ValueError("attack hit facts are incomplete")
+    if attack_hit_fact_check(roll_bonus + fixed, effective_ac, threshold):
+        raise ValueError("attack hit facts are incomplete")
+    dice = _roll_attack_bonus(
+        ctx.rng, roll_bonus, sources, attack_bonus_terms, prepared=prepared, prechecked=True
+    )
     roll = dice.d20
     total = dice.total
-    effective_ac = _target_effective_ac(ctx, candidate)
     auto_crit = conditions_auto_crit_within_5ft(candidate_conditions, distance_ft=distance_ft)
     is_crit, is_hit = _resolve_hit_outcome(
         roll.kept, total, effective_ac, activity, auto_crit_on_hit=auto_crit

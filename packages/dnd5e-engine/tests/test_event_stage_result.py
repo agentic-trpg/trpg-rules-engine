@@ -299,6 +299,7 @@ def test_exported_schema_requires_stages_and_advertises_versioned_protocols(mode
         "engine-evaluation/46",
         "engine-evaluation/47",
         "engine-evaluation/48",
+        "engine-evaluation/49",
     ]
     assert (
         schema["$defs"]["EventStageFacts"]["properties"]["schema_version"]["const"]
@@ -318,6 +319,7 @@ def test_exported_schema_requires_stages_and_advertises_versioned_protocols(mode
         "engine-availability/15",
         "engine-availability/16",
         "engine-availability/17",
+        "engine-availability/18",
     ]
     request_schema = ActionAvailabilityRequest.model_json_schema(mode=mode)
     request_properties = request_schema["properties"]

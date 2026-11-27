@@ -10,10 +10,11 @@ from dnd5e_srd_data.loader import AssetLoader
 from pydantic import Field, model_serializer, model_validator
 
 from dnd5e_engine.evaluation_attack import (
+    AttackStageFactNeeds,
     PreviewDiceDrawError,
     PreviewReason,
-    attack_sight_needs,
     attack_sight_values,
+    attack_stage_fact_needs,
     preview_attack_hit,
 )
 from dnd5e_engine.evaluation_base import EvaluationModel
@@ -191,29 +192,25 @@ def availability_attack_fact_needs(
     request: ActionAvailabilityRequest, loader: AssetLoader
 ) -> tuple[CreatureSightNeed, ...]:
     """Declare exact sight only for an admitted authorized-preview candidate."""
+    return availability_attack_request_fact_needs(request, loader).sight
+
+
+def availability_attack_request_fact_needs(
+    request: ActionAvailabilityRequest, loader: AssetLoader
+) -> AttackStageFactNeeds:
+    """Declare Query sight and visual reads together after one scoped preparation."""
     verify_ruleset(request.ruleset_binding, loader)
     if not request.include_hit_preview or request.payload.intent_type != "attack":
-        return ()
-    with scoped_lib_loader(loader):
-        admission = prepare_attack(
-            request.state_snapshot,
-            request.actor_id,
-            request.payload,
-            loader,
-            common_weapons=True,
-            position_only=True,
-        )
-    if admission.status != "accepted" or not isinstance(admission.plan, AttackPlan):
-        return ()
-    supplied = {fact.need for fact in request.creature_sight_facts}
-    return tuple(
-        need
-        for need in attack_sight_needs(
-            request.state_snapshot,
-            admission.plan,
-            directional=request.schema_version == "engine-availability/18",
-        )
-        if need not in supplied
+        return AttackStageFactNeeds()
+    return attack_stage_fact_needs(
+        request.state_snapshot,
+        request.actor_id,
+        request.payload,
+        loader,
+        sight_facts=request.creature_sight_facts,
+        visual_facts=request.faerie_fire_visual_facts,
+        directional=request.schema_version == "engine-availability/18",
+        position_only=True,
     )
 
 
@@ -228,15 +225,15 @@ def availability_attack_visual_fact_target(
         or request.payload.target_cell is not None
     ):
         return None
-    with scoped_lib_loader(loader):
-        admission = prepare_attack(
-            request.state_snapshot,
-            request.actor_id,
-            request.payload,
-            loader,
-            common_weapons=True,
-        )
-    return admission.plan.target.entity_id if isinstance(admission.plan, AttackPlan) else None
+    return attack_stage_fact_needs(
+        request.state_snapshot,
+        request.actor_id,
+        request.payload,
+        loader,
+        visual_facts=None,
+        position_only=True,
+        collect_sight=False,
+    ).visual_target_id
 
 
 def query_action_availability(
@@ -298,6 +295,24 @@ def query_action_availability(
             reason = admission.error or RuleError(
                 code="attack.choice_required", reason="an explicit weapon choice is required"
             )
+    # A triggered pre-roll rule is checked before the conditional hit preview.
+    # Query reports the gate without rolling it or opening a choice.
+    pre_attack_gate = None
+    if request.schema_version == "engine-availability/18" and request.include_hit_preview:
+        pre_attack_gate = AttackPreRollGatePreview(status="unknown")
+        if status == "available" and isinstance(admission.plan, AttackPlan):
+            try:
+                with scoped_lib_loader(assets):
+                    gate = prepare_pre_attack(request.state_snapshot, admission.plan, assets)
+                if gate is None:
+                    pre_attack_gate = AttackPreRollGatePreview(status="none")
+                else:
+                    rule, ability = preview_pre_attack(gate)
+                    pre_attack_gate = AttackPreRollGatePreview(
+                        status="known", rule=rule, ability=ability
+                    )
+            except ValueError:
+                pass
     preview = None
     if request.schema_version in {"engine-availability/17", "engine-availability/18"}:
         if (
@@ -342,22 +357,6 @@ def query_action_availability(
                 )
         if preview is None:
             preview = AttackHitPreview(status="unknown")
-    pre_attack_gate = None
-    if request.schema_version == "engine-availability/18" and request.include_hit_preview:
-        pre_attack_gate = AttackPreRollGatePreview(status="unknown")
-        if status == "available" and isinstance(admission.plan, AttackPlan):
-            try:
-                with scoped_lib_loader(assets):
-                    gate = prepare_pre_attack(request.state_snapshot, admission.plan, assets)
-                if gate is None:
-                    pre_attack_gate = AttackPreRollGatePreview(status="none")
-                else:
-                    rule, ability = preview_pre_attack(gate)
-                    pre_attack_gate = AttackPreRollGatePreview(
-                        status="known", rule=rule, ability=ability
-                    )
-            except ValueError:
-                pass
     return ActionAvailabilityResult(
         schema_version=request.schema_version,
         session_id=request.session_id,

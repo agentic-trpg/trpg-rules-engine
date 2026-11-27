@@ -58,7 +58,9 @@ from dnd5e_engine.evaluation_check_facts import (
 from dnd5e_engine.evaluation_computation import CombatComputation as _AttackComputation
 from dnd5e_engine.evaluation_computation import CombatComputationResult
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
+from dnd5e_engine.evaluation_equipment_dependencies import snapshot_equipment_kind_failure
 from dnd5e_engine.evaluation_haste_delta import EffectFollowUpCreate
+from dnd5e_engine.evaluation_opportunity import ordinary_attack_opportunity_failure
 from dnd5e_engine.evaluation_preflight import AttackPlan, EmptyAttackPlan, prepare_attack
 from dnd5e_engine.evaluation_ruleset import verify_ruleset
 from dnd5e_engine.evaluation_saves import project_save_bonus_dice
@@ -122,10 +124,62 @@ def attack_sight_values(
     return attack_advantage_sight_values(snapshot, plan, facts)
 
 
-def attack_fact_needs(
+@dataclass(frozen=True)
+class AttackStageFactNeeds:
+    """One admitted preparation's remaining World facts for the current attack."""
+
+    sight: tuple[CreatureSightNeed, ...] = ()
+    visual_target_id: str | None = None
+
+
+def attack_stage_fact_needs(
+    snapshot: CombatSnapshot,
+    actor_id: str,
+    intent: CombatIntentPayload,
+    loader: AssetLoader,
+    *,
+    sight_facts: tuple[CreatureSightFact, ...] = (),
+    visual_facts: tuple[AttackVisualEffectFact, ...] | None = None,
+    directional: bool = True,
+    position_only: bool = False,
+    collect_sight: bool = True,
+) -> AttackStageFactNeeds:
+    """Prepare once and declare only still-missing facts for its admitted stage.
+
+    The caller verifies its request binding and authority before calling. A
+    known illegal or unsupported target has no downstream facts to fetch. A
+    confirmed empty visual list needs no World read, while ``None`` asks for
+    that selected creature's rows. Position-only Query never probes occupant
+    identity.
+    """
+    if snapshot_equipment_kind_failure(snapshot, loader) or ordinary_attack_opportunity_failure(
+        snapshot, loader
+    ):
+        return AttackStageFactNeeds()
+    with scoped_lib_loader(loader):
+        admission = prepare_attack(
+            snapshot, actor_id, intent, loader, common_weapons=True, position_only=position_only
+        )
+    if admission.status != "accepted" or admission.plan is None:
+        return AttackStageFactNeeds()
+    plan = admission.plan
+    supplied = {fact.need for fact in sight_facts}
+    if isinstance(plan, EmptyAttackPlan):
+        if position_only or not collect_sight:
+            return AttackStageFactNeeds()
+        needs = empty_position_advantage_fact_needs(snapshot, plan)
+        return AttackStageFactNeeds(sight=tuple(need for need in needs if need not in supplied))
+    needs = attack_sight_needs(snapshot, plan, directional=directional) if collect_sight else ()
+    return AttackStageFactNeeds(
+        sight=tuple(need for need in needs if need not in supplied),
+        visual_target_id=plan.target.entity_id if directional and visual_facts is None else None,
+    )
+
+
+def attack_request_fact_needs(
     request: RuleEvaluationRequest, loader: AssetLoader
-) -> tuple[CreatureSightNeed, ...]:
-    """Ask for sight only after the same ordinary attack preflight admits the request."""
+) -> AttackStageFactNeeds:
+    """Declare a formal attack's next sight and visual reads in one preparation."""
     verify_ruleset(request.ruleset_binding, loader)
     if (
         request.operation_kind != "combat.intent"
@@ -133,33 +187,23 @@ def attack_fact_needs(
         or not isinstance(request.payload, CombatIntentPayload)
         or request.payload.intent_type != "attack"
     ):
-        return ()
-    with scoped_lib_loader(loader):
-        admission = prepare_attack(
-            request.state_snapshot,
-            request.actor_id,
-            request.payload,
-            loader,
-            common_weapons=True,
-        )
-    if admission.status != "accepted" or admission.plan is None:
-        return ()
-    supplied = {fact.need for fact in request.creature_sight_facts}
-    if isinstance(admission.plan, EmptyAttackPlan):
-        return tuple(
-            need
-            for need in empty_position_advantage_fact_needs(request.state_snapshot, admission.plan)
-            if need not in supplied
-        )
-    return tuple(
-        need
-        for need in attack_sight_needs(
-            request.state_snapshot,
-            admission.plan,
-            directional=request.schema_version == "engine-evaluation/49",
-        )
-        if need not in supplied
+        return AttackStageFactNeeds()
+    return attack_stage_fact_needs(
+        request.state_snapshot,
+        request.actor_id,
+        request.payload,
+        loader,
+        sight_facts=request.creature_sight_facts,
+        visual_facts=request.faerie_fire_visual_facts,
+        directional=request.schema_version == "engine-evaluation/49",
     )
+
+
+def attack_fact_needs(
+    request: RuleEvaluationRequest, loader: AssetLoader
+) -> tuple[CreatureSightNeed, ...]:
+    """Ask for sight only after the same ordinary attack preflight admits the request."""
+    return attack_request_fact_needs(request, loader).sight
 
 
 def attack_visual_fact_target(request: RuleEvaluationRequest, loader: AssetLoader) -> str | None:
@@ -173,15 +217,15 @@ def attack_visual_fact_target(request: RuleEvaluationRequest, loader: AssetLoade
         or request.payload.intent_type != "attack"
     ):
         return None
-    with scoped_lib_loader(loader):
-        admission = prepare_attack(
-            request.state_snapshot,
-            request.actor_id,
-            request.payload,
-            loader,
-            common_weapons=True,
-        )
-    return admission.plan.target.entity_id if isinstance(admission.plan, AttackPlan) else None
+    return attack_stage_fact_needs(
+        request.state_snapshot,
+        request.actor_id,
+        request.payload,
+        loader,
+        sight_facts=request.creature_sight_facts,
+        visual_facts=None,
+        collect_sight=False,
+    ).visual_target_id
 
 
 def _attack_context(

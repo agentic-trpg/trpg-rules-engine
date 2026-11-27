@@ -44,6 +44,7 @@ from dnd5e_engine.attack_advantage import (
     attack_advantage_fact_needs,
     attack_advantage_sight_values,
     attack_advantage_sources,
+    attack_monster_trait_facts,
     empty_position_advantage_fact_needs,
     empty_position_advantage_sight_values,
     empty_position_advantage_sources,
@@ -254,6 +255,7 @@ def _attack_context(
         raise ValueError("ordinary attack requires exact creature sight facts")
     fear_visible = sight.fear_source_visible
     ranged_in_melee = sight.adjacent_enemy_sees_attacker
+    pack_tactics, in_sunlight = attack_monster_trait_facts(snapshot, actor, plan.target)
     if visual_facts and (failure := faerie_fire_binding_failure(visual_facts, loader)):
         raise ValueError(failure)
     visual = faerie_fire_attack_sources(
@@ -311,6 +313,8 @@ def _attack_context(
         attacker_ranged_in_melee=ranged_in_melee,
         attacker_fear_source_in_sight=fear_visible,
         attacker_sapped=actor.entity_id in state.sap_marks,
+        pack_tactics_ally_adjacent=pack_tactics,
+        attacker_in_sunlight=in_sunlight,
         use_versatile_damage=intent.two_handed
         and attack_rules.versatile_grip_applies(plan.weapon, plan.distance_ft),
         is_proficient_attack=attack_rules.is_proficient_with_weapon(actor, plan.weapon),
@@ -518,6 +522,7 @@ def execute_empty_attack(
     )
     computation.actors[actor.entity_id] = actor
     bands = plan.range_bands_ft
+    pack_tactics, in_sunlight = attack_monster_trait_facts(snapshot, actor, None)
     ctx = build_activity_context(
         actor,
         [],
@@ -539,6 +544,8 @@ def execute_empty_attack(
         attacker_ranged_in_melee=sight.adjacent_enemy_sees_attacker,
         attacker_fear_source_in_sight=sight.fear_source_visible,
         attacker_sapped=actor.entity_id in snapshot.combat_state.sap_marks,
+        pack_tactics_ally_adjacent=pack_tactics,
+        attacker_in_sunlight=in_sunlight,
         is_proficient_attack=attack_rules.is_proficient_with_weapon(actor, plan.weapon),
         stat_block_magnitudes=attack_rules.stat_block_magnitudes(actor)
         if intent.stat_block_action_id

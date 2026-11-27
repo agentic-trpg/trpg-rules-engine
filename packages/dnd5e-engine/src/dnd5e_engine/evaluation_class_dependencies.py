@@ -326,7 +326,9 @@ def operation_dependencies(
     Modern closure can retain the reviewed Wizard pouch and terminal conditions.
     The Aid overlay can admit its reviewed Life Cleric in neutral Pass and closure.
     Closure independently admits validated dying or stable Character life facts.
-    Other effects, reactions, traits and non-class mechanics retain ordinary guards.
+    Other effects, reactions and non-class mechanics retain ordinary guards.
+    Attacks and neutral turn progression admit only checked stat-block traits
+    whose current attack rule or turn neutrality is reviewed.
     """
     from dnd5e_engine.evaluation_preflight import snapshot_support_failure
 
@@ -340,7 +342,12 @@ def operation_dependencies(
     def dependencies(actor: CharacterStateV2) -> str | None:
         """Check the complete rules dependency set for the enclosing operation."""
         if actor.trait_mechanics:
-            return "unreviewed operation trait"
+            if not (attack or turn_lifecycle):
+                return "unreviewed operation trait"
+            from dnd5e_engine.evaluation_attack_traits import attack_trait_support_failure
+
+            if failure := attack_trait_support_failure(snapshot, loader):
+                return failure
         if attack and actor.weapon_mastery_slugs:
             if not reviewed_sap:
                 return "trained weapon mastery attack execution is not migrated"

@@ -105,8 +105,9 @@ def snapshot_support_failure(
 ) -> str | None:
     """Return a reason when snapshot mechanics exceed the supported operation profile.
 
-    Movement evaluates terrain costs. Ordinary attacks can admit terrain as an
-    independent input without enabling movement geometry.
+    Movement evaluates terrain costs. Ordinary attacks can admit terrain and
+    fixed projected sunlight as independent inputs without enabling movement
+    geometry or unrelated dynamic lighting.
     Authored cover can be carried through a neutral phase once its cells are
     validated; it does not enable walls, blocked cells or difficult terrain.
     Closure can admit reviewed implied life conditions of dead or dying Characters.
@@ -173,8 +174,8 @@ def snapshot_support_failure(
         or grid.lighting
         or grid.obscurement_cells
         or grid.default_lighting != "bright"
-        or grid.sunlight
-        or grid.sunlight_overrides
+        or (grid.sunlight and not (attack_geometry or turn_lifecycle))
+        or (grid.sunlight_overrides and not (attack_geometry or turn_lifecycle))
         or grid.magical_darkness_cells
     ):
         return "only a plain, brightly lit grid is admitted"
@@ -347,14 +348,17 @@ def _stat_activity_failure(activity: AttackActivity) -> str | None:
 
 
 def template_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
-    """Check supplied actor templates against the bound rules definitions."""
+    """Check bound action templates and reviewed attack trait projections."""
+    from dnd5e_engine.evaluation_attack_traits import attack_trait_support_failure
+
+    if failure := attack_trait_support_failure(snapshot, loader):
+        return failure
     for slug in snapshot.combat_state.monster_slug_by_entity.values():
         monster = loader.get_monster(slug)
         if monster is None:
             return "snapshot refers to an absent stat block"
         if (
-            monster.special_abilities
-            or monster.legendary_actions
+            monster.legendary_actions
             or monster.lair_actions
             or monster.legendary_action_uses
             or monster.legendary_resistance_uses

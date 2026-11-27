@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from dnd5e_srd_data.schema.monster import MonsterTraitMechanic
+
 from dnd5e_engine import attack_rules
 from dnd5e_engine.activities.attack import _attack_roll_sources
 from dnd5e_engine.activities.d20 import AdvantageSources
@@ -18,6 +20,7 @@ from dnd5e_engine.evaluation_check_facts import (
     CreatureSightFact,
     CreatureSightNeed,
 )
+from dnd5e_engine.rules.conditions import active_condition_names, conditions_block_actions
 from dnd5e_engine.spatial import GridTopology
 from dnd5e_engine.specs import GridScene
 
@@ -296,6 +299,39 @@ def empty_position_advantage_sight_values(
         fear_source_visible=any(known.get(need, False) for need in fear),
         adjacent_enemy_sees_attacker=any(known.get(need, False) for need in nearby),
     )
+
+
+def attack_monster_trait_facts(
+    snapshot: CombatSnapshot, actor: Combatant, target: Combatant | None
+) -> tuple[dict[str, bool], bool]:
+    """Project Pack Tactics and Sunlight Sensitivity from fixed combat facts.
+
+    The caller has already checked that the monster's trait list matches its
+    bound stat block. A blind attack at an empty position has no Pack target.
+    """
+    pack = MonsterTraitMechanic.PACK_TACTICS in actor.trait_mechanics
+    sun_sensitive = MonsterTraitMechanic.SUNLIGHT_SENSITIVITY in actor.trait_mechanics
+    if not pack and not sun_sensitive:
+        return {}, False
+    state = snapshot.combat_state
+    topology = GridTopology(GridScene.model_validate(snapshot.scene_state.grid.model_dump()))
+    sunlight = sun_sensitive and topology.sunlight_on_cell(state.actor_zone[actor.entity_id])
+    if target is None or not pack:
+        return {}, sunlight
+    side = state.party_ids if actor.entity_id in state.party_ids else state.encounter_ids
+    target_cell = state.actor_zone[target.entity_id]
+    adjacent = any(
+        ally.entity_id in side
+        and ally.entity_id != actor.entity_id
+        and ally.is_alive
+        and ally.hp_current > 0
+        and not conditions_block_actions(active_condition_names(ally.conditions))
+        and (distance := topology.distance_ft(state.actor_zone[ally.entity_id], target_cell))
+        is not None
+        and distance <= 5
+        for ally in snapshot.character_states
+    )
+    return {target.entity_id: adjacent}, sunlight
 
 
 def attack_advantage_sources(

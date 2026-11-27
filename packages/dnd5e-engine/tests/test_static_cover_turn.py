@@ -79,7 +79,7 @@ def test_foundation_cover_option_does_not_admit_movement_obstacles():
 
 @pytest.mark.parametrize(
     "other_grid",
-    [{"default_lighting": "dark"}, {"lighting": {"1,0": "dark"}}, {"sunlight": True}],
+    [{"default_lighting": "dark"}, {"lighting": {"1,0": "dark"}}],
 )
 def test_static_cover_does_not_admit_other_unreviewed_environment(other_grid):
     request, _, _ = turn_case()
@@ -93,3 +93,17 @@ def test_static_cover_does_not_admit_other_unreviewed_environment(other_grid):
     )
     assert opening.evaluation["status"] == "unsupported"
     assert opening.candidate_state is None
+
+
+def test_static_cover_can_preserve_reviewed_sunlight_for_neutral_turn():
+    request, _, _ = turn_case()
+    request = _with_grid(request, cover_cells={"1,0": "half"}, sunlight=True)
+    opening = evaluate_opening_turn(
+        request.state_snapshot,
+        schema_version=request.schema_version,
+        ruleset_binding=request.ruleset_binding,
+        rng_context=request.rng_context,
+        loader=synthetic_loader(),
+    )
+    assert opening.evaluation["status"] == "accepted"
+    assert opening.candidate_state is not None

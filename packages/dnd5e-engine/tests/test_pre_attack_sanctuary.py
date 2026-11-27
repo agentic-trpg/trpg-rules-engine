@@ -1,5 +1,6 @@
 """The pre-roll gate must be derived from a real bound applied spell."""
 
+import json
 import random
 
 import pytest
@@ -8,7 +9,7 @@ from dnd5e_srd_data.loader import BundledAssetLoader, MemoryAssetLoader
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
-from dnd5e_engine.evaluation_effects import effect_state
+from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_pre_attack import (
     is_sanctuary_application,
     prepare_pre_attack,
@@ -134,6 +135,28 @@ def test_unknown_save_effect_fails_before_rng():
         prepare_pre_attack(current, plan, loader)
 
 
+def test_cast_longstrider_on_saver_is_validated_but_adds_no_wisdom_die():
+    """A world movement effect cannot be mistaken for a nested save die."""
+    from tests.test_stateless_attack_active_effects import _world_effect_wire
+
+    snapshot, plan, _, ward = _case()
+    _, produced, world_loader = _world_effect_wire(HERO)
+    effect = EffectState.model_validate_json(json.dumps(produced))
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_weapon(WEAPON)],
+        spells=[world_loader.get_spell("longstrider"), BundledAssetLoader().get_spell("sanctuary")],
+    )
+    current = snapshot.model_copy(update={"effect_states": (ward, effect)})
+    gate = prepare_pre_attack(current, plan, loader)
+    assert gate is not None
+    assert gate.bonus_dice == ()
+    malformed = effect.model_copy(update={"changes": ()})
+    with pytest.raises(ValueError, match="unsupported save effect"):
+        prepare_pre_attack(
+            current.model_copy(update={"effect_states": (ward, malformed)}), plan, loader
+        )
+
+
 def test_overlapping_sanctuary_selects_highest_dc_then_latest_application():
     """Same-spell effects do not stack; tied potency uses stable list recency."""
     snapshot, plan, loader, original = _case()
@@ -213,5 +236,5 @@ def test_actual_haste_on_saver_is_neutral_to_sanctuary_wisdom_save():
     haste = next(effect for effect in hasted.effect_states if effect.id == "effect:hasted")
     corrupted = haste.model_copy(update={"flags": {"unreviewed": True}})
     altered = combined.model_copy(update={"effect_states": (corrupted, ward)})
-    with pytest.raises(ValueError, match="unsupported save effect"):
+    with pytest.raises(ValueError, match="elapsed-time passive spell effect"):
         prepare_pre_attack(altered, plan, loader)

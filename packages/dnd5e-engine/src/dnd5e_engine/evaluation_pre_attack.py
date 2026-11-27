@@ -219,12 +219,18 @@ def prepare_pre_attack(
     neutral_haste = tuple(
         effect for effect in effects if _save_neutral_haste(effect, snapshot, loader, "wis")
     )
-    bonus_dice = project_save_bonus_dice(
+    from dnd5e_engine.evaluation_preflight import _partition_world_spell_effects
+
+    save_effects, _ = _partition_world_spell_effects(
         [
             effect
             for effect in effects
             if effect not in beacon and effect not in inert_wards and effect not in neutral_haste
         ],
+        loader,
+    )
+    bonus_dice = project_save_bonus_dice(
+        save_effects,
         loader,
     ).get(actor.entity_id, ())
     # The shared equipment reader only uses SnapshotBase inventory/schema fields.

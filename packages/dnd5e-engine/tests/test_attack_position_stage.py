@@ -17,7 +17,7 @@ from dnd5e_engine.evaluation_availability import (
 )
 from dnd5e_engine.evaluation_check_facts import CreatureSightFact
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
-from dnd5e_engine.evaluation_effects import effect_state
+from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_pre_attack import sanctuary_application
 from dnd5e_engine.evaluation_preflight import prepare_attack
 from dnd5e_engine.evaluation_state import CombatSnapshot
@@ -127,6 +127,35 @@ def test_ward_and_bless_are_admitted_as_distinct_verified_rule_families() -> Non
     )
     admission = prepare_attack(snapshot, HERO, payload, loader)
     assert admission.status == "accepted", admission.error
+
+
+def test_ward_and_cast_longstrider_keep_reviewed_walk_projection() -> None:
+    """A produced world effect stays valid when the target also has Sanctuary."""
+    from tests.test_stateless_attack_active_effects import _world_effect_wire
+
+    wire, produced, world_loader = _world_effect_wire(FOE)
+    bundled = BundledAssetLoader()
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_weapon(WEAPON)],
+        spells=[world_loader.get_spell("longstrider"), bundled.get_spell("sanctuary")],
+    )
+    snapshot = RuleEvaluationRequest.model_validate_json(json.dumps(wire)).state_snapshot
+    target = combatant(next(a for a in snapshot.character_states if a.entity_id == FOE))
+    ward = sanctuary_application(target, FOE, "wis", loader)
+    longstrider = EffectState.model_validate_json(json.dumps(produced))
+    snapshot = snapshot.model_copy(update={"effect_states": (ward, longstrider)})
+    payload = CombatIntentPayload(
+        intent_type="attack", weapon_instance_id="weapon:held", target_id=FOE
+    )
+    admission = prepare_attack(snapshot, HERO, payload, loader)
+    assert admission.status == "accepted", admission.error
+    assert admission.plan.target_walk_bonus == 10
+    forged = longstrider.model_copy(update={"changes": ()})
+    invalid = prepare_attack(
+        snapshot.model_copy(update={"effect_states": (ward, forged)}), HERO, payload, loader
+    )
+    assert invalid.status == "unsupported"
+    assert invalid.error is not None
 
 
 def test_authorized_ward_query_exposes_condition_without_private_dc() -> None:

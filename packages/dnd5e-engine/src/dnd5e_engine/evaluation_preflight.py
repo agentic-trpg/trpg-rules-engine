@@ -623,6 +623,33 @@ def weapon_admission(
     return None
 
 
+def _partition_world_spell_effects(
+    effects: list[EffectState], loader: AssetLoader
+) -> tuple[list[EffectState], dict[str, tuple[int, int | None]]]:
+    """Validate elapsed world effects and retain other effects for their own rule readers.
+
+    The existing world projection owns combat movement and Armor Class. Its
+    passive change vocabulary distinguishes these applications from save
+    dice even when both carry an elapsed clock. Neither family may silently
+    suppress an unreviewed effect.
+    """
+    from dnd5e_engine.evaluation_world_effect import verify_duration_overlay_application
+    from dnd5e_engine.evaluation_world_spell_modifiers import world_spell_combat_modifiers
+
+    world_effects: list[EffectState] = []
+    remaining: list[EffectState] = []
+    for effect in effects:
+        if effect.changes and not any(
+            change.key == "system.bonuses.abilities.save" for change in effect.changes
+        ):
+            if effect.duration.until_long_rest or effect.duration.overlay_fixed:
+                verify_duration_overlay_application(effect, loader)
+            world_effects.append(effect)
+        else:
+            remaining.append(effect)
+    return remaining, world_spell_combat_modifiers(world_effects)
+
+
 def _attack_dependencies(
     snapshot: CombatSnapshot,
     intent: CombatIntentPayload,
@@ -664,7 +691,7 @@ def _attack_dependencies(
                 return profile, walk_bonus, ac_floor, None
         # RUO101-T01: specialized graphs that fail their own projected owner
         # admission (notably Shield's one-effect response graph) remain blocked.
-        save_dice_effects = [
+        other_effects = [
             effect
             for effect in snapshot.effect_states
             if not effect.disabled
@@ -672,13 +699,17 @@ def _attack_dependencies(
             and not is_reviewed_beacon_effect(effect, loader)
         ]
         try:
+            save_dice_effects, world_modifiers = _partition_world_spell_effects(
+                other_effects, loader
+            )
             project_save_bonus_dice(save_dice_effects, loader)
         except ValueError as error:
             return "ordinary", 0, None, str(error)
+        target_walk_bonus, target_ac_floor = world_modifiers.get(intent.target_id or "", (0, None))
         return (
             "ordinary",
-            0,
-            None,
+            target_walk_bonus,
+            target_ac_floor,
             operation_dependencies(
                 snapshot,
                 loader,

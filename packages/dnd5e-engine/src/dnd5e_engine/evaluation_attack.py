@@ -495,6 +495,19 @@ class HasteAttackResult(CombatComputationResult):
     follow_ups: tuple[EffectFollowUpCreate, ...]
 
 
+def _pay_attack(plan: AttackPlan | EmptyAttackPlan) -> Combatant:
+    """Debit one attack from the admitted grant or the ordinary attack budget."""
+    actor = plan.actor
+    if plan.action_grant is not None:
+        return actor.model_copy(update=grant_payment_for_effect(actor, plan.action_grant))
+    return spend_attack_budget(
+        actor,
+        new_action=attack_rules.attack_action_is_spent(actor),
+        attacks=1,
+        payment=ordinary_action_payment(actor),
+    )
+
+
 def execute_empty_attack(
     snapshot: CombatSnapshot,
     intent: CombatIntentPayload,
@@ -504,7 +517,7 @@ def execute_empty_attack(
     sight_facts: tuple[CreatureSightFact, ...] = (),
     loader: AssetLoader | None = None,
 ) -> CombatComputationResult:
-    """Pay and roll for an empty aim cell, retaining a miss without a target identity."""
+    """Pay with the admitted funding and record the empty-cell attack roll as a miss."""
     sight = empty_position_advantage_sight_values(snapshot, plan, sight_facts)
     if sight is None:
         raise ValueError("empty position requires exact attacker-only sight facts")
@@ -514,12 +527,7 @@ def execute_empty_attack(
     computation.emit(
         IntentSubmitted(actor_id=before.entity_id, intent_type="attack", target_id=None)
     )
-    actor = spend_attack_budget(
-        before,
-        new_action=attack_rules.attack_action_is_spent(before),
-        attacks=1,
-        payment=ordinary_action_payment(before),
-    )
+    actor = _pay_attack(plan)
     computation.actors[actor.entity_id] = actor
     bands = plan.range_bands_ft
     pack_tactics, in_sunlight = attack_monster_trait_facts(snapshot, actor, None)
@@ -659,15 +667,7 @@ def execute_attack(
             actor_id=before.entity_id, intent_type="attack", target_id=plan.target.entity_id
         )
     )
-    if plan.action_grant is None:
-        actor = spend_attack_budget(
-            before,
-            new_action=attack_rules.attack_action_is_spent(before),
-            attacks=1,
-            payment=ordinary_action_payment(before),
-        )
-    else:
-        actor = before.model_copy(update=grant_payment_for_effect(before, plan.action_grant))
+    actor = _pay_attack(plan)
     computation.actors[actor.entity_id] = actor
     computation.sample_stage("attack_execution", (actor.entity_id,))
 

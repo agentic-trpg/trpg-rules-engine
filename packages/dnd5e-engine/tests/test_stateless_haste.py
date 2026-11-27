@@ -1,12 +1,21 @@
 """Public stateless Haste cast, paired follow-up, and exact target end boundaries."""
 
+import asyncio
 import json
 from copy import deepcopy
 
 import pytest
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 
+from dnd5e_engine.action_policy import grant_group
+from dnd5e_engine.evaluation import evaluate_attack_with_gate
+from dnd5e_engine.evaluation_attack import attack_fact_needs
+from dnd5e_engine.evaluation_availability import (
+    ActionAvailabilityRequest,
+    query_action_availability,
+)
 from dnd5e_engine.evaluation_casting import CastingStateV20, SpellMaterial, SpellSelection
+from dnd5e_engine.evaluation_check_facts import CreatureSightFact
 from dnd5e_engine.evaluation_contracts import (
     SCHEMA_VERSION,
     CombatIntentPayload,
@@ -14,15 +23,18 @@ from dnd5e_engine.evaluation_contracts import (
     RuleEvaluationResult,
 )
 from dnd5e_engine.evaluation_delta import (
+    ActionBudgetUpdate,
     ConcentrationUpdate,
     ConditionsUpdate,
     EffectLifecycleUpdate,
 )
 from dnd5e_engine.evaluation_haste_delta import EffectFollowUpCreate, HasteGraphCreate
+from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_state import CombatSnapshot
+from dnd5e_engine.events import AttackMissedPosition, AttackRolled
 from tests.evaluation_support import FOE, HERO
-from tests.test_stateless_attack import execute
+from tests.test_stateless_attack import execute, next_request
 from tests.test_stateless_attack_concentration import ATTACKER
 from tests.test_stateless_hold_cast import apply_existing, cast_case
 from tests.test_stateless_spell_feature import apply_healing
@@ -210,6 +222,174 @@ def step(request, loader, *, actor_id=None, drop=False):
 def current(request):
     state = request.state_snapshot.combat_state
     return state.initiative_ids[state.current_turn_index]
+
+
+@pytest.fixture
+def hasted_position_attack():
+    """Cast Haste publicly, then pass to the granted actor's turn."""
+    request, loader = haste_case(target=HERO)
+    request, _ = step(request, loader)
+    for _ in request.state_snapshot.combat_state.initiative_ids:
+        if current(request) == HERO:
+            break
+        request, _ = step(request, loader, actor_id=current(request))
+    assert current(request) == HERO
+    snapshot = request.state_snapshot
+    [effect] = snapshot.effect_states
+    actor = next(a for a in snapshot.character_states if a.entity_id == HERO)
+    request = RuleEvaluationRequest.model_validate(
+        request.model_copy(
+            update={
+                "schema_version": "engine-evaluation/49",
+                "command_id": "command:hasted-aim",
+                "actor_id": HERO,
+                "payload": CombatIntentPayload(
+                    intent_type="attack",
+                    weapon_instance_id=actor.held_weapon_instance_id,
+                    target_cell="1,1",
+                    action_grant=(effect.id, effect.origin),
+                ),
+                "faerie_fire_visual_facts": (),
+            }
+        )
+    )
+    return request, loader
+
+
+def _with_attack_sight(request, loader):
+    """Supply the public preflight's exact directed sight dependencies."""
+    return request.model_copy(
+        update={
+            "creature_sight_facts": tuple(
+                CreatureSightFact(need=need, visible=True)
+                for need in attack_fact_needs(request, loader)
+            )
+        }
+    )
+
+
+@pytest.mark.parametrize("ordinary_first", [False, True])
+@pytest.mark.parametrize("occupied", [False, True])
+def test_haste_funds_position_attack_independently(
+    hasted_position_attack, ordinary_first, occupied
+):
+    """Charge the bound grant and count one roll for either kind of position attack."""
+    request, loader = hasted_position_attack
+    if ordinary_first:
+        ordinary = _with_attack_sight(
+            request.model_copy(
+                update={"payload": request.payload.model_copy(update={"action_grant": None})}
+            ),
+            loader,
+        )
+        paid = execute(ordinary, loader)
+        assert paid.status == "accepted", paid.error
+        assert any(isinstance(event, AttackMissedPosition) for event in paid.proposed_events)
+        request = next_request(
+            ordinary,
+            paid,
+            apply_haste(ordinary.state_snapshot, paid),
+            command_id="command:hasted-aim-after-ordinary",
+            payload=request.payload,
+        )
+    snapshot = request.state_snapshot
+    occupied_payload = request.payload.model_copy(
+        update={"target_cell": snapshot.combat_state.actor_zone[FOE]}
+    )
+    position_query = ActionAvailabilityRequest(
+        schema_version="engine-availability/18",
+        session_id=request.session_id,
+        operation_kind="combat.intent",
+        actor_id=HERO,
+        payload=request.payload,
+        state_snapshot=snapshot,
+        ruleset_binding=request.ruleset_binding,
+        include_hit_preview=True,
+    )
+    available = query_action_availability(position_query, loader=loader)
+    assert available.status == "available", available.reason
+    assert available.hit_preview.status == "unknown"
+    assert (
+        query_action_availability(
+            position_query.model_copy(update={"payload": occupied_payload}), loader=loader
+        )
+        == available
+    )
+
+    if occupied:
+        request = request.model_copy(update={"payload": occupied_payload})
+    request = _with_attack_sight(request, loader)
+    before = deepcopy(request)
+    outcome = asyncio.run(evaluate_attack_with_gate(request, loader=loader))
+    assert isinstance(outcome, tuple)
+    evaluated, result = outcome
+    assert result.status == "accepted", result.error
+    assert request == evaluated == before
+    result = RuleEvaluationResult.model_validate_json(result.model_dump_json())
+    result.verify_request(request)
+    assert result.rng_transition.state_changed
+    [budget] = [op for op in result.state_delta.operations if isinstance(op, ActionBudgetUpdate)]
+    [effect] = snapshot.effect_states
+    assert budget.actor_id == HERO
+    assert budget.expected.action_available is (not ordinary_first)
+    assert budget.value == budget.expected.model_copy(
+        update={
+            "action_grants_spent": ((effect.id, effect.origin),),
+            "action_grant_groups_spent": (grant_group(effect),),
+            "action_taken_this_turn": True,
+            "attack_rolls_made_this_turn": budget.expected.attack_rolls_made_this_turn + 1,
+        }
+    )
+    if occupied:
+        [roll] = [event for event in result.proposed_events if isinstance(event, AttackRolled)]
+        assert roll.target_id == FOE
+    else:
+        declaration, miss = result.proposed_events
+        assert declaration.target_id is None
+        assert isinstance(miss, AttackMissedPosition)
+        assert miss.target_cell == request.payload.target_cell
+        assert result.state_delta.operations == (budget,)
+        assert result.stage_facts.coverage == "uncovered"
+        assert miss.advantage == "disadvantage"
+        rng = request.rng_context.state.restore()
+        assert miss.roll_detail.d20.faces == [rng.randint(1, 20) for _ in range(2)]
+        assert result.rng_transition.next_state == RNGState.capture(rng)
+
+    spent = next_request(
+        request,
+        result,
+        apply_haste(snapshot, result),
+        command_id="command:hasted-aim-spent",
+        payload=request.payload,
+    )
+    rejected = execute(spent, loader)
+    assert rejected.status == "rejected"
+    assert rejected.error.code == "action_restricted"
+    assert rejected.proposed_events == ()
+    assert rejected.state_delta is rejected.rng_transition is None
+
+
+@pytest.mark.parametrize(
+    "changes, error_code",
+    [
+        ({"target_cell": "3,1"}, "target_cell_invalid"),
+        ({"action_grant": ("effect:hasted", "forged-origin")}, "action_restricted"),
+    ],
+)
+def test_invalid_haste_aim_has_no_payment_or_roll(
+    hasted_position_attack, changes, error_code, monkeypatch
+):
+    """Refuse invalid geometry or a forged grant before proposing any mutation."""
+    request, loader = hasted_position_attack
+    request = request.model_copy(update={"payload": request.payload.model_copy(update=changes)})
+    monkeypatch.setattr(
+        RNGState, "restore", lambda self: pytest.fail("invalid aim restored its RNG")
+    )
+    result = execute(request, loader)
+    assert result.status == "rejected"
+    assert result.error.code == error_code
+    assert result.proposed_events == ()
+    assert result.state_delta is result.rng_transition is None
 
 
 @pytest.mark.parametrize("ending", ["duration", "drop"])

@@ -66,7 +66,7 @@ class AttackPlan:
 
 @dataclass(frozen=True)
 class EmptyAttackPlan:
-    """A legal position guess with no occupant and no fabricated target entity."""
+    """An admitted empty-cell attack with its geometry, source and payment."""
 
     actor: Combatant
     weapon: Weapon | None
@@ -75,6 +75,7 @@ class EmptyAttackPlan:
     distance_ft: int
     range_bands_ft: tuple[int, int] | None
     participants: tuple[Combatant, ...]
+    action_grant: EffectState | None
 
 
 def refused(status: Literal["rejected", "unsupported"], code: str, reason: str) -> AttackAdmission:
@@ -806,6 +807,27 @@ def attack_position_occupants(state: CombatState, actor_id: str, cell: str) -> t
     )
 
 
+def _attack_economy_refusal(
+    actor: Combatant, intent: CombatIntentPayload, action_grant: EffectState | None
+) -> AttackAdmission | None:
+    """Apply the shared action gate using the request's already validated funding."""
+    try:
+        failure = action_economy_gate_failure(
+            actor,
+            intent,
+            is_bonus_action=False,
+            is_reaction_cast=False,
+            extra_action=action_grant is not None,
+        )
+    except IntentRejectedError as error:
+        return refused("rejected", error.reason, str(error))
+    if failure is None:
+        return None
+    if not isinstance(failure, (AttackFailed, CastFailed)):
+        raise TypeError("unexpected ordinary attack economy refusal")
+    return refused("rejected", str(failure.reason), "shared action economy refused the intent")
+
+
 def _empty_position_admission(
     snapshot: CombatSnapshot,
     actor: Combatant,
@@ -814,8 +836,10 @@ def _empty_position_admission(
     stat_block_activity: AttackActivity | None,
     stat_block_item_range: Range | None,
     actors: dict[str, Combatant],
+    *,
+    action_grant: EffectState | None,
 ) -> AttackAdmission:
-    """Admit an unoccupied, canonical aim cell without exposing occupancy as a target."""
+    """Admit a canonical aim cell and retain the validated attack funding."""
     cell = intent.target_cell
     if cell is None:
         raise ValueError("empty-position admission requires an aim cell")
@@ -823,14 +847,8 @@ def _empty_position_admission(
     col, row = parse_cell(cell)
     if cell != f"{col},{row}" or not (0 <= col < grid.width and 0 <= row < grid.height):
         return refused("rejected", "target_cell_invalid", "aim cell is outside the scene")
-    try:
-        failure = action_economy_gate_failure(
-            actor, intent, is_bonus_action=False, is_reaction_cast=False, extra_action=False
-        )
-    except IntentRejectedError as error:
-        return refused("rejected", error.reason, str(error))
-    if failure is not None:
-        return refused("rejected", str(failure.reason), "shared action economy refused the intent")
+    if refusal := _attack_economy_refusal(actor, intent, action_grant):
+        return refusal
     activity, range_bands, maximum, range_failure = attack_range_for_plan(
         actor, stat_block_activity, stat_block_item_range, weapon
     )
@@ -861,7 +879,14 @@ def _empty_position_admission(
     return AttackAdmission(
         status="accepted",
         plan=EmptyAttackPlan(
-            actor, weapon, activity, cell, distance, range_bands, tuple(actors.values())
+            actor,
+            weapon,
+            activity,
+            cell,
+            distance,
+            range_bands,
+            tuple(actors.values()),
+            action_grant=action_grant,
         ),
     )
 
@@ -968,17 +993,9 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
     if input_admission is not None:
         return input_admission
     if intent.target_cell is not None:
-        if position_only:
-            return _empty_position_admission(
-                snapshot,
-                current,
-                intent,
-                weapon,
-                stat_block_activity,
-                stat_block_item_range,
-                actors,
-            )
-        occupants = attack_position_occupants(state, actor_id, intent.target_cell)
+        occupants = (
+            () if position_only else attack_position_occupants(state, actor_id, intent.target_cell)
+        )
         if len(occupants) > 1:
             return refused("unsupported", "attack.position", "aim cell has ambiguous occupancy")
         if not occupants:
@@ -990,6 +1007,7 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
                 stat_block_activity,
                 stat_block_item_range,
                 actors,
+                action_grant=grant,
             )
         intent = intent.model_copy(update={"target_id": occupants[0]})
     target = actors.get(intent.target_id or "")
@@ -1002,20 +1020,8 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
         or ((actor_id in state.party_ids) == (target.entity_id in state.party_ids))
     ):
         return refused("rejected", "target_invalid", "target must be a present opposing actor")
-    try:
-        failure = action_economy_gate_failure(
-            current,
-            intent,
-            is_bonus_action=False,
-            is_reaction_cast=False,
-            extra_action=grant is not None,
-        )
-    except IntentRejectedError as error:
-        return refused("rejected", error.reason, str(error))
-    if failure is not None:
-        if not isinstance(failure, (AttackFailed, CastFailed)):
-            raise RuntimeError("unexpected ordinary attack economy refusal")
-        return refused("rejected", str(failure.reason), "shared action economy refused the intent")
+    if refusal := _attack_economy_refusal(current, intent, grant):
+        return refusal
     activity, range_bands, maximum, range_failure = attack_range_for_plan(
         current, stat_block_activity, stat_block_item_range, weapon
     )

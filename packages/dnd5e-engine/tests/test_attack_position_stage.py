@@ -8,7 +8,7 @@ import pytest
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
-from dnd5e_engine.evaluation import evaluate
+from dnd5e_engine.evaluation import evaluate, evaluate_attack_with_gate
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_attack import attack_fact_needs
 from dnd5e_engine.evaluation_availability import (
@@ -25,6 +25,7 @@ from dnd5e_engine.events import AttackMissedPosition, AttackRolled, DamageApplie
 from dnd5e_engine.spatial import parse_cell
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_hit_preview import _current_attack
+from tests.test_stateless_haste import hasted_position_attack
 
 
 def test_empty_adjacent_aim_spends_attack_and_records_roll_without_target() -> None:
@@ -81,6 +82,92 @@ def test_empty_adjacent_aim_spends_attack_and_records_roll_without_target() -> N
     assert result.rng_transition.state_changed
     assert any(isinstance(event, AttackMissedPosition) for event in result.proposed_events)
     assert all(getattr(event, "target_id", None) is None for event in result.proposed_events)
+
+
+@pytest.mark.parametrize("with_grant", [False, True])
+def test_unrelated_sanctuary_keeps_empty_aim_and_invalid_cell_rules(
+    with_grant: bool,
+) -> None:
+    """A ward on a different creature cannot turn a position aim into a save."""
+    from dnd5e_engine.evaluation import PendingPreAttackChoice
+    from dnd5e_engine.evaluation_ruleset import ruleset_binding
+    from dnd5e_engine.events import SaveRolled
+    from tests.test_stateless_haste import _with_attack_sight
+
+    request, original = hasted_position_attack.__wrapped__()
+    loader = MemoryAssetLoader(
+        items=[original.get_item(slug) for slug in original.list_slugs("items")],
+        spells=[
+            *(original.get_spell(slug) for slug in original.list_slugs("spells")),
+            BundledAssetLoader().get_spell("sanctuary"),
+        ],
+        classes=[original.get_class(slug) for slug in original.list_slugs("classes")],
+        subclasses=[original.get_subclass(slug) for slug in original.list_slugs("subclasses")],
+        features=[original.get_feature(slug) for slug in original.list_slugs("features")],
+        conditions=[original.get_condition(slug) for slug in original.list_slugs("conditions")],
+    )
+    snapshot = request.state_snapshot
+    target = next(actor for actor in snapshot.character_states if actor.entity_id == FOE)
+    ward = sanctuary_application(combatant(target), FOE, "wis", loader)
+    payload = (
+        request.payload if with_grant else request.payload.model_copy(update={"action_grant": None})
+    )
+    request = _with_attack_sight(
+        request.model_copy(
+            update={
+                "payload": payload,
+                "state_snapshot": snapshot.model_copy(
+                    update={"effect_states": (*snapshot.effect_states, ward)}
+                ),
+                "ruleset_binding": ruleset_binding(loader),
+            }
+        ),
+        loader,
+    )
+    plain = asyncio.run(evaluate(request, loader=loader))
+    same_request, gated = asyncio.run(evaluate_attack_with_gate(request, loader=loader))
+    assert same_request == request
+    assert gated == plain
+    assert gated.status == "accepted", gated.error
+    assert any(isinstance(event, AttackMissedPosition) for event in gated.proposed_events)
+
+    outside = request.model_copy(
+        update={"payload": request.payload.model_copy(update={"target_cell": "99,99"})}
+    )
+    same_outside, refused = asyncio.run(evaluate_attack_with_gate(outside, loader=loader))
+    assert same_outside == outside
+    assert refused.status != "accepted"
+    assert refused.rng_transition is None
+    if with_grant:
+        forged_grant = request.model_copy(
+            update={
+                "payload": request.payload.model_copy(
+                    update={"action_grant": ("effect:hasted", "cast:forged")}
+                )
+            }
+        )
+        _, forged = asyncio.run(evaluate_attack_with_gate(forged_grant, loader=loader))
+        assert forged.status != "accepted"
+        assert forged.rng_transition is None
+
+    occupied = _with_attack_sight(
+        request.model_copy(
+            update={
+                "payload": request.payload.model_copy(
+                    update={"target_cell": request.state_snapshot.combat_state.actor_zone[FOE]}
+                )
+            }
+        ),
+        loader,
+    )
+    routed = asyncio.run(evaluate_attack_with_gate(occupied, loader=loader))
+    if isinstance(routed, PendingPreAttackChoice):
+        assert routed.saves[0].save.target_id == HERO
+        assert routed.blocked_target_ids == frozenset({FOE})
+    else:
+        _, outcome = routed
+        assert outcome.status == "accepted", outcome.error
+        assert any(isinstance(event, SaveRolled) for event in outcome.proposed_events)
 
 
 @pytest.mark.parametrize("target_hp", [100, 1])

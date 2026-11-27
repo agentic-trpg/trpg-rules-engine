@@ -340,7 +340,12 @@ async def _continue_pre_attack(
 async def evaluate_attack_with_gate(
     request: RuleEvaluationRequest, *, loader: AssetLoader | None = None
 ) -> tuple[RuleEvaluationRequest, RuleEvaluationResult] | PendingPreAttackChoice:
-    """Evaluate an attack with any current pre-roll save and a private choice boundary."""
+    """Evaluate an attack with its admitted target's pre-roll save when applicable.
+
+    Resolve a cell aim through ordinary admission before deciding whether its
+    actual occupant has a gate. Empty aims retain the ordinary legality,
+    payment, sight and disclosure checks without drawing a save.
+    """
     request = RuleEvaluationRequest.model_validate(copy.deepcopy(request))
     if (
         request.schema_version != "engine-evaluation/49"
@@ -352,7 +357,26 @@ async def evaluate_attack_with_gate(
         raise ValueError("gate evaluation requires an evaluation/49 combat attack")
     assets = loader if loader is not None else get_default_ruleset()
     verify_ruleset(request.ruleset_binding, assets)
-    if not any(effect.id == "effect:warded" for effect in request.state_snapshot.effect_states):
+    wards = tuple(
+        effect
+        for effect in request.state_snapshot.effect_states
+        if effect.id == "effect:warded" and not effect.disabled
+    )
+    if not wards:
+        return request, await _evaluate(request, loader=assets)
+    target_id = request.payload.target_id
+    if target_id is None:
+        with scoped_lib_loader(assets):
+            admission = prepare_attack(
+                request.state_snapshot,
+                request.actor_id,
+                request.payload,
+                assets,
+                common_weapons=True,
+            )
+        if admission.status == "accepted" and isinstance(admission.plan, AttackPlan):
+            target_id = admission.plan.target.entity_id
+    if not any(effect.target_id == target_id for effect in wards):
         return request, await _evaluate(request, loader=assets)
     return await _continue_pre_attack(
         request,

@@ -1,11 +1,13 @@
 """Executable local stateless API. State Machine alone commits the returned proposal."""
 
 import copy
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypedDict
 
 from dnd5e_srd_data.loader import AssetLoader
+from pydantic import ValidationError
 
 from dnd5e_engine import attack_rules
 from dnd5e_engine.action_policy import grant_payment_for_effect
@@ -41,11 +43,17 @@ from dnd5e_engine.evaluation_items import evaluate_exploration_item, evaluate_it
 from dnd5e_engine.evaluation_movement import evaluate_movement
 from dnd5e_engine.evaluation_opportunity import ordinary_attack_opportunity_failure
 from dnd5e_engine.evaluation_pre_attack import (
+    MultipleSanctuaryApplicationsError,
     PreAttackResolution,
     prepare_pre_attack,
     resolve_pre_attack,
 )
-from dnd5e_engine.evaluation_preflight import AttackPlan, EmptyAttackPlan, prepare_attack
+from dnd5e_engine.evaluation_preflight import (
+    AttackAdmission,
+    AttackPlan,
+    EmptyAttackPlan,
+    prepare_attack,
+)
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
 from dnd5e_engine.evaluation_rest import evaluate_rest
 from dnd5e_engine.evaluation_rng import RNGContext, RNGState, RNGTransition
@@ -68,6 +76,8 @@ from dnd5e_engine.turn_rules import (
     record_budget_changes,
     spend_attack_budget,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 class _ResultIdentity(TypedDict):
@@ -232,15 +242,46 @@ class PendingPreAttackChoice:
     action_grant: EffectState | None
 
 
+class AttackStageFactError(ValueError):
+    """Report an unrecoverable stage fact request before publishing a candidate."""
+
+    def __init__(self, stage: str, reason: str):
+        """Keep the stage and non-sensitive failure reason for a typed result."""
+        super().__init__(reason)
+        self.stage = stage
+
+
+def _attack_stage_error(
+    request: RuleEvaluationRequest, error: AttackStageFactError
+) -> RuleEvaluationResult:
+    """Reject one uncommitted staged candidate with its owning stage code."""
+    result = RuleEvaluationResult(
+        **_result_identity(request),
+        status="unsupported",
+        state_delta=None,
+        proposed_events=(),
+        stage_facts=None,
+        rng_transition=None,
+        choice=None,
+        error=RuleError(code=f"attack.stage{error.stage}_facts", reason=str(error)),
+    )
+    result.verify_request(request)
+    return result
+
+
 def _merge_pre_attack_result(
     original: RuleEvaluationRequest,
     current: RuleEvaluationRequest,
     saves: tuple[PreAttackResolution, ...],
     result: RuleEvaluationResult,
 ) -> tuple[RuleEvaluationRequest, RuleEvaluationResult]:
-    """Attach earlier save evidence and the complete RNG transition to a final proposal."""
-    if result.status != "accepted" or result.rng_transition is None:
-        raise ValueError("a pre-attack save prefix requires accepted final attack resolution")
+    """Publish a save prefix only with a completed attack, never on later failure."""
+    if result.status != "accepted":
+        if result.proposed_events or result.rng_transition is not None:
+            raise ValueError("failed final attack cannot publish a save prefix")
+        return current, result
+    if result.rng_transition is None:
+        raise ValueError("accepted final attack requires an RNG transition")
     transition = RNGTransition(
         stream_id=original.rng_context.stream_id,
         input_version=original.rng_context.version,
@@ -283,20 +324,34 @@ async def _continue_pre_attack(
     rng_state: RNGState,
     blocked: frozenset[str],
     loader: AssetLoader,
+    after_gate: Callable[[RuleEvaluationRequest, AttackPlan], RuleEvaluationRequest] | None = None,
+    admission: AttackAdmission | None = None,
 ) -> tuple[RuleEvaluationRequest, RuleEvaluationResult] | PendingPreAttackChoice:
-    """Recheck a chosen target, then continue from the saved RNG without rerolling."""
+    """Recheck a chosen target, then finish from its saved RNG without rerolling.
+
+    The optional host callback fills only the reached post-gate stage. It
+    receives fixed RE inputs and must not commit a candidate or advance RNG.
+    """
     snapshot = current.state_snapshot
     payload = current.payload
     if not isinstance(snapshot, CombatSnapshot) or not isinstance(payload, CombatIntentPayload):
         raise TypeError("pre-attack continuation requires a combat attack")
     with scoped_lib_loader(loader):
-        admission = prepare_attack(snapshot, current.actor_id, payload, loader, common_weapons=True)
+        if admission is None:
+            admission = prepare_attack(
+                snapshot, current.actor_id, payload, loader, common_weapons=True
+            )
         if admission.status != "accepted" or not isinstance(admission.plan, AttackPlan):
             raise ValueError("chosen target failed attack admission")
         sight = attack_sight_values(
             snapshot, admission.plan, current.creature_sight_facts, directional=True
         )
         if sight is None:
+            if after_gate is not None:
+                return current, _attack_stage_error(
+                    current,
+                    AttackStageFactError("102", "required directed sight facts remain unavailable"),
+                )
             raise ValueError("chosen target requires exact directed sight facts")
         if (
             faerie_fire_attack_sources(
@@ -306,10 +361,25 @@ async def _continue_pre_attack(
             )
             is None
         ):
+            if after_gate is not None:
+                return current, _attack_stage_error(
+                    current,
+                    AttackStageFactError("102", "required visual effect facts remain unavailable"),
+                )
             raise ValueError("chosen target requires exact visual effect facts")
         if failure := faerie_fire_binding_failure(current.faerie_fire_visual_facts, loader):
             raise ValueError(failure)
-        gate = prepare_pre_attack(snapshot, admission.plan, loader)
+        try:
+            gate = prepare_pre_attack(snapshot, admission.plan, loader)
+        except MultipleSanctuaryApplicationsError as error:
+            _logger.warning(
+                "Attack stage 103 found conflicting Sanctuary instances: %r",
+                error.effect_instances,
+            )
+            return current, _attack_stage_error(
+                current,
+                AttackStageFactError("103", "conflicting pre-attack protection facts"),
+            )
     if gate is not None:
         rng = rng_state.restore()
         resolution = resolve_pre_attack(gate, rng)
@@ -324,6 +394,28 @@ async def _continue_pre_attack(
                 blocked | {gate.target_id},
                 admission.plan.action_grant,
             )
+    if after_gate is not None:
+        try:
+            filled = RuleEvaluationRequest.model_validate(after_gate(current, admission.plan))
+        except AttackStageFactError as error:
+            return current, _attack_stage_error(current, error)
+        except ValidationError:
+            return current, _attack_stage_error(
+                current, AttackStageFactError("104", "invalid post-gate fact shape")
+            )
+        if (
+            filled.session_id != current.session_id
+            or filled.command_id != current.command_id
+            or filled.actor_id != current.actor_id
+            or filled.payload != current.payload
+            or filled.state_snapshot != current.state_snapshot
+            or filled.rng_context != current.rng_context
+            or filled.ruleset_binding != current.ruleset_binding
+        ):
+            return current, _attack_stage_error(
+                current, AttackStageFactError("104", "post-gate facts changed fixed attack input")
+            )
+        current = filled
     advanced = current.model_copy(
         update={
             "rng_context": RNGContext(
@@ -333,12 +425,15 @@ async def _continue_pre_attack(
             )
         }
     )
-    result = await _evaluate(advanced, loader=loader)
+    result = await _evaluate(advanced, loader=loader, attack_admission=admission)
     return _merge_pre_attack_result(original, current, saves, result)
 
 
 async def evaluate_attack_with_gate(
-    request: RuleEvaluationRequest, *, loader: AssetLoader | None = None
+    request: RuleEvaluationRequest,
+    *,
+    loader: AssetLoader | None = None,
+    after_gate: Callable[[RuleEvaluationRequest, AttackPlan], RuleEvaluationRequest] | None = None,
 ) -> tuple[RuleEvaluationRequest, RuleEvaluationResult] | PendingPreAttackChoice:
     """Evaluate an attack with its admitted target's pre-roll save when applicable.
 
@@ -362,9 +457,10 @@ async def evaluate_attack_with_gate(
         for effect in request.state_snapshot.effect_states
         if effect.id == "effect:warded" and not effect.disabled
     )
-    if not wards:
+    if not wards and after_gate is None:
         return request, await _evaluate(request, loader=assets)
     target_id = request.payload.target_id
+    admission = None
     if target_id is None:
         with scoped_lib_loader(assets):
             admission = prepare_attack(
@@ -376,7 +472,18 @@ async def evaluate_attack_with_gate(
             )
         if admission.status == "accepted" and isinstance(admission.plan, AttackPlan):
             target_id = admission.plan.target.entity_id
-    if not any(effect.target_id == target_id for effect in wards):
+    if not any(effect.target_id == target_id for effect in wards) and after_gate is None:
+        return request, await _evaluate(request, loader=assets)
+    if admission is None:
+        with scoped_lib_loader(assets):
+            admission = prepare_attack(
+                request.state_snapshot,
+                request.actor_id,
+                request.payload,
+                assets,
+                common_weapons=True,
+            )
+    if admission.status != "accepted" or not isinstance(admission.plan, AttackPlan):
         return request, await _evaluate(request, loader=assets)
     return await _continue_pre_attack(
         request,
@@ -385,6 +492,8 @@ async def evaluate_attack_with_gate(
         request.rng_context.state,
         frozenset(),
         assets,
+        after_gate,
+        admission,
     )
 
 
@@ -396,6 +505,7 @@ async def resume_attack_after_gate(
     creature_sight_facts: tuple[CreatureSightFact, ...] = (),
     state_snapshot: CombatSnapshot | None = None,
     faerie_fire_visual_facts: tuple[AttackVisualEffectFact, ...] | None = None,
+    after_gate: Callable[[RuleEvaluationRequest, AttackPlan], RuleEvaluationRequest] | None = None,
 ) -> tuple[RuleEvaluationRequest, RuleEvaluationResult] | PendingPreAttackChoice:
     """Forfeit or retarget a blocked attack using only its retained save/RNG prefix."""
     assets = loader if loader is not None else get_default_ruleset()
@@ -462,6 +572,7 @@ async def resume_attack_after_gate(
         pending.rng_state,
         pending.blocked_target_ids,
         assets,
+        after_gate,
     )
 
 
@@ -483,6 +594,7 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
     *,
     loader: AssetLoader | None = None,
     before_hit: Callable[[AttackHitContext], None] | None = None,
+    attack_admission: AttackAdmission | None = None,
 ) -> RuleEvaluationResult:
     """Execute the bound evaluation, optionally stopping at a private attack boundary."""
     request = RuleEvaluationRequest.model_validate(copy.deepcopy(request))
@@ -614,12 +726,8 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
     if rejection := _opportunity_attack_rejection(snapshot, assets, common):
         return rejection
     with scoped_lib_loader(assets):
-        admission = prepare_attack(
-            snapshot,
-            request.actor_id,
-            request.payload,
-            assets,
-            common_weapons=True,
+        admission = attack_admission or prepare_attack(
+            snapshot, request.actor_id, request.payload, assets, common_weapons=True
         )
         if admission.status != "accepted":
             return RuleEvaluationResult(
@@ -635,7 +743,8 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
         if admission.plan is None:
             raise EvaluationInvariantError("accepted preflight lacks an attack plan")
         if isinstance(admission.plan, EmptyAttackPlan):
-            if (
+            no_roll = request.schema_version == "engine-evaluation/49"
+            if not no_roll and (
                 empty_position_advantage_sight_values(
                     snapshot, admission.plan, request.creature_sight_facts
                 )
@@ -653,6 +762,7 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
                 rng,
                 sight_facts=request.creature_sight_facts,
                 loader=assets,
+                no_roll=no_roll,
             )
             result = RuleEvaluationResult(
                 **common,

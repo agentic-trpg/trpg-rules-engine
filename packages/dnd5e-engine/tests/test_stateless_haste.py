@@ -273,7 +273,7 @@ def _with_attack_sight(request, loader):
 def test_haste_funds_position_attack_independently(
     hasted_position_attack, ordinary_first, occupied
 ):
-    """Charge the bound grant and count one roll for either kind of position attack."""
+    """Charge the grant once and count a roll only for an actual occupant."""
     request, loader = hasted_position_attack
     if ordinary_first:
         ordinary = _with_attack_sight(
@@ -327,7 +327,7 @@ def test_haste_funds_position_attack_independently(
     assert request == evaluated == before
     result = RuleEvaluationResult.model_validate_json(result.model_dump_json())
     result.verify_request(request)
-    assert result.rng_transition.state_changed
+    assert result.rng_transition.state_changed is occupied
     [budget] = [op for op in result.state_delta.operations if isinstance(op, ActionBudgetUpdate)]
     [effect] = snapshot.effect_states
     assert budget.actor_id == HERO
@@ -337,7 +337,8 @@ def test_haste_funds_position_attack_independently(
             "action_grants_spent": ((effect.id, effect.origin),),
             "action_grant_groups_spent": (grant_group(effect),),
             "action_taken_this_turn": True,
-            "attack_rolls_made_this_turn": budget.expected.attack_rolls_made_this_turn + 1,
+            "attack_rolls_made_this_turn": budget.expected.attack_rolls_made_this_turn
+            + int(occupied),
         }
     )
     if occupied:
@@ -350,10 +351,9 @@ def test_haste_funds_position_attack_independently(
         assert miss.target_cell == request.payload.target_cell
         assert result.state_delta.operations == (budget,)
         assert result.stage_facts.coverage == "uncovered"
-        assert miss.advantage == "disadvantage"
-        rng = request.rng_context.state.restore()
-        assert miss.roll_detail.d20.faces == [rng.randint(1, 20) for _ in range(2)]
-        assert result.rng_transition.next_state == RNGState.capture(rng)
+        assert miss.advantage is None
+        assert miss.roll_detail is None
+        assert result.rng_transition.next_state == request.rng_context.state
 
     spent = next_request(
         request,

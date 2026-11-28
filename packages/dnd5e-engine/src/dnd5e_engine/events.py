@@ -358,19 +358,38 @@ class AttackRolled(BaseModel):
 
 
 class AttackMissedPosition(BaseModel):
-    """Record a paid attack roll at an empty guessed cell without an entity target."""
+    """Record a paid empty-cell miss, including rolls from older submissions."""
 
     type: Literal["attack_missed_position"] = "attack_missed_position"
     attacker_id: str
     target_cell: str
-    roll_total: int
-    advantage: AdvantageMode
-    natural: int
-    modifier: int
+    roll_total: int | None = None
+    advantage: AdvantageMode | None = None
+    natural: int | None = None
+    modifier: int | None = None
     sources: list[AdvantageSource] = Field(default_factory=list)
     advantage_sources: list[AdvantageSource] = Field(default_factory=list)
     disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
-    roll_detail: RollDetail
+    roll_detail: RollDetail | None = None
+
+    @model_validator(mode="after")
+    def complete_roll_or_empty(self) -> AttackMissedPosition:
+        """Keep old complete roll evidence distinct from a genuinely no-die miss."""
+        values = (self.roll_total, self.advantage, self.natural, self.modifier)
+        if self.roll_detail is None:
+            if any(value is not None for value in values) or any(
+                (self.sources, self.advantage_sources, self.disadvantage_sources)
+            ):
+                raise ValueError("a no-die position miss cannot carry roll evidence")
+        elif (
+            self.roll_detail.status != "rolled"
+            or self.roll_detail.d20 is None
+            or any(value is None for value in values)
+            or not 0 <= self.roll_detail.d20.kept_index < len(self.roll_detail.d20.faces)
+            or self.natural != self.roll_detail.d20.faces[self.roll_detail.d20.kept_index]
+        ):
+            raise ValueError("a rolled position miss requires complete roll evidence")
+        return self
 
 
 class RiderResourceSpent(BaseModel):

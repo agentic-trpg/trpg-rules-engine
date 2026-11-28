@@ -6,13 +6,20 @@ from hashlib import sha256
 from dnd5e_srd_data.loader import AssetLoader
 
 from dnd5e_engine.activities.context import AttackHitContext
-from dnd5e_engine.evaluation import _evaluate, evaluate
+from dnd5e_engine.evaluation import (
+    AttackStageFactError,
+    _attack_stage_error,
+    _evaluate,
+    evaluate,
+)
 from dnd5e_engine.evaluation_contracts import (
     CombatIntentPayload,
     RuleEvaluationRequest,
     RuleEvaluationResult,
 )
 from dnd5e_engine.evaluation_payments import spell_payment
+from dnd5e_engine.evaluation_pre_attack import prepare_pre_attack
+from dnd5e_engine.evaluation_preflight import AttackPlan, prepare_attack
 from dnd5e_engine.evaluation_reaction_state import reaction_state
 from dnd5e_engine.evaluation_ruleset import canonical_bytes, get_default_ruleset, verify_ruleset
 from dnd5e_engine.evaluation_shield import (
@@ -21,6 +28,7 @@ from dnd5e_engine.evaluation_shield import (
     shield_support_failure,
 )
 from dnd5e_engine.evaluation_state import CombatSnapshot
+from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.reaction_effect_rules import provisional_attack_evidence
 from dnd5e_engine.reactions import PendingReaction
 from dnd5e_engine.rules.conditions import conditions_block_actions
@@ -112,6 +120,7 @@ async def evaluate_for_shield(
     loader: AssetLoader,
     ordinary_evaluator: Callable[[RuleEvaluationRequest], Awaitable[RuleEvaluationResult]]
     | None = None,
+    after_gate: Callable[[RuleEvaluationRequest, AttackPlan], RuleEvaluationRequest] | None = None,
 ) -> RuleEvaluationResult | str:
     """Return an ordinary result or the private checkpoint of an eligible NPC hit."""
     armed = shield_response_request(request, loader)
@@ -120,12 +129,33 @@ async def evaluate_for_shield(
             return await ordinary_evaluator(request)
         return await evaluate(request, loader=loader)
 
+    with scoped_lib_loader(loader):
+        admission = prepare_attack(
+            request.state_snapshot,
+            request.actor_id,
+            request.payload,
+            loader,
+            common_weapons=True,
+        )
+        if admission.status == "accepted" and isinstance(admission.plan, AttackPlan):
+            if prepare_pre_attack(request.state_snapshot, admission.plan, loader) is not None:
+                raise ValueError("Shield prehit path cannot bypass a pre-attack gate")
+            if after_gate is not None:
+                try:
+                    filled = RuleEvaluationRequest.model_validate(
+                        after_gate(request, admission.plan)
+                    )
+                except AttackStageFactError as error:
+                    return _attack_stage_error(request, error)
+                if filled != request:
+                    raise ValueError("Shield checkpoint facts changed after fixed admission")
+
     def pause(attack: AttackHitContext) -> None:
         """Capture a provisional hit before damage or candidate effect payment."""
         raise _ShieldPauseError(_checkpoint(request, attack))
 
     try:
-        return await _evaluate(request, loader=loader, before_hit=pause)
+        return await _evaluate(request, loader=loader, before_hit=pause, attack_admission=admission)
     except _ShieldPauseError as signal:
         return signal.token
 

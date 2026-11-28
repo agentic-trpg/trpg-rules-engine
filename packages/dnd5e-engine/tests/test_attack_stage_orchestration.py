@@ -8,7 +8,11 @@ from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 
 from dnd5e_engine import evaluation_attack, evaluation_availability
 from dnd5e_engine.activities.d20 import AdvantageSources
-from dnd5e_engine.evaluation import evaluate
+from dnd5e_engine.evaluation import (
+    AttackStageFactError,
+    evaluate,
+    evaluate_attack_with_gate,
+)
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_attack import (
     attack_fact_needs,
@@ -27,6 +31,7 @@ from dnd5e_engine.evaluation_pre_attack import sanctuary_application
 from dnd5e_engine.evaluation_preflight import EmptyAttackPlan, prepare_attack
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_state import DeathSaveRecord
+from dnd5e_engine.events import AttackMissedPosition, RollD20Detail, RollDetail
 from dnd5e_engine.outcome import DeathRecord
 from dnd5e_engine.spatial import parse_cell
 from dnd5e_engine.types.conditions import ActiveCondition
@@ -54,6 +59,104 @@ def _ordinary():
         faerie_fire_visual_facts=(),
     )
     return request, query, loader
+
+
+def test_position_miss_event_keeps_rolled_and_no_die_shapes_separate() -> None:
+    """Old stored roll evidence remains valid, while partial dice cannot masquerade as empty."""
+    empty = AttackMissedPosition(attacker_id=HERO, target_cell="0,1")
+    assert empty.roll_detail is None
+    rolled = AttackMissedPosition(
+        attacker_id=HERO,
+        target_cell="0,1",
+        roll_total=12,
+        advantage="normal",
+        natural=12,
+        modifier=0,
+        roll_detail=RollDetail(
+            status="rolled", d20=RollD20Detail(faces=[12], kept_index=0), modifiers=[]
+        ),
+    )
+    assert AttackMissedPosition.model_validate(rolled.model_dump()) == rolled
+    with pytest.raises(ValueError, match="no-die position miss"):
+        AttackMissedPosition(attacker_id=HERO, target_cell="0,1", natural=12)
+    with pytest.raises(ValueError, match="complete roll evidence"):
+        AttackMissedPosition(
+            attacker_id=HERO,
+            target_cell="0,1",
+            natural=12,
+            roll_detail=rolled.roll_detail,
+        )
+
+
+def test_post_gate_missing_facts_stop_before_attack_rng() -> None:
+    """A reached 104 error discards its candidate before any roll or event."""
+    request, _query, loader = _ordinary()
+    needs = attack_fact_needs(request, loader)
+    request = request.model_copy(
+        update={
+            "creature_sight_facts": tuple(
+                CreatureSightFact(need=need, visible=True) for need in needs
+            )
+        }
+    )
+    calls = []
+
+    def unavailable(current, plan):
+        calls.append((current.command_id, plan.target.entity_id))
+        raise AttackStageFactError("104", "required attack roll facts remain unavailable")
+
+    current, result = asyncio.run(
+        evaluate_attack_with_gate(request, loader=loader, after_gate=unavailable)
+    )
+    assert calls == [(request.command_id, FOE)]
+    assert current == request
+    assert result.status == "unsupported"
+    assert result.error.code == "attack.stage104_facts"
+    assert result.proposed_events == ()
+    assert result.rng_transition is None
+
+
+def test_post_gate_changed_fixed_snapshot_is_typed_stage_error() -> None:
+    """The host cannot swap a read version after a candidate gate has run."""
+    request, _query, loader = _ordinary()
+    request = request.model_copy(
+        update={
+            "creature_sight_facts": tuple(
+                CreatureSightFact(need=need, visible=True)
+                for need in attack_fact_needs(request, loader)
+            )
+        }
+    )
+
+    def changed(current, _plan):
+        snapshot = current.state_snapshot.model_copy(update={"world_version": 999})
+        return current.model_copy(update={"state_snapshot": snapshot})
+
+    current, result = asyncio.run(
+        evaluate_attack_with_gate(request, loader=loader, after_gate=changed)
+    )
+    assert current == request
+    assert result.status == "unsupported"
+    assert result.error.code == "attack.stage104_facts"
+    assert result.proposed_events == ()
+    assert result.rng_transition is None
+
+
+def test_missing_102_facts_never_reach_104_callback() -> None:
+    """An unresolved target sight fact stops before any later preparation."""
+    request, _query, loader = _ordinary()
+
+    def later(*_args):
+        raise AssertionError("104 ran after an unresolved 102 need")
+
+    current, result = asyncio.run(
+        evaluate_attack_with_gate(request, loader=loader, after_gate=later)
+    )
+    assert current == request
+    assert result.status == "unsupported"
+    assert result.error.code == "attack.stage102_facts"
+    assert result.proposed_events == ()
+    assert result.rng_transition is None
 
 
 def test_attack_fact_requirements_reuse_false_and_stop_on_missing_or_wrong_pair() -> None:

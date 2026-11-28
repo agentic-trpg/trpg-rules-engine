@@ -28,7 +28,7 @@ from tests.test_hit_preview import _current_attack
 from tests.test_stateless_haste import hasted_position_attack
 
 
-def test_empty_adjacent_aim_spends_attack_and_records_roll_without_target() -> None:
+def test_empty_adjacent_aim_spends_attack_without_roll_or_target() -> None:
     """A legal empty cell accepts an attack and never fabricates a combatant identity."""
     base, loader = _current_attack()
     state = base.state_snapshot.combat_state
@@ -79,8 +79,11 @@ def test_empty_adjacent_aim_spends_attack_and_records_roll_without_target() -> N
     result = asyncio.run(evaluate(request, loader=loader))
     assert result.status == "accepted", result.error
     assert result.rng_transition is not None
-    assert result.rng_transition.state_changed
-    assert any(isinstance(event, AttackMissedPosition) for event in result.proposed_events)
+    assert not result.rng_transition.state_changed
+    misses = [event for event in result.proposed_events if isinstance(event, AttackMissedPosition)]
+    assert len(misses) == 1
+    assert misses[0].roll_detail is None
+    assert not any(isinstance(event, AttackRolled) for event in result.proposed_events)
     assert all(getattr(event, "target_id", None) is None for event in result.proposed_events)
 
 

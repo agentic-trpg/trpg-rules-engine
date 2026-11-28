@@ -36,6 +36,7 @@ from dnd5e_engine.activities.d20 import (
     attack_hit_fact_check,
     exact_attack_odds,
     parse_signed_extra_dice,
+    resolve_attack_hit,
     resolve_mode,
     roll_attack_dice,
 )
@@ -712,8 +713,25 @@ def execute_empty_attack(
     *,
     sight_facts: tuple[CreatureSightFact, ...] = (),
     loader: AssetLoader | None = None,
+    no_roll: bool = False,
 ) -> CombatComputationResult:
-    """Pay with the admitted funding and record the empty-cell attack roll as a miss."""
+    """Pay for an empty-cell miss, retaining legacy rolled attack events."""
+    if no_roll:
+        outcome = resolve_attack_hit(None, None, None, empty_position=True)
+        if outcome.is_hit or outcome.is_crit:
+            raise ValueError("empty position must miss without a die")
+        computation = _AttackComputation(snapshot, rng)
+        computation.stage_reason = "complex_mechanics"
+        actor = plan.actor
+        computation.emit(
+            IntentSubmitted(actor_id=actor.entity_id, intent_type="attack", target_id=None)
+        )
+        paid = _pay_attack(plan)
+        computation.actors[actor.entity_id] = record_budget_changes(actor, paid)
+        computation.emit(
+            AttackMissedPosition(attacker_id=actor.entity_id, target_cell=plan.target_cell)
+        )
+        return computation.result()
     sight = empty_position_advantage_sight_values(snapshot, plan, sight_facts)
     if sight is None:
         raise ValueError("empty position requires exact attacker-only sight facts")

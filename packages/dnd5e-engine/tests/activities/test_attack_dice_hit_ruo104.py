@@ -4,6 +4,7 @@ import asyncio
 import random
 from dataclasses import replace
 from fractions import Fraction
+from itertools import product
 
 import pytest
 from dnd5e_srd_data.loader import BundledAssetLoader
@@ -24,7 +25,9 @@ from dnd5e_engine.activities.d20 import (
 )
 from dnd5e_engine.activities.resolver import resolve_activity
 from dnd5e_engine.evaluation import evaluate
+from dnd5e_engine.evaluation_attack import AttackDiceStage, attack_resolution_fact_needs
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
+from dnd5e_engine.evaluation_preflight import EmptyAttackPlan, prepare_attack
 from dnd5e_engine.evaluation_rng import RNGContext, RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
@@ -104,6 +107,25 @@ def test_hit_precedence_and_ac_equality():
     assert not resolve_attack_hit(19, 12, 13, auto_crit_on_hit=True).is_crit
 
 
+def test_admitted_empty_position_has_no_dice_or_hit_fact_dependencies(monkeypatch):
+    """A caller can resolve an admitted empty cell without touching its RNG."""
+    rng = random.Random(17)
+    before = rng.getstate()
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("empty position must not prepare dice or hit facts")
+
+    monkeypatch.setattr(attack_module, "attack_dice_fact_check", forbidden)
+    monkeypatch.setattr(attack_module, "attack_hit_fact_check", forbidden)
+    outcome = resolve_attack_hit(None, None, None, empty_position=True)
+    assert (outcome.is_hit, outcome.is_crit, outcome.reason) == (False, False, "empty_position")
+    assert rng.getstate() == before
+    with pytest.raises(ValueError, match="cannot carry attack dice"):
+        resolve_attack_hit(10, None, None, empty_position=True)
+    with pytest.raises(ValueError, match="natural d20"):
+        resolve_attack_hit(None, None, None)
+
+
 @pytest.mark.parametrize(
     ("extra", "expected"),
     [
@@ -125,6 +147,38 @@ def test_exact_odds_advantage_disadvantage_and_cancel():
     assert exact_attack_odds(3, 13, both) == Fraction(11, 20)
 
 
+@pytest.mark.parametrize(
+    "sources",
+    [
+        AdvantageSources(),
+        AdvantageSources(advantage=("flag",)),
+        AdvantageSources(disadvantage=("flag",)),
+        AdvantageSources(advantage=("flag",), disadvantage=("flag",)),
+    ],
+)
+def test_mixed_extra_die_probability_matches_independent_enumeration(sources):
+    """Enumerate raw faces independently of the probability convolution."""
+    groups = (ExtraDieGroup(2, 4, 1, "bless"), ExtraDieGroup(1, 6, -1, "bane"))
+    if sources.advantage and not sources.disadvantage:
+        d20_outcomes = [max(a, b) for a, b in product(range(1, 21), repeat=2)]
+    elif sources.disadvantage and not sources.advantage:
+        d20_outcomes = [min(a, b) for a, b in product(range(1, 21), repeat=2)]
+    else:
+        d20_outcomes = list(range(1, 21))
+    extras = [
+        sum(positive) - negative
+        for *positive, negative in product(range(1, 5), range(1, 5), range(1, 7))
+    ]
+    hits = sum(
+        natural == 20 or (natural != 1 and natural + 2 + extra >= 17)
+        for natural in d20_outcomes
+        for extra in extras
+    )
+    assert exact_attack_odds(2, 17, sources, extra_dice=groups) == Fraction(
+        hits, len(d20_outcomes) * len(extras)
+    )
+
+
 def test_invalid_group_rejected_without_rng_draw():
     rng = random.Random(4)
     before = rng.getstate()
@@ -141,6 +195,7 @@ def test_dice_and_hit_fact_checks_are_independent():
     assert attack_hit_fact_check(3, 13, None) == ("critical_threshold",)
     assert attack_dice_fact_check(AdvantageSources(), ()) == ()
     assert attack_hit_fact_check(3, 13, 20) == ()
+    assert attack_hit_fact_check(0, 0, 20) == ()
     assert attack_hit_static_fact_check(None, 20) == ("effective_ac",)
     assert attack_hit_static_fact_check(13, None) == ("critical_threshold",)
 
@@ -330,6 +385,114 @@ def test_formal_attack_invokes_dice_and_hit_checks(monkeypatch):
     assert result.status == "accepted", result.error
     assert observed == ["dice", "hit"]
     assert any(isinstance(event, AttackRolled) for event in result.proposed_events)
+
+
+def test_resolution_fact_needs_name_exact_owners_and_reuse_known_empty_lists():
+    """Fixed 102/103 results leave only uncovered effect owners to fetch."""
+    _handle, live = synthetic_combat(ac=15)
+    snapshot = capture_combat_snapshot(
+        live,
+        resource_state=None,
+        casting_state=None,
+        inventory_state=InventoryState(entries=()),
+        grid=GridScene(width=3, height=3),
+        world_version=7,
+        combat_id="combat:synthetic",
+    )
+    intent = CombatIntentPayload(intent_type="attack", weapon_id=WEAPON, target_id=FOE)
+    admission = prepare_attack(snapshot, HERO, intent, live.ruleset_loader, common_weapons=True)
+    assert admission.status == "accepted"
+    assert admission.plan is not None
+    plan = admission.plan
+    known_dice = AttackDiceStage(status="known", mode="normal")
+
+    unknown = attack_resolution_fact_needs(
+        snapshot,
+        plan,
+        None,
+        covered_effect_owner_ids=frozenset(),
+        gate_can_continue=True,
+    )
+    assert unknown.dice_mode_target_id == FOE
+    assert unknown.dice_effect_owner_ids == (HERO,)
+    assert unknown.hit_effect_owner_ids == (HERO, FOE)
+
+    actor_covered = attack_resolution_fact_needs(
+        snapshot,
+        plan,
+        known_dice,
+        covered_effect_owner_ids=frozenset({HERO}),
+        gate_can_continue=True,
+    )
+    assert actor_covered.dice_mode_target_id is None
+    assert actor_covered.dice_effect_owner_ids == ()
+    assert actor_covered.hit_effect_owner_ids == (FOE,)
+
+    complete = attack_resolution_fact_needs(
+        snapshot,
+        plan,
+        known_dice,
+        covered_effect_owner_ids=frozenset({HERO, FOE}),
+        gate_can_continue=True,
+    )
+    assert complete.dice_effect_owner_ids == complete.hit_effect_owner_ids == ()
+    assert plan.actor.ac == next(
+        actor.ac for actor in snapshot.character_states if actor.entity_id == HERO
+    )
+    assert plan.target.ac == next(
+        actor.ac for actor in snapshot.character_states if actor.entity_id == FOE
+    )
+    assert plan.cover_ac_bonus == 0
+    assert plan.activity.attack.critical.threshold in (None, 20)
+    assert plan.distance_ft is not None
+    with pytest.raises(ValueError, match="available attack dice stage"):
+        attack_resolution_fact_needs(
+            snapshot,
+            plan,
+            AttackDiceStage(status="unavailable"),
+            covered_effect_owner_ids=frozenset({HERO, FOE}),
+            gate_can_continue=True,
+        )
+    stale_plan = replace(plan, target=plan.target.model_copy(update={"entity_id": "missing"}))
+    with pytest.raises(ValueError, match="does not match current snapshot"):
+        attack_resolution_fact_needs(
+            snapshot,
+            stale_plan,
+            known_dice,
+            covered_effect_owner_ids=frozenset({HERO, FOE}),
+            gate_can_continue=True,
+        )
+    assert (
+        attack_resolution_fact_needs(
+            snapshot,
+            plan,
+            known_dice,
+            covered_effect_owner_ids=frozenset(),
+            gate_can_continue=False,
+        )
+        == complete
+    )
+
+    empty = EmptyAttackPlan(
+        actor=plan.actor,
+        weapon=plan.weapon,
+        activity=plan.activity,
+        target_cell="1,1",
+        distance_ft=5,
+        range_bands_ft=plan.range_bands_ft,
+        participants=plan.participants,
+        action_grant=plan.action_grant,
+    )
+    assert (
+        attack_resolution_fact_needs(
+            snapshot,
+            empty,
+            None,
+            covered_effect_owner_ids=frozenset(),
+            gate_can_continue=True,
+        )
+        == complete
+    )
 
 
 def _dice_bonus_activity_context(extra: str):

@@ -225,16 +225,28 @@ def roll_attack_dice(
 
 
 def resolve_attack_hit(
-    natural: int,
-    total: int,
-    ac: int,
+    natural: int | None,
+    total: int | None,
+    ac: int | None,
     *,
     critical_threshold: int = 20,
     auto_crit_on_hit: bool = False,
+    empty_position: bool = False,
 ) -> HitOutcome:
-    """Apply natural 1, critical threshold, AC equality and crit-on-hit order."""
+    """Resolve the initial hit, including an admitted empty position without dice.
+
+    An empty position is already known to be legal and unoccupied by target
+    admission. It needs no d20, modifier, AC or critical facts. The caller
+    retains its candidate RNG unchanged and owns payment and event adoption.
+    """
+    if empty_position:
+        if natural is not None or total is not None or ac is not None:
+            raise ValueError("empty position cannot carry attack dice or AC")
+        return HitOutcome(False, False, "empty_position")
     if type(natural) is not int or not 1 <= natural <= 20:
         raise ValueError("natural d20 face must be in 1..20")
+    if type(total) is not int or type(ac) is not int:
+        raise ValueError("attack total and AC must be known integers")
     if type(critical_threshold) is not int or not 1 <= critical_threshold <= 20:
         raise ValueError("critical threshold must be in 1..20")
     if natural == 1:

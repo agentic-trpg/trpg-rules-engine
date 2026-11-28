@@ -150,6 +150,63 @@ class AttackDiceStage:
     fact_needs: AttackStageFactNeeds = AttackStageFactNeeds()
 
 
+@dataclass(frozen=True)
+class AttackResolutionFactNeeds:
+    """Name missing facts for the two checks after target and gate admission.
+
+    Actor effects can supply signed attack dice or a fixed attack modifier;
+    target effects can change AC or critical conditions. An empty covered
+    owner is a known empty list, whereas an uncovered owner needs a read.
+    Character, weapon and activity values in a current admitted plan come
+    from the fixed Snapshot and bound loader rather than a second lookup.
+    """
+
+    dice_mode_target_id: str | None = None
+    dice_effect_owner_ids: tuple[str, ...] = ()
+    hit_effect_owner_ids: tuple[str, ...] = ()
+
+
+def attack_resolution_fact_needs(
+    snapshot: CombatSnapshot,
+    plan: AttackPlan | EmptyAttackPlan,
+    dice_stage: AttackDiceStage | None,
+    *,
+    covered_effect_owner_ids: frozenset[str],
+    gate_can_continue: bool,
+) -> AttackResolutionFactNeeds:
+    """Declare exact missing 104 inputs without rolling or projecting effects.
+
+    The caller supplies coverage from its current, version-consistent fact
+    range. It must recheck that coverage if the candidate changes. The plan
+    is the still-valid 102 result and ``gate_can_continue`` is 103's result.
+    A legal empty position and a stopped gate never ask for dice or hit facts.
+    """
+    if not gate_can_continue or isinstance(plan, EmptyAttackPlan):
+        return AttackResolutionFactNeeds()
+    actor_id, target_id = plan.actor.entity_id, plan.target.entity_id
+    present = {actor.entity_id for actor in snapshot.character_states}
+    if actor_id not in present or target_id not in present:
+        raise ValueError("admitted attack plan does not match current snapshot")
+    if dice_stage is not None and dice_stage.status in {"not_required", "unavailable"}:
+        raise ValueError("actual target requires an available attack dice stage")
+    actor_effects_missing = actor_id not in covered_effect_owner_ids
+    target_effects_missing = target_id not in covered_effect_owner_ids
+    return AttackResolutionFactNeeds(
+        dice_mode_target_id=(
+            target_id if dice_stage is None or dice_stage.status != "known" else None
+        ),
+        dice_effect_owner_ids=(actor_id,) if actor_effects_missing else (),
+        hit_effect_owner_ids=tuple(
+            entity_id
+            for entity_id, missing in (
+                (actor_id, actor_effects_missing),
+                (target_id, target_effects_missing),
+            )
+            if missing
+        ),
+    )
+
+
 def _attack_dice_sources_for_plan(
     snapshot: CombatSnapshot,
     intent: CombatIntentPayload,

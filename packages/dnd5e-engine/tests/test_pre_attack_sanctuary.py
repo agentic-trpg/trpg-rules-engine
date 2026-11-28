@@ -2,22 +2,25 @@
 
 import json
 import random
+from dataclasses import replace
 
 import pytest
 from dnd5e_srd_data.loader import BundledAssetLoader, MemoryAssetLoader
+from dnd5e_srd_data.schema.monster import MonsterTraitMechanic
 
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_pre_attack import (
+    MultipleSanctuaryApplicationsError,
     is_sanctuary_application,
     prepare_pre_attack,
     preview_pre_attack,
     resolve_pre_attack,
     sanctuary_application,
 )
-from dnd5e_engine.evaluation_preflight import prepare_attack
+from dnd5e_engine.evaluation_preflight import EmptyAttackPlan, prepare_attack
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
 from dnd5e_engine.evaluation_state import CombatSnapshot, InventoryState
 from dnd5e_engine.specs import GridScene
@@ -77,6 +80,90 @@ def test_sanctuary_gate_uses_applied_cast_dc_and_draws_only_on_resolution():
     assert outcome.save.natural is not None
     assert outcome.save.roll_detail is not None
     assert outcome.decision == ("continue_attack" if outcome.save.succeeded else "choose_or_lose")
+
+
+def test_sanctuary_uses_original_cast_dc_after_caster_changes():
+    """The saved application, not current caster ability, sets the gate DC."""
+    snapshot, plan, loader, ward = _case()
+    original_dc = ward.flags["sanctuary_save_dc"]
+    changed = snapshot.model_copy(
+        update={
+            "character_states": tuple(
+                actor.model_copy(update={"wisdom": 20}) if actor.entity_id == FOE else actor
+                for actor in snapshot.character_states
+            )
+        }
+    )
+    assert prepare_pre_attack(changed, plan, loader).dc == original_dc
+
+
+@pytest.mark.parametrize("resistant", [False, True])
+def test_sanctuary_save_marks_magical_effect_for_actual_magic_resistance(resistant):
+    """The existing save path applies a typed magic trait only when present."""
+    snapshot, plan, _, ward = _case()
+    bundled = BundledAssetLoader()
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_weapon(WEAPON)],
+        spells=[bundled.get_spell("sanctuary")],
+        traits=[bundled.get_trait("magic-resistance")],
+    )
+    if resistant:
+        saver = next(actor for actor in snapshot.character_states if actor.entity_id == HERO)
+        saver = saver.model_copy(
+            update={
+                "entity_type": "NPC",
+                "trait_mechanics": [MonsterTraitMechanic.MAGIC_RESISTANCE],
+            }
+        )
+        snapshot = snapshot.model_copy(
+            update={
+                "character_states": tuple(
+                    saver if actor.entity_id == HERO else actor
+                    for actor in snapshot.character_states
+                )
+            }
+        )
+        plan = replace(plan, actor=combatant(saver))
+    gate = prepare_pre_attack(snapshot, plan, loader)
+    assert gate is not None
+    assert gate.effect_origin == ward.origin
+    outcome = resolve_pre_attack(gate, random.Random(0))
+    assert outcome.save.advantage == ("advantage" if resistant else "normal")
+    assert len(outcome.save.roll_detail.d20.faces) == (2 if resistant else 1)
+    assert outcome.save.dc == ward.flags["sanctuary_save_dc"]
+
+
+@pytest.mark.parametrize("succeeded", [False, True])
+def test_fixed_save_result_preserves_gate_context_and_candidate_rng(monkeypatch, succeeded):
+    """A fixed downstream save result keeps source, decision and RNG handoff."""
+    import dnd5e_engine.evaluation_pre_attack as pre_attack
+
+    snapshot, plan, loader, ward = _case()
+    gate = prepare_pre_attack(snapshot, plan, loader)
+    assert gate is not None
+    actual_resolve = pre_attack.resolve_snapshot_save
+    seen = []
+
+    def fixed_save(actor, payload, rng, **kwargs):
+        seen.append((actor.entity_id, payload, kwargs))
+        rolled = actual_resolve(actor, payload, rng, **kwargs)
+        return rolled.model_copy(update={"succeeded": succeeded})
+
+    monkeypatch.setattr(pre_attack, "resolve_snapshot_save", fixed_save)
+    rng = random.Random(17)
+    outcome = resolve_pre_attack(gate, rng)
+    reference = random.Random(17)
+    actual_resolve(gate.save_actor, seen[0][1], reference)
+    assert rng.getstate() == reference.getstate()
+    assert seen[0][0] == HERO
+    assert seen[0][1].target_id == HERO
+    assert seen[0][1].ability == "wis"
+    assert seen[0][1].dc == ward.flags["sanctuary_save_dc"]
+    assert seen[0][1].is_magical is True
+    assert seen[0][1].source_id == ward.origin
+    assert outcome.gate.effect_origin == ward.origin
+    assert outcome.save.roll_detail is not None
+    assert outcome.decision == ("continue_attack" if succeeded else "choose_or_lose")
 
 
 def test_sanctuary_rejects_unbound_or_tampered_application():
@@ -157,8 +244,8 @@ def test_cast_longstrider_on_saver_is_validated_but_adds_no_wisdom_die():
         )
 
 
-def test_overlapping_sanctuary_selects_highest_dc_then_latest_application():
-    """Same-spell effects do not stack; tied potency uses stable list recency."""
+def test_overlapping_sanctuary_reports_every_instance_before_save_or_rng():
+    """Conflicting active applications cannot select an arbitrary cast DC."""
     snapshot, plan, loader, original = _case()
     low_caster = plan.target.model_copy(update={"entity_id": "caster:low", "wisdom": 10})
     high_caster = plan.target.model_copy(update={"entity_id": "caster:high", "wisdom": 18})
@@ -170,19 +257,19 @@ def test_overlapping_sanctuary_selects_highest_dc_then_latest_application():
     )
     assert low.flags["sanctuary_save_dc"] < high.flags["sanctuary_save_dc"]
     for order in ((low, high), (high, low)):
-        gate = prepare_pre_attack(
-            snapshot.model_copy(update={"effect_states": order}), plan, loader
-        )
-        assert gate is not None
-        assert gate.effect_instance_id == "ward:high"
+        with pytest.raises(MultipleSanctuaryApplicationsError) as caught:
+            prepare_pre_attack(snapshot.model_copy(update={"effect_states": order}), plan, loader)
+        assert [item[0] for item in caught.value.effect_instances] == [
+            item.effect_instance_id for item in order
+        ]
     later_equal = sanctuary_application(
         high_caster.model_copy(update={"entity_id": "caster:later"}), FOE, "wis", loader
     ).model_copy(update={"effect_instance_id": "ward:later"})
-    tied = prepare_pre_attack(
-        snapshot.model_copy(update={"effect_states": (high, later_equal)}), plan, loader
-    )
-    assert tied is not None
-    assert tied.effect_instance_id == "ward:later"
+    with pytest.raises(MultipleSanctuaryApplicationsError) as caught:
+        prepare_pre_attack(
+            snapshot.model_copy(update={"effect_states": (high, later_equal)}), plan, loader
+        )
+    assert [item[0] for item in caught.value.effect_instances] == ["ward:high", "ward:later"]
     assert (
         prepare_pre_attack(snapshot.model_copy(update={"effect_states": ()}), plan, loader) is None
     )
@@ -193,6 +280,35 @@ def test_overlapping_sanctuary_selects_highest_dc_then_latest_application():
             plan,
             loader,
         )
+    assert (
+        prepare_pre_attack(
+            snapshot.model_copy(
+                update={"effect_states": (low, high.model_copy(update={"disabled": True}))}
+            ),
+            plan,
+            loader,
+        ).effect_instance_id
+        == "ward:low"
+    )
+
+
+def test_empty_aim_does_not_consult_sanctuary_on_other_creatures():
+    """An admitted empty aim has no creature that can be protected."""
+    snapshot, plan, loader, ward = _case()
+    empty = EmptyAttackPlan(
+        actor=plan.actor,
+        weapon=plan.weapon,
+        activity=plan.activity,
+        target_cell="2,2",
+        distance_ft=10,
+        range_bands_ft=plan.range_bands_ft,
+        participants=plan.participants,
+        action_grant=plan.action_grant,
+    )
+    assert (
+        prepare_pre_attack(snapshot.model_copy(update={"effect_states": (ward,)}), empty, loader)
+        is None
+    )
 
 
 def test_actual_haste_on_saver_is_neutral_to_sanctuary_wisdom_save():

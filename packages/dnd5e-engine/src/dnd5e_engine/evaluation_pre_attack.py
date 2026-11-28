@@ -40,7 +40,7 @@ from dnd5e_engine.events import Ability, AdvantageSource, SaveRolled
 from dnd5e_engine.types.combat import Combatant
 
 if TYPE_CHECKING:
-    from dnd5e_engine.evaluation_preflight import AttackPlan
+    from dnd5e_engine.evaluation_preflight import AttackPlan, EmptyAttackPlan
 
 _SANCTUARY_FLAG = "sanctuary_save_dc"
 
@@ -70,6 +70,16 @@ class PreAttackResolution:
     gate: PreAttackGate
     decision: Literal["continue_attack", "choose_or_lose"]
     save: SaveRolled
+
+
+class MultipleSanctuaryApplicationsError(ValueError):
+    """Report every active ward when a target has conflicting applications."""
+
+    def __init__(self, wards: tuple[EffectState, ...]) -> None:
+        self.effect_instances = tuple(
+            (ward.effect_instance_id, ward.id, ward.origin, ward.target_id) for ward in wards
+        )
+        super().__init__(f"multiple active Sanctuary applications: {self.effect_instances!r}")
 
 
 def _canonical_sanctuary(loader: AssetLoader) -> Spell:
@@ -177,16 +187,20 @@ def _save_neutral_haste(
 
 
 def prepare_pre_attack(
-    snapshot: CombatSnapshot, plan: AttackPlan, loader: AssetLoader
+    snapshot: CombatSnapshot, plan: AttackPlan | EmptyAttackPlan, loader: AssetLoader
 ) -> PreAttackGate | None:
     """Discover an applicable ward and check current save facts without RNG.
 
     An explicit empty effect list means no gate. An unrecognized effect whose
     identity claims this rule fails closed rather than silently bypassing it.
-    Multiple valid castings use the strongest DC, then the latest application
-    in the host's authoritative effect-list order. Disabled or already-removed
-    applications do not participate.
+    An admitted empty aim has no protected creature. Multiple active castings
+    conflict and stop before save-fact preparation or any RNG consumption.
+    Disabled or already-removed applications do not participate.
     """
+    from dnd5e_engine.evaluation_preflight import EmptyAttackPlan
+
+    if isinstance(plan, EmptyAttackPlan):
+        return None
     wards = [
         effect
         for effect in snapshot.effect_states
@@ -198,11 +212,9 @@ def prepare_pre_attack(
         return None
     if any(not is_sanctuary_application(ward, loader) for ward in wards):
         raise ValueError("Sanctuary requires valid applied bound effects")
-    # Snapshot effect order is persisted application order (also used by the
-    # shared Bless/Bane projector). For equal DCs, the later entry is newer.
-    ward = max(enumerate(wards), key=lambda ranked: (ranked[1].flags[_SANCTUARY_FLAG], ranked[0]))[
-        1
-    ]
+    if len(wards) > 1:
+        raise MultipleSanctuaryApplicationsError(tuple(wards))
+    ward = wards[0]
     actor = next(
         (item for item in snapshot.character_states if item.entity_id == plan.actor.entity_id),
         None,

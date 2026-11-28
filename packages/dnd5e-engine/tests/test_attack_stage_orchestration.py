@@ -1,14 +1,20 @@
 """Fact requirements and early stages of the current ordinary attack contract."""
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 
 from dnd5e_engine import evaluation_attack, evaluation_availability
+from dnd5e_engine.activities.d20 import AdvantageSources
 from dnd5e_engine.evaluation import evaluate
 from dnd5e_engine.evaluation_actor import combatant
-from dnd5e_engine.evaluation_attack import attack_fact_needs, attack_request_fact_needs
+from dnd5e_engine.evaluation_attack import (
+    attack_fact_needs,
+    attack_request_fact_needs,
+    prepare_attack_dice_stage,
+)
 from dnd5e_engine.evaluation_availability import (
     ActionAvailabilityRequest,
     availability_attack_fact_needs,
@@ -18,8 +24,12 @@ from dnd5e_engine.evaluation_availability import (
 from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
 from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest
 from dnd5e_engine.evaluation_pre_attack import sanctuary_application
+from dnd5e_engine.evaluation_preflight import EmptyAttackPlan, prepare_attack
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
+from dnd5e_engine.evaluation_state import DeathSaveRecord
+from dnd5e_engine.outcome import DeathRecord
 from dnd5e_engine.spatial import parse_cell
+from dnd5e_engine.types.conditions import ActiveCondition
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_hit_preview import _current_attack
 
@@ -271,3 +281,273 @@ def test_total_cover_ends_before_gate_hit_and_roll(monkeypatch: pytest.MonkeyPat
     assert result.status == "rejected"
     assert result.rng_transition is None
     assert not result.proposed_events
+
+
+@pytest.mark.parametrize("stable", [False, True])
+def test_ruo102_ordinary_target_does_not_require_opposing_side_or_positive_hp(
+    stable: bool,
+) -> None:
+    """Target admission follows life and binding, not side membership or positive HP."""
+    request, _query, loader = _ordinary()
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    same_side = state.model_copy(update={"party_ids": {HERO, FOE}, "encounter_ids": set()})
+    target = next(a for a in snapshot.character_states if a.entity_id == FOE)
+    dying = target.model_copy(
+        update={
+            "entity_type": "Character",
+            "hp_current": 0,
+            "death_saves": DeathSaveRecord(
+                successes=3 if stable else 0,
+                failures=0 if stable else 1,
+                is_stable=stable,
+            ),
+            "conditions": [
+                *target.conditions,
+                ActiveCondition(
+                    condition="unconscious",
+                    source_entity_id="implied:event",
+                    scope="combat",
+                    applied_round=state.round_number,
+                ),
+            ],
+        }
+    )
+    for candidate in (
+        snapshot.model_copy(update={"combat_state": same_side}),
+        snapshot.model_copy(
+            update={
+                "combat_state": same_side.model_copy(
+                    update={"monster_slug_by_entity": {}, "xp_value_by_entity": {}}
+                ),
+                "character_states": tuple(
+                    dying if a.entity_id == FOE else a for a in snapshot.character_states
+                ),
+            }
+        ),
+    ):
+        admitted = prepare_attack(candidate, HERO, request.payload, loader, common_weapons=True)
+        assert admitted.status == "accepted", admitted.error
+    dead = snapshot.model_copy(
+        update={
+            "character_states": tuple(
+                target.model_copy(update={"hp_current": 0, "is_alive": False})
+                if a.entity_id == FOE
+                else a
+                for a in snapshot.character_states
+            ),
+            "combat_state": state.model_copy(
+                update={
+                    "dead_ids": {FOE},
+                    "deaths_recorded": [
+                        DeathRecord(
+                            target_id=FOE,
+                            target_kind=target.entity_type.lower(),
+                            location_id=snapshot.scene_state.scene_id,
+                            reason="instant_kill",
+                            killer_id=HERO,
+                        )
+                    ],
+                }
+            ),
+        }
+    )
+    refused = prepare_attack(dead, HERO, request.payload, loader, common_weapons=True)
+    assert refused.error.code == "target_invalid", refused.error
+
+
+def test_ruo102_stage_handoff_and_missing_position_are_distinct() -> None:
+    """A complete fixed snapshot has geometry; an omitted position never means no cover."""
+    request, _query, loader = _ordinary()
+    snapshot = request.state_snapshot
+    admitted = prepare_attack(snapshot, HERO, request.payload, loader, common_weapons=True)
+    assert admitted.status == "accepted", admitted.error
+    assert admitted.plan.distance_ft is not None
+    assert admitted.plan.range_band == "melee"
+    assert admitted.plan.cover_ac_bonus == 0
+    missing = snapshot.model_copy(
+        update={
+            "combat_state": snapshot.combat_state.model_copy(
+                update={"actor_zone": {HERO: snapshot.combat_state.actor_zone[HERO]}}
+            )
+        }
+    )
+    assert (
+        prepare_attack(missing, HERO, request.payload, loader, common_weapons=True).error.code
+        == "attack.position"
+    )
+    assert evaluation_attack.attack_stage_fact_needs(
+        missing, HERO, request.payload, loader
+    ).position_ids == (FOE,)
+    with pytest.raises(ValueError):
+        type(snapshot).model_validate(missing.model_dump())
+
+
+def test_ruo102_confirmed_empty_cell_requests_no_attack_dice_facts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The target stage hands a known empty aim downstream without asking 106."""
+    request, _query, loader = _ordinary()
+    state = request.state_snapshot.combat_state
+    origin = state.actor_zone[HERO]
+    x, y = parse_cell(origin)
+    cell = next(
+        f"{x + dx},{y + dy}"
+        for dx, dy in ((1, 0), (0, 1), (1, 1), (-1, 0))
+        if f"{x + dx},{y + dy}" not in state.actor_zone.values()
+    )
+    intent = request.payload.model_copy(update={"target_id": None, "target_cell": cell})
+    admitted = prepare_attack(request.state_snapshot, HERO, intent, loader, common_weapons=True)
+    assert admitted.status == "accepted", admitted.error
+    assert isinstance(admitted.plan, EmptyAttackPlan)
+    assert admitted.plan.target_cell == cell
+    assert (
+        evaluation_attack.attack_stage_fact_needs(
+            request.state_snapshot, HERO, intent, loader
+        ).sight
+        == ()
+    )
+    monkeypatch.setattr(
+        evaluation_attack,
+        "_attack_dice_sources_for_plan",
+        lambda *_args, **_kwargs: pytest.fail("empty aim called 106"),
+    )
+    stage = prepare_attack_dice_stage(request.state_snapshot, intent, admitted)
+    assert stage.status == "not_required"
+
+
+@pytest.mark.parametrize(
+    ("sources", "mode"),
+    [
+        (AdvantageSources(), "normal"),
+        (AdvantageSources(advantage=("attacker:Invisible",)), "advantage"),
+        (AdvantageSources(disadvantage=("range:long",)), "disadvantage"),
+        (
+            AdvantageSources(
+                advantage=("attacker:Invisible", "target:Prone"),
+                disadvantage=("range:long", "attacker:Poisoned"),
+            ),
+            "normal",
+        ),
+    ],
+)
+def test_ruo102_dice_source_seam_preserves_106_result_and_context(
+    sources, mode, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only an admitted actual target calls the current source-rule seam."""
+    request, _query, loader = _ordinary()
+    snapshot = request.state_snapshot
+    admission = prepare_attack(snapshot, HERO, request.payload, loader, common_weapons=True)
+    calls = []
+
+    def fixed_sources(given_snapshot, intent, plan, facts, **kwargs):
+        calls.append((given_snapshot, intent, plan, facts, kwargs))
+        return sources
+
+    monkeypatch.setattr(evaluation_attack, "_attack_dice_sources_for_plan", fixed_sources)
+    pending = prepare_attack_dice_stage(
+        snapshot,
+        request.payload,
+        admission,
+        loader=loader,
+        visual_facts=(),
+    )
+    assert pending.status == "unknown"
+    assert len(pending.fact_needs.sight) == 2
+    assert not calls
+    facts = tuple(CreatureSightFact(need=need, visible=True) for need in pending.fact_needs.sight)
+    known = prepare_attack_dice_stage(
+        snapshot,
+        request.payload,
+        admission,
+        facts,
+        loader=loader,
+        visual_facts=(),
+    )
+    assert known.status == "known"
+    assert (known.mode, known.advantage_sources, known.disadvantage_sources) == (
+        mode,
+        sources.advantage,
+        sources.disadvantage,
+    )
+    assert len(calls) == 1
+    assert calls[0][0] is snapshot
+    assert calls[0][1] is request.payload
+    assert calls[0][2].target.entity_id == FOE
+    assert calls[0][2].range_band == admission.plan.range_band
+    assert calls[0][3] == facts
+    assert calls[0][4]["visual_facts"] == ()
+    monkeypatch.setattr(evaluation_attack, "_attack_dice_sources_for_plan", lambda *_a, **_kw: None)
+    unknown = prepare_attack_dice_stage(
+        snapshot,
+        request.payload,
+        admission,
+        facts,
+        loader=loader,
+        visual_facts=(),
+    )
+    assert unknown.status == "unknown"
+
+
+def test_ruo102_directional_view_fact_is_consumed_without_recomputing_visibility() -> None:
+    """Fixed A-to-B false differs from missing and from B-to-A true."""
+    request, _query, loader = _ordinary()
+    snapshot = request.state_snapshot
+    admission = prepare_attack(snapshot, HERO, request.payload, loader, common_weapons=True)
+    needs = evaluation_attack.attack_stage_fact_needs(snapshot, HERO, request.payload, loader).sight
+    assert [(need.observer_id, need.source_id) for need in needs[:2]] == [
+        (HERO, FOE),
+        (FOE, HERO),
+    ]
+    reverse = CreatureSightFact(need=needs[1], visible=True)
+    incomplete = prepare_attack_dice_stage(
+        snapshot, request.payload, admission, (reverse,), loader=loader, visual_facts=()
+    )
+    assert incomplete.status == "unknown"
+    assert incomplete.fact_needs.sight == (needs[0],)
+    unseen = CreatureSightFact(need=needs[0], visible=False)
+    resolved = prepare_attack_dice_stage(
+        snapshot,
+        request.payload,
+        admission,
+        (unseen, reverse),
+        loader=loader,
+        visual_facts=(),
+    )
+    assert resolved.status == "known"
+    assert resolved.mode == "disadvantage"
+
+
+@pytest.mark.parametrize(("cover", "bonus"), [("none", 0), ("half", 2), ("three_quarters", 5)])
+def test_ruo102_cover_handoff_is_one_applicable_bonus(cover, bonus) -> None:
+    """The admitted plan carries the strongest authored cover as one AC addition."""
+    request, _query, loader = _ordinary()
+    snapshot = request.state_snapshot
+    destination = snapshot.combat_state.actor_zone[FOE]
+    grid = snapshot.scene_state.grid.model_copy(
+        update={"cover_cells": {destination: cover} if cover != "none" else {}}
+    )
+    candidate = snapshot.model_copy(
+        update={"scene_state": snapshot.scene_state.model_copy(update={"grid": grid})}
+    )
+    admitted = prepare_attack(candidate, HERO, request.payload, loader, common_weapons=True)
+    assert admitted.status == "accepted", admitted.error
+    assert admitted.plan.cover == cover
+    assert admitted.plan.cover_ac_bonus == bonus
+
+
+def test_ruo102_single_range_ranged_action_is_normal_band() -> None:
+    """An NPC ranged action with one maximum range is ranged, not melee."""
+    request, _query, loader = _ordinary()
+    admitted = prepare_attack(
+        request.state_snapshot, HERO, request.payload, loader, common_weapons=True
+    )
+    plan = admitted.plan
+    ranged = plan.activity.model_copy(
+        update={
+            "attack": plan.activity.attack.model_copy(
+                update={"type": plan.activity.attack.type.model_copy(update={"value": "ranged"})}
+            )
+        }
+    )
+    assert replace(plan, activity=ranged, range_bands_ft=None).range_band == "normal"

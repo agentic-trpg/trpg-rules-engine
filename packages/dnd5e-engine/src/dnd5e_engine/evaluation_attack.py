@@ -9,7 +9,7 @@ import random
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any
+from typing import Any, Literal
 
 from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_srd_data.schema.item import Weapon
@@ -30,6 +30,7 @@ from dnd5e_engine.activities.context import (
     DamageInstanceContext,
 )
 from dnd5e_engine.activities.d20 import (
+    AdvantageSources,
     ExtraDieGroup,
     attack_dice_fact_check,
     attack_hit_fact_check,
@@ -45,7 +46,6 @@ from dnd5e_engine.attack_advantage import (
     attack_advantage_sight_values,
     attack_advantage_sources,
     attack_monster_trait_facts,
-    empty_position_advantage_fact_needs,
     empty_position_advantage_sight_values,
     empty_position_advantage_sources,
     faerie_fire_attack_sources,
@@ -62,7 +62,12 @@ from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluatio
 from dnd5e_engine.evaluation_equipment_dependencies import snapshot_equipment_kind_failure
 from dnd5e_engine.evaluation_haste_delta import EffectFollowUpCreate
 from dnd5e_engine.evaluation_opportunity import ordinary_attack_opportunity_failure
-from dnd5e_engine.evaluation_preflight import AttackPlan, EmptyAttackPlan, prepare_attack
+from dnd5e_engine.evaluation_preflight import (
+    AttackAdmission,
+    AttackPlan,
+    EmptyAttackPlan,
+    prepare_attack,
+)
 from dnd5e_engine.evaluation_ruleset import verify_ruleset
 from dnd5e_engine.evaluation_saves import project_save_bonus_dice
 from dnd5e_engine.evaluation_state import CombatSnapshot
@@ -127,10 +132,139 @@ def attack_sight_values(
 
 @dataclass(frozen=True)
 class AttackStageFactNeeds:
-    """One admitted preparation's remaining World facts for the current attack."""
+    """One preparation's missing fixed-position and directional World facts."""
 
+    position_ids: tuple[str, ...] = ()
     sight: tuple[CreatureSightNeed, ...] = ()
     visual_target_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AttackDiceStage:
+    """Carry the target stage's dice mode and both sets of rule sources."""
+
+    status: Literal["known", "unknown", "not_required", "unavailable"]
+    mode: AdvantageMode | None = None
+    advantage_sources: tuple[AdvantageSource, ...] = ()
+    disadvantage_sources: tuple[AdvantageSource, ...] = ()
+    fact_needs: AttackStageFactNeeds = AttackStageFactNeeds()
+
+
+def _attack_dice_sources_for_plan(
+    snapshot: CombatSnapshot,
+    intent: CombatIntentPayload,
+    plan: AttackPlan,
+    sight_facts: tuple[CreatureSightFact, ...],
+    *,
+    directional: bool,
+    loader: AssetLoader | None,
+    visual_facts: tuple[AttackVisualEffectFact, ...] | None,
+) -> AdvantageSources | None:
+    """Use the current attack source rules without consuming RNG or calculating hit odds."""
+    if attack_sight_values(snapshot, plan, sight_facts, directional=directional) is None:
+        return None
+    if directional and visual_facts is None:
+        return None
+    actor, target = plan.actor, plan.target
+    ctx = _attack_context(
+        snapshot,
+        intent,
+        plan,
+        actor,
+        plan.participants,
+        _NoDiceRandom(),
+        lambda event: None,
+        lambda creature: (
+            project_speeds(
+                creature.base_speed,
+                creature.movement_modes,
+                condition_names=active_condition_names(creature.conditions),
+                exhaustion_level=exhaustion_level_of(creature.conditions),
+            ).walk
+        ),
+        sight_facts,
+        directional=directional,
+        loader=loader,
+        visual_facts=visual_facts,
+    )
+    return attack_advantage_sources(
+        plan.activity,
+        ctx,
+        target,
+        plan.weapon,
+        distance_ft=plan.distance_ft,
+        target_conditions=ctx.target_conditions.get(target.entity_id, []),
+        governing_ability=_governing_ability(plan.activity, ctx, plan.weapon),
+        heavy_disadvantage=_weapon_heavy_disadvantage(plan.weapon, actor),
+    )
+
+
+def prepare_attack_dice_stage(
+    snapshot: CombatSnapshot,
+    intent: CombatIntentPayload,
+    admission: AttackAdmission,
+    sight_facts: tuple[CreatureSightFact, ...] = (),
+    *,
+    directional: bool = True,
+    loader: AssetLoader | None = None,
+    visual_facts: tuple[AttackVisualEffectFact, ...] | None = None,
+) -> AttackDiceStage:
+    """Check actual-target facts and retain the bound attack source calculation.
+
+    A known empty aim needs no attack dice facts. The current source set uses
+    the existing executable attack rules; RUO-106 can extend that shared rule.
+    """
+    if admission.status != "accepted" or admission.plan is None:
+        return AttackDiceStage(status="unavailable")
+    plan = admission.plan
+    if isinstance(plan, EmptyAttackPlan):
+        return AttackDiceStage(status="not_required")
+    needs = _plan_fact_needs(
+        snapshot,
+        plan,
+        sight_facts=sight_facts,
+        visual_facts=visual_facts,
+        directional=directional,
+    )
+    if needs.sight or needs.visual_target_id is not None:
+        return AttackDiceStage(status="unknown", fact_needs=needs)
+    sources = _attack_dice_sources_for_plan(
+        snapshot,
+        intent,
+        plan,
+        sight_facts,
+        directional=directional,
+        loader=loader,
+        visual_facts=visual_facts,
+    )
+    if sources is None:
+        return AttackDiceStage(status="unknown")
+    return AttackDiceStage(
+        status="known",
+        mode=resolve_mode(sources),
+        advantage_sources=sources.advantage,
+        disadvantage_sources=sources.disadvantage,
+    )
+
+
+def _plan_fact_needs(
+    snapshot: CombatSnapshot,
+    plan: AttackPlan | EmptyAttackPlan,
+    *,
+    sight_facts: tuple[CreatureSightFact, ...],
+    visual_facts: tuple[AttackVisualEffectFact, ...] | None,
+    directional: bool,
+    collect_sight: bool = True,
+) -> AttackStageFactNeeds:
+    """Find only still-missing facts for the same admitted target plan."""
+    if isinstance(plan, EmptyAttackPlan):
+        return AttackStageFactNeeds()
+    supplied = {fact.need for fact in sight_facts}
+    needs = attack_sight_needs(snapshot, plan, directional=directional) if collect_sight else ()
+    return AttackStageFactNeeds(
+        sight=tuple(need for need in needs if need not in supplied),
+        visual_target_id=(plan.target.entity_id if directional and visual_facts is None else None),
+    )
 
 
 def attack_stage_fact_needs(
@@ -161,19 +295,24 @@ def attack_stage_fact_needs(
         admission = prepare_attack(
             snapshot, actor_id, intent, loader, common_weapons=True, position_only=position_only
         )
+    if admission.error is not None and admission.error.code == "attack.position":
+        state = snapshot.combat_state
+        return AttackStageFactNeeds(
+            position_ids=tuple(
+                entity_id
+                for entity_id in (actor_id, intent.target_id)
+                if entity_id is not None and entity_id not in state.actor_zone
+            )
+        )
     if admission.status != "accepted" or admission.plan is None:
         return AttackStageFactNeeds()
-    plan = admission.plan
-    supplied = {fact.need for fact in sight_facts}
-    if isinstance(plan, EmptyAttackPlan):
-        if position_only or not collect_sight:
-            return AttackStageFactNeeds()
-        needs = empty_position_advantage_fact_needs(snapshot, plan)
-        return AttackStageFactNeeds(sight=tuple(need for need in needs if need not in supplied))
-    needs = attack_sight_needs(snapshot, plan, directional=directional) if collect_sight else ()
-    return AttackStageFactNeeds(
-        sight=tuple(need for need in needs if need not in supplied),
-        visual_target_id=plan.target.entity_id if directional and visual_facts is None else None,
+    return _plan_fact_needs(
+        snapshot,
+        admission.plan,
+        sight_facts=sight_facts,
+        visual_facts=visual_facts,
+        directional=directional,
+        collect_sight=collect_sight,
     )
 
 

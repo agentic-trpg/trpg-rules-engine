@@ -384,10 +384,19 @@ def operation_dependencies(
 
     if reviewed_sap:
         if not turn_lifecycle:
-            from dnd5e_engine.evaluation_death import turn_lifecycle_support_failure
+            from dnd5e_engine.evaluation_death import (
+                _is_permanent_implied_combat_condition,
+                turn_lifecycle_support_failure,
+            )
 
             if not reviewed_region_conditions and any(
                 c.condition != "prone"
+                and not (
+                    reviewed_dying
+                    and c.condition == "unconscious"
+                    and c.source_entity_id == "implied:event"
+                    and _is_permanent_implied_combat_condition(c)
+                )
                 and not (reviewed_fear_presence and c.condition == "frightened")
                 and not (reviewed_turn_incapacity and c.condition == "incapacitated")
                 for a in snapshot.character_states

@@ -29,7 +29,7 @@ from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot, CombatState
 from dnd5e_engine.events import AttackFailed, CastFailed, DamageType
 from dnd5e_engine.intents import IntentRejectedError
-from dnd5e_engine.spatial import GridTopology, parse_cell
+from dnd5e_engine.spatial import GridTopology, cover_bonus, parse_cell
 from dnd5e_engine.specs import GridScene
 from dnd5e_engine.types.combat import Combatant
 
@@ -63,6 +63,24 @@ class AttackPlan:
     participants: tuple[Combatant, ...] = field(kw_only=True)
     cover: Literal["none", "half", "three_quarters"] = field(default="none", kw_only=True)
 
+    @property
+    def cover_ac_bonus(self) -> int:
+        """Return the single AC bonus from this attack's admitted cover."""
+        return cover_bonus(self.cover)
+
+    @property
+    def range_band(self) -> Literal["melee", "normal", "long"]:
+        """Name the admitted range band for downstream attack rules."""
+        if self.activity.attack.type.value != "ranged":
+            return "melee"
+        if self.range_bands_ft is None:
+            return "normal"
+        return (
+            "long"
+            if self.distance_ft is not None and self.distance_ft > self.range_bands_ft[0]
+            else "normal"
+        )
+
 
 @dataclass(frozen=True)
 class EmptyAttackPlan:
@@ -76,6 +94,15 @@ class EmptyAttackPlan:
     range_bands_ft: tuple[int, int] | None
     participants: tuple[Combatant, ...]
     action_grant: EffectState | None
+
+    @property
+    def range_band(self) -> Literal["melee", "normal", "long"]:
+        """Name the range band without requiring target or attack dice facts."""
+        if self.activity.attack.type.value != "ranged":
+            return "melee"
+        if self.range_bands_ft is None:
+            return "normal"
+        return "long" if self.distance_ft > self.range_bands_ft[0] else "normal"
 
 
 def refused(status: Literal["rejected", "unsupported"], code: str, reason: str) -> AttackAdmission:
@@ -722,6 +749,7 @@ def _attack_dependencies(
                 reviewed_sap=True,
                 reviewed_fear_presence=True,
                 reviewed_turn_incapacity=True,
+                reviewed_dying=True,
                 allow_difficult_terrain=True,
                 reviewed_effects=True,
             ),
@@ -791,6 +819,7 @@ def _attack_dependencies(
             reviewed_sap=True,
             reviewed_fear_presence=True,
             reviewed_turn_incapacity=True,
+            reviewed_dying=True,
             allow_difficult_terrain=True,
             reviewed_world_effects=reviewed_world_effects,
             reviewed_region_conditions=reviewed_regions,
@@ -1016,10 +1045,8 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
         or target.entity_id == actor_id
         or target.entity_id in state.dead_ids
         or not target.is_alive
-        or target.hp_current <= 0
-        or ((actor_id in state.party_ids) == (target.entity_id in state.party_ids))
     ):
-        return refused("rejected", "target_invalid", "target must be a present opposing actor")
+        return refused("rejected", "target_invalid", "target must be a present living actor")
     if refusal := _attack_economy_refusal(current, intent, grant):
         return refusal
     activity, range_bands, maximum, range_failure = attack_range_for_plan(
@@ -1030,7 +1057,11 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
     topology = GridTopology(GridScene.model_validate(snapshot.scene_state.grid.model_dump()))
     origin = state.actor_zone.get(actor_id)
     destination = state.actor_zone.get(target.entity_id)
+    if origin is None or destination is None:
+        return refused("unsupported", "attack.position", "attacker or target position is unknown")
     distance = topology.distance_ft(origin, destination) if origin and destination else None
+    if distance is None:
+        return refused("unsupported", "attack.position", "attacker or target position is invalid")
     if (
         origin
         and destination

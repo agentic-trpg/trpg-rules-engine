@@ -262,6 +262,9 @@ def test_overlapping_sanctuary_reports_every_instance_before_save_or_rng():
         assert [item[0] for item in caught.value.effect_instances] == [
             item.effect_instance_id for item in order
         ]
+        assert all(item.origin not in str(caught.value) for item in order)
+        assert all(item.target_id not in str(caught.value) for item in order)
+        assert all(item.effect_instance_id not in str(caught.value) for item in order)
     later_equal = sanctuary_application(
         high_caster.model_copy(update={"entity_id": "caster:later"}), FOE, "wis", loader
     ).model_copy(update={"effect_instance_id": "ward:later"})

@@ -79,7 +79,7 @@ class MultipleSanctuaryApplicationsError(ValueError):
         self.effect_instances = tuple(
             (ward.effect_instance_id, ward.id, ward.origin, ward.target_id) for ward in wards
         )
-        super().__init__(f"multiple active Sanctuary applications: {self.effect_instances!r}")
+        super().__init__("multiple active Sanctuary applications")
 
 
 def _canonical_sanctuary(loader: AssetLoader) -> Spell:

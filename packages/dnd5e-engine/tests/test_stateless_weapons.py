@@ -17,7 +17,7 @@ from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
 from dnd5e_engine.evaluation_state import InventoryState
-from dnd5e_engine.events import AttackRolled, DamageApplied
+from dnd5e_engine.events import AttackRolled, DamageApplied, RoundEnded, RoundStarted
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO
 from tests.test_stateless_attack import apply_delta, execute, pass_after_attack, request_and_live
@@ -159,7 +159,25 @@ def test_real_weapons_match_legacy_full_state_rng_events_and_budgets(
     assert result.status == "accepted", result.error
     attacked = apply_delta(request.state_snapshot, result)
     passed, events = pass_after_attack(request, result, attacked, loader)
-    assert events == tuple(live.event_log)
+    # The current explicit Pass closes the old round before starting the next.
+    # Legacy produced the same attack and handoff events but omitted that
+    # boundary marker; construct the full expected sequence at its position.
+    expected_events = list(live.event_log)
+    prior_round = request.state_snapshot.combat_state.round_number
+    next_round_starts = [
+        index
+        for index, event in enumerate(expected_events)
+        if isinstance(event, RoundStarted) and event.round_number == prior_round + 1
+    ]
+    assert len(next_round_starts) <= 1
+    if next_round_starts:
+        expected_events.insert(next_round_starts[0], RoundEnded(round_number=prior_round))
+        assert sum(isinstance(event, RoundEnded) for event in events) == 1
+        assert events[next_round_starts[0]] == RoundEnded(round_number=prior_round)
+        assert events[next_round_starts[0] + 1] == RoundStarted(round_number=prior_round + 1)
+    else:
+        assert not any(isinstance(event, RoundEnded) for event in events)
+    assert events == tuple(expected_events)
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
     expected = capture_combat_snapshot(
         live,

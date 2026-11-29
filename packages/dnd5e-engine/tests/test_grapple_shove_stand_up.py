@@ -211,7 +211,8 @@ def test_unarmed_save_uses_migrated_conditions_without_changing_events_or_rng(
     assert saves[0].natural == natural
     assert saves[0].modifier == (0 if auto_fail else 4)
     assert saves[0].advantage == ("disadvantage" if disadvantaged else "normal")
-    assert saves[0].sources == (["condition:target"] if disadvantaged else [])
+    assert saves[0].advantage_sources == []
+    assert saves[0].disadvantage_sources == (["target:Restrained"] if disadvantaged else [])
     assert live.rng.getstate() == expected_rng
 
 

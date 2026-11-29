@@ -463,7 +463,8 @@ def test_public_attack_visibility_uses_dynamic_environment(blindsight):
     )
     act(handle, HERO, intent_type="attack", weapon_id="shortbow", target_id="mon:foe")
     attack = events(live, AttackRolled)[-1]
-    assert attack.sources.count("unseen") == (1 if blindsight else 2)
+    assert attack.advantage_sources == ["unseen"]
+    assert attack.disadvantage_sources == ([] if blindsight else ["unseen"])
     assert attack.advantage == ("advantage" if blindsight else "normal")
 
 
@@ -500,7 +501,7 @@ def test_public_dodge_only_protects_when_dodger_sees_attacker_in_fog(blindsight)
     act(handle, HERO, intent_type="dodge")
     asyncio.run(orch.advance_monster_turn(handle))
     attack = events(live, AttackRolled)[-1]
-    assert ("dodge" in attack.sources) is blindsight
+    assert ("dodge" in attack.disadvantage_sources) is blindsight
 
 
 @pytest.mark.parametrize(
@@ -794,7 +795,7 @@ def test_daylight_sunlight_is_consumed_by_public_trait_checks_per_cell(inside):
     live.actor_zone[HERO] = "8,0" if inside else "21,0"
     orch._update_combatant(live, HERO, trait_mechanics=[MonsterTraitMechanic.SUNLIGHT_SENSITIVITY])
     act(handle, HERO, intent_type="check", check={"actor_id": HERO, "ability": "str"})
-    assert ("trait" in events(live, CheckRolled)[-1].sources) is inside
+    assert ("trait" in events(live, CheckRolled)[-1].disadvantage_sources) is inside
 
 
 def test_overlapping_fog_sources_keep_independent_concentration_ownership():

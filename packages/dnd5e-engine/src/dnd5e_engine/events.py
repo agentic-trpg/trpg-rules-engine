@@ -338,15 +338,7 @@ class AttackRolled(BaseModel):
     # sidecar is active on the attacker; with one, the difference is the d4.
     # A separate ``bonus_dice_total`` field is deferred.
     modifier: int | None = None
-    sources: list[AdvantageSource] = Field(default_factory=list)
-    # C16 BACKLOG — "Mutual unseen is reported twice" (2026-08-27): ``sources``
-    # is the UNION of advantage + disadvantage contributions, so a mutual-
-    # unseen swing (attacker can't see target AND target can't see attacker)
-    # reports ``"unseen"`` twice with no way to tell which direction is which.
-    # These two ADDITIVE fields carry the same tokens pre-split by direction
-    # (``AdvantageSources.advantage`` / ``.disadvantage`` from
-    # ``activities/d20.py``); ``sources`` keeps its existing union semantics
-    # unchanged for backward compatibility.
+    # Keep each direction even when the final mode is normal.
     advantage_sources: list[AdvantageSource] = Field(default_factory=list)
     disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
     # Exact World-owned Faerie Fire instances that supplied the generic effect
@@ -367,7 +359,6 @@ class AttackMissedPosition(BaseModel):
     advantage: AdvantageMode | None = None
     natural: int | None = None
     modifier: int | None = None
-    sources: list[AdvantageSource] = Field(default_factory=list)
     advantage_sources: list[AdvantageSource] = Field(default_factory=list)
     disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
     roll_detail: RollDetail | None = None
@@ -378,7 +369,7 @@ class AttackMissedPosition(BaseModel):
         values = (self.roll_total, self.advantage, self.natural, self.modifier)
         if self.roll_detail is None:
             if any(value is not None for value in values) or any(
-                (self.sources, self.advantage_sources, self.disadvantage_sources)
+                (self.advantage_sources, self.disadvantage_sources)
             ):
                 raise ValueError("a no-die position miss cannot carry roll evidence")
         elif (
@@ -471,7 +462,7 @@ class RollDetail(BaseModel):
 
 
 class SaveRolled(BaseModel):
-    """Carry saving throw outcome with flattened and directional roll causes."""
+    """Carry the saving throw outcome and directional roll causes."""
 
     type: Literal["save_rolled"] = "save_rolled"
     target_id: str
@@ -485,7 +476,6 @@ class SaveRolled(BaseModel):
     # F2 — optional D20 Test provenance; see ``AttackRolled``.
     natural: int | None = None
     modifier: int | None = None
-    sources: list[AdvantageSource] = Field(default_factory=list)
     advantage_sources: list[AdvantageSource] = Field(default_factory=list)
     disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
     roll_detail: RollDetail | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -507,7 +497,6 @@ class CheckRolled(BaseModel):
     # F2 — optional D20 Test provenance; see ``AttackRolled``.
     natural: int | None = None
     modifier: int | None = None
-    sources: list[AdvantageSource] = Field(default_factory=list)
     roll_detail: RollDetail | None = Field(default=None, exclude_if=lambda v: v is None)
     target_id: str | None = None
     context: CheckContext = "activity"
@@ -668,7 +657,8 @@ class ConcentrationCheck(BaseModel):
     # F2 — optional D20 Test provenance; see ``AttackRolled``.
     natural: int | None = None
     modifier: int | None = None
-    sources: list[AdvantageSource] = Field(default_factory=list)
+    advantage_sources: list[AdvantageSource] = Field(default_factory=list)
+    disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
 
 
 class ConcentrationDropped(BaseModel):
@@ -714,7 +704,6 @@ class DeathSaveRolled(BaseModel):
     dice_expression: Literal["1d20", "2d20kh1", "2d20kl1"] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
-    sources: list[AdvantageSource] | None = Field(default=None, exclude_if=lambda v: v is None)
     advantage_sources: list[AdvantageSource] | None = Field(
         default=None, exclude_if=lambda v: v is None
     )

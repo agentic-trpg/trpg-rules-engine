@@ -109,7 +109,21 @@ def test_first_turn_consumes_converted_effect_on_the_initial_serial(seconds):
     if seconds == 1:
         assert update.value is None
         assert hero.movement_remaining == hero.base_speed
-        assert [(e.target_id, e.effect_id, e.origin) for e in expires] == [clock.identity]
+        target_id, effect_id, origin, instance_id = clock.identity
+        assert expires == [
+            EffectExpired(
+                target_id=target_id,
+                effect_id=effect_id,
+                origin=origin,
+                effect_instance_id=instance_id,
+                reason="duration",
+            )
+        ]
+        assert not result.candidate_state.duration_clocks
+        assert all(
+            effect.effect_instance_id != instance_id
+            for effect in result.candidate_state.effect_states
+        )
         return
     assert update.value.remaining_rounds == 1
     assert update.value.last_consumed_turn_serial == 1

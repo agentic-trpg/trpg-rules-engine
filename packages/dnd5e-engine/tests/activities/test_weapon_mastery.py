@@ -375,7 +375,8 @@ def test_topple_save_carries_its_roll_breakdown() -> None:
     assert save.modifier == 0  # no per-target save sidecar in this context
     assert save.roll_total == 13
     assert save.advantage == "normal"
-    assert save.sources == []
+    assert save.advantage_sources == []
+    assert save.disadvantage_sources == []
 
 
 def test_topple_save_reports_target_side_advantage() -> None:
@@ -395,4 +396,5 @@ def test_topple_save_reports_target_side_advantage() -> None:
     save = next(e for e in events if isinstance(e, SaveRolled))
     assert save.natural == expected
     assert save.advantage == "advantage"
-    assert save.sources == ["condition:target"]
+    assert save.advantage_sources == ["condition:target"]
+    assert save.disadvantage_sources == []

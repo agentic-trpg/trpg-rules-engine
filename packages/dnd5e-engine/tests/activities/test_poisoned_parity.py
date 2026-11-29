@@ -50,46 +50,66 @@ def _mirror_roll(rng: random.Random, mode: str) -> int:
     ("conditions", "flag", "mode", "sources"),
     [
         ([], None, "normal", []),
-        (["poisoned"], None, "disadvantage", ["condition:attacker"]),
-        (["poisoned"], "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
-        (["poisoned"], "flags.disadvantage.attack", "disadvantage", ["flag", "condition:attacker"]),
-        (["poisoned", "restrained"], None, "disadvantage", ["condition:attacker"]),
-        (["POISONED", "poisoned"], None, "disadvantage", ["condition:attacker"]),
-        (["restrained"], None, "disadvantage", ["condition:attacker"]),
-        (["restrained"], "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
+        (["poisoned"], None, "disadvantage", ["attacker:Poisoned"]),
+        (["poisoned"], "flags.advantage.attack", "normal", ["attacker:Poisoned"]),
+        (["poisoned"], "flags.disadvantage.attack", "disadvantage", ["attacker:Poisoned"]),
+        (
+            ["poisoned", "restrained"],
+            None,
+            "disadvantage",
+            ["attacker:Poisoned", "attacker:Restrained"],
+        ),
+        (["POISONED", "poisoned"], None, "disadvantage", ["attacker:Poisoned"]),
+        (["restrained"], None, "disadvantage", ["attacker:Restrained"]),
+        (["restrained"], "flags.advantage.attack", "normal", ["attacker:Restrained"]),
         (
             ["restrained"],
             "flags.disadvantage.attack",
             "disadvantage",
-            ["flag", "condition:attacker"],
+            ["attacker:Restrained"],
         ),
-        (["restrained", "frightened"], None, "disadvantage", ["condition:attacker"]),
-        (["RESTRAINED", "restrained"], None, "disadvantage", ["condition:attacker"]),
-        (["blinded"], None, "disadvantage", ["condition:attacker"]),
-        (["blinded"], "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
-        (["blinded"], "flags.disadvantage.attack", "disadvantage", ["flag", "condition:attacker"]),
-        (["blinded", "frightened"], None, "disadvantage", ["condition:attacker"]),
-        (["blinded", "poisoned"], None, "disadvantage", ["condition:attacker"]),
-        (["blinded", "restrained"], None, "disadvantage", ["condition:attacker"]),
-        (["BLINDED", "blinded"], None, "disadvantage", ["condition:attacker"]),
-        (["prone"], None, "disadvantage", ["condition:attacker"]),
-        (["prone"], "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
-        (["prone"], "flags.disadvantage.attack", "disadvantage", ["flag", "condition:attacker"]),
-        (["prone", "frightened"], None, "disadvantage", ["condition:attacker"]),
-        (["prone", "poisoned"], None, "disadvantage", ["condition:attacker"]),
-        (["PRONE", "prone"], None, "disadvantage", ["condition:attacker"]),
-        (["unconscious"], None, "disadvantage", ["condition:attacker"]),
+        (
+            ["restrained", "frightened"],
+            None,
+            "disadvantage",
+            ["attacker:Restrained", "attacker:Frightened"],
+        ),
+        (["RESTRAINED", "restrained"], None, "disadvantage", ["attacker:Restrained"]),
+        (["blinded"], None, "disadvantage", ["attacker:Blinded"]),
+        (["blinded"], "flags.advantage.attack", "normal", ["attacker:Blinded"]),
+        (["blinded"], "flags.disadvantage.attack", "disadvantage", ["attacker:Blinded"]),
+        (
+            ["blinded", "frightened"],
+            None,
+            "disadvantage",
+            ["attacker:Blinded", "attacker:Frightened"],
+        ),
+        (["blinded", "poisoned"], None, "disadvantage", ["attacker:Blinded", "attacker:Poisoned"]),
+        (
+            ["blinded", "restrained"],
+            None,
+            "disadvantage",
+            ["attacker:Blinded", "attacker:Restrained"],
+        ),
+        (["BLINDED", "blinded"], None, "disadvantage", ["attacker:Blinded"]),
+        (["prone"], None, "disadvantage", ["attacker:Prone"]),
+        (["prone"], "flags.advantage.attack", "normal", ["attacker:Prone"]),
+        (["prone"], "flags.disadvantage.attack", "disadvantage", ["attacker:Prone"]),
+        (["prone", "frightened"], None, "disadvantage", ["attacker:Prone", "attacker:Frightened"]),
+        (["prone", "poisoned"], None, "disadvantage", ["attacker:Prone", "attacker:Poisoned"]),
+        (["PRONE", "prone"], None, "disadvantage", ["attacker:Prone"]),
+        (["unconscious"], None, "disadvantage", ["attacker:Prone"]),
         (
             ["poisoned", "restrained", "blinded", "prone"],
             None,
             "disadvantage",
-            ["condition:attacker"],
+            ["attacker:Poisoned", "attacker:Restrained", "attacker:Blinded", "attacker:Prone"],
         ),
         (
             ["poisoned", "restrained", "blinded", "prone"],
             "flags.advantage.attack",
             "normal",
-            ["flag", "condition:attacker"],
+            ["attacker:Poisoned", "attacker:Restrained", "attacker:Blinded", "attacker:Prone"],
         ),
     ],
 )
@@ -127,7 +147,12 @@ def test_attack_roll_and_rng_parity(
     assert rolled.natural == _mirror_roll(mirror, mode)
     assert rolled.roll_total == rolled.natural
     assert rolled.advantage == mode
-    assert rolled.sources == sources
+    assert rolled.advantage_sources == (
+        ["flag:AttackerAttack"] if flag == "flags.advantage.attack" else []
+    )
+    assert rolled.disadvantage_sources == (
+        (["flag:AttackerDisadvantage"] if flag == "flags.disadvantage.attack" else []) + sources
+    )
     assert rolled.is_hit is False
     assert rolled.is_crit is False
     assert rng.getstate() == mirror.getstate()
@@ -180,7 +205,12 @@ def test_target_conditions_preserve_sources_and_rng(
     assert rolled.natural == _mirror_roll(mirror, mode)
     assert rolled.roll_total == rolled.natural
     assert rolled.advantage == mode
-    assert rolled.sources == ([] if mode == "normal" else ["condition:target"])
+    assert rolled.advantage_sources == (
+        [f"target:{condition.title()}"] if mode == "advantage" else []
+    )
+    assert rolled.disadvantage_sources == (
+        [f"target:{condition.title()}"] if mode == "disadvantage" else []
+    )
     assert rng.getstate() == mirror.getstate()
 
 
@@ -276,7 +306,8 @@ def test_check_projection_roll_and_rng_parity(
     assert rolled.roll_total == rolled.natural + rolled.modifier
     assert rolled.succeeded == (rolled.roll_total >= 12)
     assert rolled.advantage == mode
-    assert rolled.sources == (["condition:attacker"] if mode == "disadvantage" else [])
+    assert rolled.advantage_sources == []
+    assert rolled.disadvantage_sources == (["condition:attacker"] if mode == "disadvantage" else [])
     assert rng.getstate() == mirror.getstate()
 
 
@@ -307,41 +338,56 @@ def test_existing_standalone_check_advantage_cancels_poisoned(kind: str) -> None
     ("statuses", "flag", "mode", "sources"),
     [
         ((), None, "normal", []),
-        (("poisoned",), None, "disadvantage", ["condition:attacker"]),
-        (("poisoned",), "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
-        (("poisoned", "restrained"), None, "disadvantage", ["condition:attacker"]),
-        (("restrained",), None, "disadvantage", ["condition:attacker"]),
-        (("restrained",), "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
+        (("poisoned",), None, "disadvantage", ["attacker:Poisoned"]),
+        (("poisoned",), "flags.advantage.attack", "normal", ["attacker:Poisoned"]),
+        (
+            ("poisoned", "restrained"),
+            None,
+            "disadvantage",
+            ["attacker:Poisoned", "attacker:Restrained"],
+        ),
+        (("restrained",), None, "disadvantage", ["attacker:Restrained"]),
+        (("restrained",), "flags.advantage.attack", "normal", ["attacker:Restrained"]),
         (
             ("restrained",),
             "flags.disadvantage.attack",
             "disadvantage",
-            ["flag", "condition:attacker"],
+            ["attacker:Restrained"],
         ),
-        (("blinded",), None, "disadvantage", ["condition:attacker"]),
-        (("blinded",), "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
-        (("blinded",), "flags.disadvantage.attack", "disadvantage", ["flag", "condition:attacker"]),
-        (("blinded", "frightened"), None, "disadvantage", ["condition:attacker"]),
-        (("blinded", "poisoned"), None, "disadvantage", ["condition:attacker"]),
-        (("blinded", "restrained"), None, "disadvantage", ["condition:attacker"]),
-        (("BLINDED", "blinded"), None, "disadvantage", ["condition:attacker"]),
-        (("prone",), None, "disadvantage", ["condition:attacker"]),
-        (("prone",), "flags.advantage.attack", "normal", ["flag", "condition:attacker"]),
-        (("prone",), "flags.disadvantage.attack", "disadvantage", ["flag", "condition:attacker"]),
-        (("prone", "frightened"), None, "disadvantage", ["condition:attacker"]),
-        (("prone", "poisoned"), None, "disadvantage", ["condition:attacker"]),
-        (("PRONE", "prone"), None, "disadvantage", ["condition:attacker"]),
+        (("blinded",), None, "disadvantage", ["attacker:Blinded"]),
+        (("blinded",), "flags.advantage.attack", "normal", ["attacker:Blinded"]),
+        (("blinded",), "flags.disadvantage.attack", "disadvantage", ["attacker:Blinded"]),
+        (
+            ("blinded", "frightened"),
+            None,
+            "disadvantage",
+            ["attacker:Blinded", "attacker:Frightened"],
+        ),
+        (("blinded", "poisoned"), None, "disadvantage", ["attacker:Blinded", "attacker:Poisoned"]),
+        (
+            ("blinded", "restrained"),
+            None,
+            "disadvantage",
+            ["attacker:Blinded", "attacker:Restrained"],
+        ),
+        (("BLINDED", "blinded"), None, "disadvantage", ["attacker:Blinded"]),
+        (("prone",), None, "disadvantage", ["attacker:Prone"]),
+        (("prone",), "flags.advantage.attack", "normal", ["attacker:Prone"]),
+        (("prone",), "flags.disadvantage.attack", "disadvantage", ["attacker:Prone"]),
+        (("prone", "frightened"), None, "disadvantage", ["attacker:Prone", "attacker:Frightened"]),
+        (("prone", "poisoned"), None, "disadvantage", ["attacker:Prone", "attacker:Poisoned"]),
+        (("PRONE", "prone"), None, "disadvantage", ["attacker:Prone"]),
         (
             ("poisoned", "restrained", "blinded", "prone"),
             None,
             "disadvantage",
-            ["condition:attacker"],
+            ["attacker:Poisoned", "attacker:Restrained", "attacker:Blinded", "attacker:Prone"],
         ),
         (
             ("poisoned", "restrained", "blinded", "prone"),
             "flags.advantage.attack",
             "normal",
-            ["flag", "condition:attacker"],
+            ["attacker:Poisoned", "attacker:Restrained", "attacker:Blinded", "attacker:Prone"],
         ),
     ],
 )
@@ -413,20 +459,20 @@ def test_player_intent_preserves_d20_bonus_damage_draw_order(
     assert attack.natural == _mirror_roll(mirror, mode)
     assert attack.roll_total == attack.natural + attack.modifier + mirror.randint(1, 4)
     assert attack.advantage == mode
-    assert attack.sources == sources
     assert attack.attacker_id == "char:hero"
     assert attack.target_id == "mon:foe"
     assert attack.is_hit is True
     assert attack.is_crit is False
     assert attack.is_opportunity_attack is False
-    assert attack.advantage_sources == (["flag"] if flag == "flags.advantage.attack" else [])
-    expected_conditions = {f"attacker:{name.title()}" for name in statuses}
-    assert set(attack.disadvantage_sources) == (
-        ({"flag"} if flag == "flags.disadvantage.attack" else set()) | expected_conditions
+    assert attack.advantage_sources == (
+        ["flag:AttackerAttack"] if flag == "flags.advantage.attack" else []
     )
-    assert len(attack.disadvantage_sources) == len(expected_conditions) + (
-        flag == "flags.disadvantage.attack"
-    )
+    expected_disadvantage = set(sources)
+    if flag == "flags.disadvantage.attack":
+        expected_disadvantage.add("flag:AttackerDisadvantage")
+        assert attack.disadvantage_sources[0] == "flag:AttackerDisadvantage"
+    assert set(attack.disadvantage_sources) == expected_disadvantage
+    assert len(attack.disadvantage_sources) == len(expected_disadvantage)
     assert damage.amount == mirror.randint(1, 4)
     assert damage.target_id == "mon:foe"
     assert damage.damage_type == "piercing"

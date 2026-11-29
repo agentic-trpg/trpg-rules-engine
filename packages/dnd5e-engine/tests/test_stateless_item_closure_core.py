@@ -8,8 +8,9 @@ import pytest
 
 from dnd5e_engine import evaluation_closure, evaluation_items
 from dnd5e_engine import orchestrator as orch
-from dnd5e_engine.evaluation_delta import InventoryConsume
+from dnd5e_engine.evaluation_delta import CombatClose, InventoryConsume, TurnUpdate
 from dnd5e_engine.evaluation_rng import RNGState
+from dnd5e_engine.events import RoundEnded, TurnEnded, TurnPhase
 from tests.evaluation_support import HERO, synthetic_loader
 from tests.test_stateless_attack import execute, request_and_live
 from tests.test_stateless_attack_core import forbidden, prohibit_legacy
@@ -90,7 +91,14 @@ def test_real_closure_success_without_legacy_matches_history_xp_events_rng(monke
         assert result.rng_transition.next_state == request.rng_context.state
         assert not result.rng_transition.state_changed
     legacy = asyncio.run(orch.end_combat(handle))
-    closure = result.state_delta.operations[0]
+    state = request.state_snapshot.combat_state
+    if defeat:
+        (closure,) = result.state_delta.operations
+    else:
+        turn, closure = result.state_delta.operations
+        assert isinstance(turn, TurnUpdate)
+        assert turn.value.last_ended_turn == (state.round_number, HERO)
+    assert isinstance(closure, CombatClose)
     assert closure.reason == legacy.outcome.ended_reason
     assert closure.xp_increments == legacy.outcome.xp_awarded
     assert closure.xp_increments == ({} if defeat else {HERO: 50})
@@ -100,7 +108,19 @@ def test_real_closure_success_without_legacy_matches_history_xp_events_rng(monke
     assert closure.historical.residual_hp == legacy.outcome.residual_hp
     assert closure.historical.residual_temp_hp == legacy.outcome.residual_temp_hp
     assert closure.historical.expended_resources == legacy.outcome.expended_resources
-    assert result.proposed_events == tuple(legacy.events)
+    prefix = (
+        ()
+        if defeat
+        else (
+            TurnPhase(actor_id=HERO, phase="turn_end", round_number=state.round_number),
+            TurnEnded(actor_id=HERO),
+        )
+    )
+    assert result.proposed_events == (
+        *prefix,
+        RoundEnded(round_number=state.round_number),
+        *legacy.events,
+    )
     assert request == before
 
 

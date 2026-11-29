@@ -309,7 +309,7 @@ def test_end_of_turn_repeat_save_honours_auto_fail_and_restrained_disadvantage()
     )
     dex = [e for e in events_of(live2, SaveRolled) if e.target_id == "char:hero"][-1]
     assert dex.advantage == "disadvantage"
-    assert "condition:target" in dex.sources
+    assert "target:Restrained" in dex.disadvantage_sources
 
     start3 = _start(
         "c12-repeat-save-str",

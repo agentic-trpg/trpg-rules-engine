@@ -16,16 +16,18 @@ from dnd5e_engine import orchestrator as orch
 from dnd5e_engine.activities.apply import _apply_modifiers
 from dnd5e_engine.effect_lifecycle import EffectLifecycleApplication
 from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest
-from dnd5e_engine.evaluation_effects import EffectDurationState, effect_state
+from dnd5e_engine.evaluation_effects import EffectDurationState, EffectState, effect_state
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
 from dnd5e_engine.evaluation_state import InventoryState
+from dnd5e_engine.events import TurnEnded, TurnPhase, TurnStarted
 from dnd5e_engine.specs import GridScene
 from dnd5e_engine.types.effects import ActiveEffect, ActiveEffectChange, ActiveEffectDuration
 from tests.evaluation_support import FOE, HERO
 from tests.test_npc_availability import NPC_TEMPLATE, npc_case
 from tests.test_stateless_attack import apply_delta, execute, pass_after_attack, request_and_live
+from tests.turn_event_oracle import assert_legacy_mechanics, with_round_ends
 
 
 def recapture(request, live):
@@ -116,8 +118,55 @@ def test_one_damage_instance_decides_massive_damage_after_all_types(hp, temp, de
     assert passed.rng_transition.next_state == RNGState.capture(expected)
     assert request == before
     asyncio.run(orch.submit_player_intent(handle, FOE, request.payload))
-    assert tuple(live.event_log) == events
-    assert recapture(request, live).state_snapshot == final
+    legacy = recapture(request, live).state_snapshot
+    if dead:
+        assert tuple(e.type for e in live.event_log[-4:]) == (
+            "round_started",
+            "turn_phase",
+            "turn_started",
+            "turn_phase",
+        )
+        assert events == tuple(live.event_log[:-4])
+        assert final.combat_state.round_number == 1
+        assert final.combat_state.turn_serial == attacked.combat_state.turn_serial
+        assert not any(e.type == "round_started" for e in passed.proposed_events)
+        ignored_combat = ("round_number", "turn_serial")
+        attacker = next(a for a in final.character_states if a.entity_id == FOE)
+        assert (attacker.attacks_remaining, attacker.action_available) == (0, False)
+        assert (attacker.attack_action_engaged, attacker.attack_action_attacks_made) == (True, 1)
+        assert (attacker.attack_rolls_made_this_turn, attacker.action_taken_this_turn) == (1, True)
+    else:
+        assert events == (
+            *with_round_ends(live.event_log),
+            TurnPhase(actor_id=HERO, phase="turn_end", round_number=2),
+            TurnEnded(actor_id=HERO),
+            TurnStarted(actor_id=FOE),
+            TurnPhase(actor_id=FOE, phase="turn_start", round_number=2),
+        )
+        assert final.combat_state.round_number == 2
+        assert final.combat_state.current_turn_index == 1
+        assert final.combat_state.last_ended_turn == (2, HERO)
+        assert final.combat_state.turn_serial == 4
+        attacker = next(a for a in final.character_states if a.entity_id == FOE)
+        assert (attacker.attacks_remaining, attacker.action_available) == (1, True)
+        assert (attacker.attack_action_engaged, attacker.attack_action_attacks_made) == (False, 0)
+        assert (attacker.attack_rolls_made_this_turn, attacker.action_taken_this_turn) == (0, False)
+        ignored_combat = ("turn_serial", "current_turn_index", "last_ended_turn")
+    assert_legacy_mechanics(
+        final,
+        legacy,
+        combat_fields=ignored_combat,
+        actor_fields={
+            FOE: (
+                "attacks_remaining",
+                "action_available",
+                "attack_action_engaged",
+                "attack_action_attacks_made",
+                "attack_rolls_made_this_turn",
+                "action_taken_this_turn",
+            )
+        },
+    )
     assert RNGState.capture(live.rng) == passed.rng_transition.next_state
 
 
@@ -204,6 +253,8 @@ def test_entire_effect_state_family_requires_explicit_fields_and_roundtrips():
             if isinstance(model, EffectDurationState)
             else set()
         )
+        if isinstance(model, EffectState):
+            omitted.add("effect_instance_id")
         assert set(raw) == set(type(model).model_fields) - omitted
         if omitted:
             assert all(getattr(model, field) is None for field in omitted)
@@ -220,6 +271,19 @@ def test_entire_effect_state_family_requires_explicit_fields_and_roundtrips():
                 adapter.validate_json(json.dumps(missing))
         with pytest.raises(ValidationError):
             adapter.validate_json(json.dumps(raw | {"unknown": True}))
+
+    identified = state.model_copy(update={"effect_instance_id": "fixture-effect-instance"})
+    identified_request = request.model_copy(
+        update={"state_snapshot": snapshot.model_copy(update={"effect_states": (identified,)})}
+    )
+    raw_request = json.loads(identified_request.model_dump_json())
+    assert raw_request["state_snapshot"]["effect_states"][0]["effect_instance_id"] == (
+        "fixture-effect-instance"
+    )
+    assert RuleEvaluationRequest.model_validate_json(json.dumps(raw_request)) == identified_request
+    raw_request["state_snapshot"]["effect_states"][0]["effect_instance_id"] = ""
+    with pytest.raises(ValidationError, match="effect_instance_id"):
+        RuleEvaluationRequest.model_validate_json(json.dumps(raw_request))
 
     duration = state.duration.model_dump(mode="json")
     for field in ("until_long_rest", "overlay_fixed"):

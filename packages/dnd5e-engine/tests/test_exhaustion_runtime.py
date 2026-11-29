@@ -209,7 +209,8 @@ def test_attack_penalty_changes_only_modifier_and_total_with_exact_d20_parity(
     assert tired.roll_total == plain.roll_total - multiplier * level
     assert tired.natural == plain.natural
     assert tired.advantage == plain.advantage
-    assert tired.sources == plain.sources
+    assert tired.advantage_sources == plain.advantage_sources
+    assert tired.disadvantage_sources == plain.disadvantage_sources
     assert tired.advantage_sources == plain.advantage_sources
     assert tired.disadvantage_sources == plain.disadvantage_sources
 
@@ -289,7 +290,8 @@ def test_save_penalty_flows_through_hydration_and_shared_primitive_without_extra
     assert tired.roll_total == plain.roll_total - multiplier * level
     assert tired.natural == plain.natural
     assert tired.advantage == plain.advantage
-    assert tired.sources == plain.sources
+    assert tired.advantage_sources == plain.advantage_sources
+    assert tired.disadvantage_sources == plain.disadvantage_sources
 
 
 @pytest.mark.parametrize("level", [0, 1, 3])
@@ -305,7 +307,8 @@ def test_auto_fail_save_with_exhaustion_still_draws_no_d20_or_bonus_dice(level: 
     assert isinstance(rolled, SaveRolled)
     assert (rolled.roll_total, rolled.natural, rolled.modifier) == (0, None, 0)
     assert not rolled.succeeded
-    assert rolled.sources == []
+    assert rolled.advantage_sources == []
+    assert rolled.disadvantage_sources == []
     assert ctx.rng.getstate() == before
 
 
@@ -326,7 +329,8 @@ def test_ability_and_skill_checks_receive_flat_penalty_without_2014_disadvantage
         assert isinstance(events[0], CheckRolled)
         rolled = events[0]
         assert rolled.advantage == "normal"
-        assert rolled.sources == []
+        assert rolled.advantage_sources == []
+        assert rolled.disadvantage_sources == []
         assert ctx.rng.getstate() == _mirror("normal").getstate()
         resolved.append(rolled)
     plain, tired = resolved

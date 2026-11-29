@@ -86,7 +86,7 @@ def test_condition_save_scope_preserves_events_and_exact_rng_state(
     auto_fail = condition != "restrained" and ability in {"str", "dex"}
     disadvantaged = condition == "restrained" and ability == "dex"
     if auto_fail:
-        natural, modifier, total, succeeded, mode, sources = None, 0, 0, False, "normal", []
+        natural, modifier, total, succeeded, mode = None, 0, 0, False, "normal"
     else:
         natural = reference.randint(1, 20)
         if disadvantaged:
@@ -95,7 +95,6 @@ def test_condition_save_scope_preserves_events_and_exact_rng_state(
         total = natural + modifier
         succeeded = total >= 12
         mode = "disadvantage" if disadvantaged else "normal"
-        sources = ["condition:target"] if disadvantaged else []
 
     resolve_save(_save(ability), ctx)
 
@@ -109,7 +108,6 @@ def test_condition_save_scope_preserves_events_and_exact_rng_state(
             advantage=mode,
             natural=natural,
             modifier=modifier,
-            sources=sources,
             disadvantage_sources=["target:Restrained"] if disadvantaged else [],
         )
     ]
@@ -123,10 +121,10 @@ def test_restrained_save_advantage_cancels_only_the_scoped_disadvantage(ability:
     reference = random.Random(7)
     natural = reference.randint(1, 20)
     if ability == "dex":
-        mode, sources = "normal", ["trait", "condition:target"]
+        mode = "normal"
     else:
         natural = max(natural, reference.randint(1, 20))
-        mode, sources = "advantage", ["trait"]
+        mode = "advantage"
 
     resolve_save(_save(ability), ctx)
 
@@ -140,7 +138,6 @@ def test_restrained_save_advantage_cancels_only_the_scoped_disadvantage(ability:
             advantage=mode,
             natural=natural,
             modifier=3,
-            sources=sources,
             advantage_sources=["trait:MagicResistance"],
             disadvantage_sources=["target:Restrained"] if ability == "dex" else [],
         )
@@ -182,7 +179,6 @@ def test_removing_save_opt_in_reaches_the_resolver_without_legacy_fallback(
             advantage="normal",
             natural=natural,
             modifier=3,
-            sources=[],
         )
     ]
     assert ctx.rng.getstate() == reference.getstate()

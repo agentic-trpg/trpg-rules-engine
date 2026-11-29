@@ -28,6 +28,7 @@ from dnd5e_engine.specs import EncounterMemberSpec, GridScene, PartyMemberSpec, 
 from tests.test_stateless_attack import execute, pass_after_attack
 from tests.test_stateless_item_closure_core import forbidden, isolate
 from tests.test_stateless_opportunity import apply_opportunity
+from tests.turn_event_oracle import with_round_ends
 
 MOVER, OGRE = "actor:r29-mover", "npc:r29-ogre"
 GRID = GridScene(width=12, height=4)
@@ -207,7 +208,7 @@ def parity(request, handle, live, loader, result):
         }
     )
     assert after == expected
-    assert events == tuple(live.event_log[offset:])
+    assert events == with_round_ends(live.event_log[offset:])
     assert rng == RNGState.capture(live.rng)
     assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
     return after

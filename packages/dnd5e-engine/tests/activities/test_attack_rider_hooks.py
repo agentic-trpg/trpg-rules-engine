@@ -245,7 +245,9 @@ def test_cancelled_advantage_uses_the_final_mode_for_sneak_attack(ally_adjacent:
     [attack] = [event for event in events if isinstance(event, AttackRolled)]
     assert plan.advantage_mode == attack.advantage == "normal"
     assert plan.advantage_sources == ("effect",)
-    assert plan.disadvantage_sources == ("trait",)
+    assert plan.disadvantage_sources == ("trait:Sap",)
+    assert attack.advantage_sources == ["effect"]
+    assert attack.disadvantage_sources == ["trait:Sap"]
     assert plan.sneak_will_fire is ally_adjacent
 
 

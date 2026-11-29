@@ -515,14 +515,11 @@ def test_six_abilities_pc_npc_shared_resolver_parity(monkeypatch, ability, npc, 
     assert event.modifier == modifier
     assert event.roll_total == natural + modifier
     assert event.succeeded == (natural + modifier >= 15)
-    assert event.sources == (["flag"] * (int(adv) + int(dis)))
     assert event.advantage_sources == (["flag"] if adv else [])
     assert event.disadvantage_sources == (["flag"] if dis else [])
     assert event.model_dump(
-        exclude={"sources", "roll_detail", "advantage_sources", "disadvantage_sources"}
-    ) == old.model_dump(
-        exclude={"sources", "roll_detail", "advantage_sources", "disadvantage_sources"}
-    )
+        exclude={"roll_detail", "advantage_sources", "disadvantage_sources"}
+    ) == old.model_dump(exclude={"roll_detail", "advantage_sources", "disadvantage_sources"})
     assert event.roll_detail.status == "rolled"
     assert event.roll_detail.d20.faces == (
         [13, 14] if mode in {"advantage", "disadvantage"} else [13]
@@ -726,7 +723,8 @@ def test_restrained_disadvantage_and_flag_cancel_preserve_provenance():
     (event,) = result.proposed_events
     assert event.advantage == "normal"
     assert event.natural == 13
-    assert set(event.sources) == {"condition:target", "flag"}
+    assert event.advantage_sources == ["flag"]
+    assert event.disadvantage_sources == ["target:Restrained"]
     old, state = legacy_save(request, live)
     assert event.roll_total == old.roll_total
     assert result.rng_transition.next_state == state
@@ -784,7 +782,8 @@ def test_reviewed_magic_resistance_uses_the_actual_save_kind(magical):
     faces = [expected_rng.randint(1, 20) for _ in range(2 if magical else 1)]
     assert event.roll_detail.d20.faces == faces
     assert event.advantage == ("advantage" if magical else "normal")
-    assert event.sources == (["trait"] if magical else [])
+    assert event.advantage_sources == (["trait:MagicResistance"] if magical else [])
+    assert event.disadvantage_sources == []
     assert event.natural == max(faces)
     assert result.rng_transition.next_state == RNGState.capture(expected_rng)
 

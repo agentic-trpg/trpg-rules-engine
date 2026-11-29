@@ -11,6 +11,7 @@ from dnd5e_engine import evaluation_attack, evaluation_context, evaluation_snaps
 from dnd5e_engine import orchestrator as orch
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
 from dnd5e_engine.evaluation_rng import RNGContext, RNGState
+from dnd5e_engine.events import TurnEnded, TurnPhase, TurnStarted
 from dnd5e_engine.intents import IntentRejectedError
 from dnd5e_engine.outcome import DeathRecord
 from tests.evaluation_support import FOE, HERO, synthetic_loader
@@ -18,6 +19,7 @@ from tests.test_evaluation_review_findings import recapture
 from tests.test_npc_availability import npc_case
 from tests.test_stateless_attack import apply_delta, execute, pass_after_attack, request_and_live
 from tests.test_stateless_stabilization import OTHER, multi_enemy_case
+from tests.turn_event_oracle import assert_legacy_mechanics, with_round_ends
 
 
 def forbidden(*args, **kwargs):
@@ -152,10 +154,44 @@ def test_attack_zero_hp_death_save_boundary_matches_independent_legacy_entry(
     )
     passed, events = pass_after_attack(request, result, attacked, loader)
     asyncio.run(orch.submit_player_intent(handle, FOE, request.payload))
-    assert events == tuple(live.event_log)
+    expected_events = with_round_ends(live.event_log)
+    if expected != "crit_success":
+        expected_events += (
+            TurnPhase(actor_id=HERO, phase="turn_end", round_number=2),
+            TurnEnded(actor_id=HERO),
+            TurnStarted(actor_id=FOE),
+            TurnPhase(actor_id=FOE, phase="turn_start", round_number=2),
+        )
+    assert events == expected_events
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
     final = apply_delta(attacked, passed)
-    assert final == recapture(request, live).state_snapshot
+    legacy = recapture(request, live).state_snapshot
+    if expected == "crit_success":
+        assert final == legacy
+    else:
+        assert final.combat_state.round_number == 2
+        assert final.combat_state.turn_serial == 4
+        assert final.combat_state.current_turn_index == 1
+        assert final.combat_state.last_ended_turn == (2, HERO)
+        resumed = next(a for a in final.character_states if a.entity_id == FOE)
+        assert (resumed.attacks_remaining, resumed.action_available) == (1, True)
+        assert (resumed.attack_action_engaged, resumed.attack_action_attacks_made) == (False, 0)
+        assert (resumed.attack_rolls_made_this_turn, resumed.action_taken_this_turn) == (0, False)
+        assert_legacy_mechanics(
+            final,
+            legacy,
+            combat_fields=("turn_serial", "current_turn_index", "last_ended_turn"),
+            actor_fields={
+                FOE: (
+                    "attacks_remaining",
+                    "action_available",
+                    "attack_action_engaged",
+                    "attack_action_attacks_made",
+                    "attack_rolls_made_this_turn",
+                    "action_taken_this_turn",
+                )
+            },
+        )
     saves = [e for e in passed.proposed_events if e.type == "death_save_rolled"]
     assert len(saves) == 1
     assert saves[0].outcome == expected
@@ -197,8 +233,8 @@ def test_multi_enemy_successive_commits_match_legacy_events_state_and_rng(monkey
         after = apply_delta(attacked, passed)
         assert after == recapture(request, live).state_snapshot
         audit.extend(events)
-        assert tuple(audit) == tuple(live.event_log)
-        assert events == tuple(live.event_log[offset:])
+        assert tuple(audit) == with_round_ends(live.event_log)
+        assert events == with_round_ends(live.event_log[offset:])
         assert passed.rng_transition.next_state == RNGState.capture(live.rng)
         assert request == before
         assert FOE in after.combat_state.dead_ids
@@ -234,7 +270,7 @@ def test_dodge_uses_speed_not_unspent_movement_and_matches_legacy(npc, speed, do
     attacked = apply_delta(request.state_snapshot, result)
     passed, events = pass_after_attack(request, result, attacked, loader)
     asyncio.run(orch.submit_player_intent(handle, actor_id, request.payload))
-    assert events == tuple(live.event_log)
+    assert events == with_round_ends(live.event_log)
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
     assert apply_delta(attacked, passed) == recapture(request, live).state_snapshot
 

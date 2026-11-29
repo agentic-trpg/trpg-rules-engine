@@ -124,7 +124,7 @@ def test_light_crossbow_at_200ft_rolls_disadvantage_with_range_long_source():
     rolled = events_of(live, AttackRolled)
     assert rolled, "expected a legal (disadvantaged) attack roll at 200 ft"
     assert rolled[0].advantage == "disadvantage"
-    assert "range:long" in rolled[0].sources
+    assert "range:long" in rolled[0].disadvantage_sources
 
 
 def test_light_crossbow_at_500ft_is_rejected_out_of_range():
@@ -159,7 +159,7 @@ def test_dagger_at_40ft_rolls_disadvantage():
     rolled = events_of(live, AttackRolled)
     assert rolled, "expected a legal (disadvantaged) thrown attack at 40 ft"
     assert rolled[0].advantage == "disadvantage"
-    assert "range:long" in rolled[0].sources
+    assert "range:long" in rolled[0].disadvantage_sources
 
 
 def test_dagger_at_100ft_is_rejected_out_of_range():
@@ -273,7 +273,7 @@ def test_longbow_disadvantaged_by_a_living_adjacent_hostile_not_the_target():
     )
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:far")
     assert rolled.advantage == "disadvantage"
-    assert "ranged_in_melee" in rolled.sources
+    assert "ranged_in_melee" in rolled.disadvantage_sources
 
 
 # (b) No adjacent hostile → normal.
@@ -284,7 +284,7 @@ def test_longbow_normal_with_no_adjacent_hostile():
     live = _weapon_attack("longbow", "c15-t3-no-adjacent", encounter=[far], target_id="mon:far")
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:far")
     assert rolled.advantage == "normal"
-    assert "ranged_in_melee" not in rolled.sources
+    assert "ranged_in_melee" not in rolled.disadvantage_sources
 
 
 # (c) Adjacent hostile Incapacitated (Stunned) → the SRD conjunct excludes it.
@@ -309,7 +309,7 @@ def test_longbow_normal_when_adjacent_hostile_is_stunned():
     )
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:far")
     assert rolled.advantage == "normal"
-    assert "ranged_in_melee" not in rolled.sources
+    assert "ranged_in_melee" not in rolled.disadvantage_sources
 
 
 # (d) Adjacent hostile that cannot see the attacker — direct unit test of the
@@ -367,7 +367,7 @@ def test_melee_attack_is_unaffected_by_an_adjacent_hostile():
     )
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:near")
     assert rolled.advantage == "normal"
-    assert "ranged_in_melee" not in rolled.sources
+    assert "ranged_in_melee" not in rolled.disadvantage_sources
 
 
 # (f) Heavy — melee (STR-gated) and ranged (DEX-gated).
@@ -384,7 +384,6 @@ def test_heavy_melee_weapon_disadvantaged_below_str_13():
     )
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:near")
     assert rolled.advantage == "disadvantage"
-    assert "trait" in rolled.sources
     assert rolled.disadvantage_sources == ["weapon:Heavy"]
 
 
@@ -399,7 +398,6 @@ def test_heavy_melee_weapon_normal_at_str_13():
     )
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:near")
     assert rolled.advantage == "normal"
-    assert "trait" not in rolled.sources
     assert rolled.disadvantage_sources == []
 
 
@@ -414,7 +412,6 @@ def test_heavy_ranged_weapon_disadvantaged_below_dex_13():
     )
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:far")
     assert rolled.advantage == "disadvantage"
-    assert "trait" in rolled.sources
     assert rolled.disadvantage_sources == ["weapon:Heavy"]
 
 
@@ -429,5 +426,4 @@ def test_heavy_ranged_weapon_normal_at_dex_13():
     )
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "mon:far")
     assert rolled.advantage == "normal"
-    assert "trait" not in rolled.sources
     assert rolled.disadvantage_sources == []

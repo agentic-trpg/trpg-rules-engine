@@ -12,7 +12,6 @@ from dnd5e_srd_data.schema.condition import ConditionEffectKind
 from dnd5e_engine import PlayerIntent
 from dnd5e_engine.activities import attack as attack_rules
 from dnd5e_engine.activities.context import ActivityResolutionContext
-from dnd5e_engine.activities.d20 import AdvantageSources, legacy_sources
 from dnd5e_engine.activities.resolver import resolve_activity
 from dnd5e_engine.events import AttackRolled, DamageApplied
 from dnd5e_engine.orchestrator import (
@@ -100,7 +99,7 @@ class _RecordingRandom(random.Random):
 
 _SCENARIOS = [
     pytest.param([], [], {}, [], [], id="baseline"),
-    pytest.param(["invisible"], [], {}, ["condition:attacker"], [], id="invisible-attacker"),
+    pytest.param(["invisible"], [], {}, ["attacker:Invisible"], [], id="invisible-attacker"),
     pytest.param(
         ["invisible"],
         [],
@@ -109,7 +108,7 @@ _SCENARIOS = [
         [],
         id="attacker-pierced",
     ),
-    pytest.param([], ["invisible"], {}, [], ["condition:target"], id="invisible-target"),
+    pytest.param([], ["invisible"], {}, [], ["target:Invisible"], id="invisible-target"),
     pytest.param(
         [],
         ["invisible"],
@@ -122,8 +121,8 @@ _SCENARIOS = [
         ["invisible"],
         ["invisible"],
         {},
-        ["condition:attacker"],
-        ["condition:target"],
+        ["attacker:Invisible"],
+        ["target:Invisible"],
         id="both-invisible-cancel",
     ),
     pytest.param(
@@ -131,14 +130,14 @@ _SCENARIOS = [
         ["invisible"],
         {"attacker_invisibility_pierced_by": {"mon:0123456789ab": True}},
         [],
-        ["condition:target"],
+        ["target:Invisible"],
         id="only-attacker-pierced",
     ),
     pytest.param(
         ["invisible"],
         ["invisible"],
         {"target_invisibility_pierced": {"mon:0123456789ab": True}},
-        ["condition:attacker"],
+        ["attacker:Invisible"],
         [],
         id="only-target-pierced",
     ),
@@ -153,13 +152,13 @@ _SCENARIOS = [
         [],
         id="both-pierced",
     ),
-    pytest.param(["frightened"], [], {}, [], ["condition:attacker"], id="fear-default"),
+    pytest.param(["frightened"], [], {}, [], ["attacker:Frightened"], id="fear-default"),
     pytest.param(
         ["frightened"],
         [],
         {"attacker_fear_source_in_sight": True},
         [],
-        ["condition:attacker"],
+        ["attacker:Frightened"],
         id="fear-visible",
     ),
     pytest.param(
@@ -174,31 +173,31 @@ _SCENARIOS = [
         [],
         {"attacker_grappler_id": "mon:abcdefabcdef"},
         [],
-        ["condition:attacker"],
+        ["attacker:Grappled"],
         id="other-target",
     ),
     pytest.param(
         ["invisible", "frightened"],
         [],
         {},
-        ["condition:attacker"],
-        ["condition:attacker"],
+        ["attacker:Invisible"],
+        ["attacker:Frightened"],
         id="invisible-fear-cancel",
     ),
     pytest.param(
         ["invisible", "grappled"],
         [],
         {"attacker_grappler_id": "mon:abcdefabcdef"},
-        ["condition:attacker"],
-        ["condition:attacker"],
+        ["attacker:Invisible"],
+        ["attacker:Grappled"],
         id="invisible-grapple-cancel",
     ),
     pytest.param(
         ["Invisible", "INVISIBLE", "Grappled", "grappled", "FRIGHTENED"],
         ["Invisible", "invisible"],
         {"attacker_grappler_id": "mon:abcdefabcdef"},
-        ["condition:attacker"],
-        ["condition:attacker", "condition:target"],
+        ["attacker:Invisible"],
+        ["attacker:Grappled", "attacker:Frightened", "target:Invisible"],
         id="duplicates",
     ),
     pytest.param(
@@ -208,8 +207,8 @@ _SCENARIOS = [
             "attacker_unseen_by": {"mon:0123456789ab": True},
             "target_unseen": {"mon:0123456789ab": True},
         },
-        ["condition:attacker", "unseen"],
-        ["condition:target", "unseen"],
+        ["attacker:Invisible", "unseen"],
+        ["target:Invisible", "unseen"],
         id="geometry-independent",
     ),
 ]
@@ -286,12 +285,8 @@ def test_attack_event_damage_and_rng_match_pre_migration(
         natural = max(first, second) if mode == "advantage" else min(first, second)
     assert attack.natural == natural
     assert attack.advantage == mode
-    assert list(legacy_sources(AdvantageSources(tuple(attack.advantage_sources)))) == adv
-    assert (
-        list(legacy_sources(AdvantageSources(disadvantage=tuple(attack.disadvantage_sources))))
-        == dis
-    )
-    assert attack.sources == adv + dis
+    assert attack.advantage_sources == adv
+    assert attack.disadvantage_sources == dis
     assert attack.roll_total == natural + attack.modifier + mirror.randint(1, 4)
     assert sum(a == 1 and b == 20 for a, b, value in rng.draws) == (1 if mode == "normal" else 2)
     monkeypatch.setattr(attack_rules, "condition_attack_source_modes", _legacy_source_modes)
@@ -423,7 +418,6 @@ def test_player_intent_cleave_uses_candidate_visibility_and_exact_rng():
     assert chain.target_id == "mon:candidate"
     assert chain.natural == min(first, second)
     assert chain.advantage == "disadvantage"
-    assert chain.sources == ["condition:target"]
     assert chain.advantage_sources == []
     assert chain.disadvantage_sources == ["target:Invisible"]
     assert chain.roll_total == chain.natural + chain.modifier
@@ -452,7 +446,9 @@ def test_opportunity_attack_context_matches_pre_migration(reactor_kind, conditio
     rolled = next(e for e in events if isinstance(e, AttackRolled))
     assert rolled.is_opportunity_attack
     assert rolled.advantage == ("advantage" if condition == "invisible" else "disadvantage")
-    assert rolled.sources == ["condition:attacker"]
+    reason = [f"attacker:{condition.title()}"]
+    assert rolled.advantage_sources == (reason if condition == "invisible" else [])
+    assert rolled.disadvantage_sources == ([] if condition == "invisible" else reason)
     assert sum(a == 1 and b == 20 for a, b, value in rng.draws) == 2
     monkeypatch.setattr(attack_rules, "condition_attack_source_modes", _legacy_source_modes)
     legacy_events, legacy_rng = run()

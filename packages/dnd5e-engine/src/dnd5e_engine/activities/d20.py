@@ -51,8 +51,7 @@ class D20Result:
     reads), and two same-named fields meaning different things is a footgun.
     ``faces`` records both draws in order for advantage/disadvantage; ties
     retain the first face. A forced natural records its supplied face although
-    it consumes no RNG. Directional source lists retain exact causes; the
-    flattened ``sources`` tuple keeps historical event labels.
+    it consumes no RNG. The two source lists retain applicable causes by direction.
     """
 
     first: int
@@ -60,7 +59,6 @@ class D20Result:
     modifier: int
     total: int
     mode: AdvantageMode
-    sources: tuple[AdvantageSource, ...]
     faces: tuple[int, ...] = ()
     kept_index: int = 0
     forced: bool = False
@@ -313,55 +311,6 @@ def _convolve_die(distribution: Counter[int], group: ExtraDieGroup) -> Counter[i
     return result
 
 
-def legacy_sources(sources: AdvantageSources) -> tuple[AdvantageSource, ...]:
-    """Keep flattened event tokens stable while directional evidence names each rule."""
-
-    def collapse(values: tuple[AdvantageSource, ...]) -> tuple[AdvantageSource, ...]:
-        """Fold condition and Heavy detail without dropping unrelated repeats."""
-        result: list[AdvantageSource] = []
-        seen_condition_sides: set[AdvantageSource] = set()
-        for value in values:
-            if value.startswith("attacker:") or value.startswith("target:"):
-                coarse: AdvantageSource = (
-                    "condition:attacker" if value.startswith("attacker:") else "condition:target"
-                )
-                if coarse in seen_condition_sides:
-                    continue
-                seen_condition_sides.add(coarse)
-                result.append(coarse)
-            else:
-                if value in ("condition:attacker", "condition:target"):
-                    seen_condition_sides.add(value)
-                if value == "weapon:Heavy":
-                    # Heavy and another trait shared one attack token before
-                    # directional evidence distinguished the weapon property.
-                    if "trait" not in values:
-                        result.append("trait")
-                elif value in (
-                    "flag:AttackerAttack",
-                    "flag:AttackerStrengthAttack",
-                    "flag:TargetAttackAgainst",
-                    "flag:AttackerDisadvantage",
-                ):
-                    if "flag" not in result:
-                        result.append("flag")
-                else:
-                    if value in (
-                        "trait:MagicResistance",
-                        "trait:Vex",
-                        "trait:Sap",
-                        "trait:PackTactics",
-                        "trait:SunlightSensitivity",
-                    ):
-                        if "trait" not in result:
-                            result.append("trait")
-                    else:
-                        result.append(value)
-        return tuple(result)
-
-    return collapse(sources.advantage) + collapse(sources.disadvantage)
-
-
 def resolve_mode(s: AdvantageSources) -> AdvantageMode:
     """SRD 5.2 "Advantage and Disadvantage": any advantage + any
     disadvantage cancel to normal, regardless of how many of each apply."""
@@ -389,7 +338,6 @@ def roll_d20_test(
     pin the natural roll (e.g. deterministic crit/fumble scaffolding).
     """
     mode = resolve_mode(sources)
-    applied = legacy_sources(sources)
     faces: tuple[int, ...]
     if forced_natural is not None:
         kept = first = int(forced_natural)
@@ -408,7 +356,6 @@ def roll_d20_test(
         modifier,
         kept + modifier,
         mode,
-        applied,
         faces,
         kept_index,
         forced_natural is not None,

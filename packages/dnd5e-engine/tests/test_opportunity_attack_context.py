@@ -95,7 +95,6 @@ def test_opportunity_resolver_consumes_scoped_target_conditions(
     assert attack.roll_total == natural + attack.modifier
     assert attack.advantage_sources == advantage_sources
     assert attack.disadvantage_sources == disadvantage_sources
-    assert attack.sources == ["condition:target"] * (2 if mode == "normal" else 1)
     assert attack.is_hit
     assert attack.is_crit is crit
     assert damage
@@ -307,7 +306,7 @@ def test_an_unarmed_strike_at_ten_feet_rolls_no_long_range_disadvantage() -> Non
     _act(handle, "mon:foe", intent_type="move", target_zone_id=cell_id(3, 0))
     [aoo] = [e for e in live.event_log if isinstance(e, AttackRolled) and e.is_opportunity_attack]
     assert aoo.advantage == "normal"
-    assert "range:long" not in aoo.sources
+    assert "range:long" not in aoo.disadvantage_sources
 
 
 def test_a_template_monsters_opportunity_attack_reports_its_typed_activity_source() -> None:

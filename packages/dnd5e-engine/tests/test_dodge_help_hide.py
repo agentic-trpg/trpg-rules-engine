@@ -19,6 +19,7 @@ import pytest
 
 from dnd5e_engine import PlayerIntent
 from dnd5e_engine.events import (
+    AttackFailed,
     AttackRolled,
     CheckRolled,
     ConditionApplied,
@@ -136,7 +137,7 @@ class TestDodgeAttackDisadvantage:
         live = run_async(_run())
         rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "char:dodger")
         assert rolled.advantage == "disadvantage"
-        assert "dodge" in rolled.sources
+        assert "dodge" in rolled.disadvantage_sources
 
     def test_dodge_benefit_lapses_at_the_start_of_the_dodgers_next_turn(self):
         """(c) "until the start of your next turn" — the flag (and therefore
@@ -180,7 +181,7 @@ class TestDodgeAttackDisadvantage:
         live = run_async(_run())
         rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "char:dodger")
         assert rolled.advantage == "normal"
-        assert "dodge" not in rolled.sources
+        assert "dodge" not in rolled.disadvantage_sources
 
     def test_speed_zero_dodger_grants_no_disadvantage(self):
         """(d) SRD loss clause — a grappled (Speed 0) dodger loses the
@@ -201,7 +202,7 @@ class TestDodgeAttackDisadvantage:
         live = run_async(_run())
         rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "char:dodger")
         assert rolled.advantage == "normal"
-        assert "dodge" not in rolled.sources
+        assert "dodge" not in rolled.disadvantage_sources
 
 
 class TestDodgeDexSaveAdvantage:
@@ -272,7 +273,7 @@ class TestDodgeDexSaveAdvantage:
 
 
 async def _start_help_combat(
-    *, helper_zone: str, striker_zone: str, foe_zone: str, session_id: str
+    *, helper_zone: str, striker_zone: str, foe_zone: str, session_id: str, foe_ac: int = 10
 ):
     return await start_combat(
         session_id=session_id,
@@ -312,7 +313,7 @@ async def _start_help_combat(
                 initiative=1,
                 hp_current=30,
                 hp_max=30,
-                ac=10,
+                ac=foe_ac,
                 attack_bonus=5,
                 zone_id=foe_zone,
             )
@@ -376,18 +377,22 @@ class TestHelpStateAndGate:
 
 
 class TestHelpGrantsAllyAdvantage:
-    def test_next_ally_attack_rolls_with_advantage_and_help_source(self):
-        """(b) The next ALLY attack against the helped-against target rolls
-        with advantage and "help" among the sources; the grant is consumed
-        (a second ally attack this round is "normal")."""
+    @pytest.mark.parametrize("misses", [False, True])
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_next_ally_attack_rolls_with_advantage_and_help_source(self, misses, cancelled):
+        """The next ally's roll consumes Help once, even on a miss or cancellation."""
 
         async def _run():
             start = await _start_help_combat(
                 helper_zone=cell(1, 0),
                 striker_zone=cell(2, 0),
                 foe_zone=cell(1, 1),
-                session_id="t4-b-ally-advantage",
+                session_id=f"t4-b-ally-advantage-{misses}-{cancelled}",
+                foe_ac=40 if misses else 10,
             )
+            live = _get_live(start.handle)
+            if cancelled:
+                _set_condition(live, "char:striker", "poisoned")
             await submit_player_intent(
                 start.handle,
                 actor_id="char:helper",
@@ -407,16 +412,52 @@ class TestHelpGrantsAllyAdvantage:
                     intent_type="attack", weapon_id="longsword", target_id="mon:foe"
                 ),
             )
-            return _get_live(start.handle)
+            return live
 
         live = run_async(_run())
         rolled = [e for e in events_of(live, AttackRolled) if e.target_id == "mon:foe"]
-        first, second = rolled[0], rolled[1]
-        assert first.advantage == "advantage"
-        assert "help" in first.sources
+        first, second = rolled
+        assert first.is_hit is not misses
+        assert first.advantage == ("normal" if cancelled else "advantage")
+        assert first.advantage_sources == ["help"]
+        assert first.disadvantage_sources == (["attacker:Poisoned"] if cancelled else [])
+        assert len(first.roll_detail.d20.faces) == (1 if cancelled else 2)
         assert second.advantage == "normal"
-        assert "help" not in second.sources
+        assert second.advantage_sources == []
         assert live.help_grants.get("mon:foe") in (None, [])
+
+    def test_attack_rejected_before_roll_does_not_consume_help(self):
+        """An ally's rejected attack leaves the Help grant and RNG in place."""
+
+        async def _run():
+            start = await _start_help_combat(
+                helper_zone=cell(1, 0),
+                striker_zone=cell(5, 0),
+                foe_zone=cell(1, 1),
+                session_id="t4-b-ally-attack-rejected",
+            )
+            live = _get_live(start.handle)
+            await submit_player_intent(
+                start.handle,
+                actor_id="char:helper",
+                intent=PlayerIntent(intent_type="help", target_id="mon:foe"),
+            )
+            before = live.rng.getstate()
+            await submit_player_intent(
+                start.handle,
+                actor_id="char:striker",
+                intent=PlayerIntent(
+                    intent_type="attack", weapon_id="longsword", target_id="mon:foe"
+                ),
+            )
+            return live, before
+
+        live, before = run_async(_run())
+        (failed,) = events_of(live, AttackFailed)
+        assert failed.reason == "out_of_range"
+        assert not events_of(live, AttackRolled)
+        assert live.help_grants.get("mon:foe") == ["char:helper"]
+        assert live.rng.getstate() == before
 
     def test_enemy_attacking_gets_no_help_boost(self):
         """(c) Help only assists an ALLY of the helper — the monster (the
@@ -453,7 +494,7 @@ class TestHelpGrantsAllyAdvantage:
         live = run_async(_run())
         rolled = [e for e in events_of(live, AttackRolled) if e.attacker_id == "mon:foe"]
         assert rolled, "expected the monster to have attacked"
-        assert all("help" not in e.sources for e in rolled)
+        assert all("help" not in e.advantage_sources for e in rolled)
         assert all(e.advantage != "advantage" for e in rolled)
 
 

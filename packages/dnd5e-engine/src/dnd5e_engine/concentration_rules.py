@@ -34,7 +34,8 @@ def roll_damage_concentration(
             advantage=roll.mode,
             natural=roll.natural,
             modifier=roll.modifier,
-            sources=list(roll.sources),
+            advantage_sources=list(roll.advantage_sources),
+            disadvantage_sources=list(roll.disadvantage_sources),
         ),
         roll.legendary_resistance_remaining,
     )

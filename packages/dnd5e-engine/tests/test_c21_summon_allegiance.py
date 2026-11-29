@@ -169,7 +169,7 @@ def _help_is_shared(live: _LiveCombat, handle: CombatHandle) -> None:
     monster_turn(handle)
     act(handle, OWNER, intent_type="attack", weapon_id="dagger", target_id="mon:foe")
     swing = [e for e in events(live, AttackRolled) if e.attacker_id == OWNER][-1]
-    assert "help" in swing.sources
+    assert "help" in swing.advantage_sources
     assert "mon:foe" not in live.help_grants
 
 

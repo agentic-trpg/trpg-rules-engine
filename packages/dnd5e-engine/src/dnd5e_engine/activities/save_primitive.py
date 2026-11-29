@@ -33,13 +33,13 @@ MIRRORS, does not import from, ``effects/save.py``:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
 import d20
 from dnd5e_srd_data.schema.monster import MonsterTraitMechanic
 
-from dnd5e_engine.activities.d20 import AdvantageSources, D20Result, legacy_sources, roll_d20_test
+from dnd5e_engine.activities.d20 import AdvantageSources, D20Result, roll_d20_test
 from dnd5e_engine.events import (
     AdvantageMode,
     AdvantageSource,
@@ -92,8 +92,8 @@ class SaveRoll:
     * ``mode`` is the resolved SRD 5.2 D20 Test mode (advantage and
       disadvantage cancel to ``"normal"``); an automatic save reports
       ``"normal"`` since no die was rolled.
-    * ``sources`` retains historical flattened labels; the directional lists
-      preserve each applicable typed cause even when modes cancel.
+    * The directional lists preserve each applicable typed cause even when
+      advantage and disadvantage cancel.
     * ``roll_detail`` records the d20 faces and signed contributions for
       callers that emit structured evidence; automatic results have no d20.
     """
@@ -103,7 +103,6 @@ class SaveRoll:
     natural: int | None
     modifier: int
     mode: AdvantageMode
-    sources: tuple[AdvantageSource, ...]
     roll_detail: RollDetail | None = None
     advantage_sources: tuple[AdvantageSource, ...] = ()
     disadvantage_sources: tuple[AdvantageSource, ...] = ()
@@ -185,7 +184,6 @@ def roll_save(
             natural=None,
             modifier=0,
             mode="normal",
-            sources=(),
             roll_detail=RollDetail(status="automatic_success", d20=None),
         )
     if _is_auto_fail(ctx, target, ability):
@@ -198,7 +196,6 @@ def roll_save(
                 natural=None,
                 modifier=0,
                 mode="normal",
-                sources=(),
                 roll_detail=RollDetail(status="automatic_failure", d20=None),
             ),
         )
@@ -248,7 +245,6 @@ def roll_save(
             natural=roll.kept,
             modifier=roll.modifier,
             mode=roll.mode,
-            sources=roll.sources,
             advantage_sources=roll.advantage_sources,
             disadvantage_sources=roll.disadvantage_sources,
             roll_detail=RollDetail(
@@ -297,7 +293,6 @@ def _convert_if_legendary_resistance_armed(
         natural=roll.natural,
         modifier=roll.modifier,
         mode=roll.mode,
-        sources=roll.sources,
         roll_detail=roll.roll_detail,
         advantage_sources=roll.advantage_sources,
         disadvantage_sources=roll.disadvantage_sources,
@@ -347,8 +342,7 @@ def _roll_save_d20(
     both cancels to normal (SRD 5.2 §Advantage and Disadvantage — the primitive
     owns that reconciliation now). Condition projection supplies these sidecars;
     the distinct Dodge benefit comes from ``ctx.dodge_save_advantage`` on DEX saves.
-    Magic Resistance has a separate trait label. Flattened evidence remains
-    readable for older receipts.
+    Magic Resistance has a separate trait label.
     """
     forced = ctx.variables.get(FORCE_SAVE_D20)
     forced_natural = int(forced) if forced is not None and target_index == 0 else None
@@ -385,23 +379,7 @@ def _roll_save_d20(
         advantage = (*advantage, *additional_sources.advantage)
         disadvantage = (*disadvantage, *additional_sources.disadvantage)
     sources = AdvantageSources(advantage=advantage, disadvantage=disadvantage)
-    roll = roll_d20_test(ctx.rng, modifier, sources, forced_natural=forced_natural)
-    if "dodge" not in sources.advantage:
-        return roll
-    # Dodge's save contribution formerly occupied the condition sidecar.
-    # Keep that coarse event token while directional evidence says Dodge;
-    # attack-roll Dodge still keeps its own historical token.
-    legacy_advantage: list[AdvantageSource] = []
-    for source in sources.advantage:
-        if source == "dodge":
-            if "condition:target" not in legacy_advantage:
-                legacy_advantage.append("condition:target")
-        else:
-            legacy_advantage.append(source)
-    return replace(
-        roll,
-        sources=legacy_sources(AdvantageSources(tuple(legacy_advantage), sources.disadvantage)),
-    )
+    return roll_d20_test(ctx.rng, modifier, sources, forced_natural=forced_natural)
 
 
 def _passive_save_bonus(

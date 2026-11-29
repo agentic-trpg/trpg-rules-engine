@@ -129,7 +129,7 @@ def test_the_wolf_forms_pack_tactics_comes_with_its_stat_block() -> None:
     _swing(handle, "bite")
     (roll,) = events(live, AttackRolled)
     assert roll.advantage == "advantage"
-    assert "trait" in roll.advantage_sources
+    assert roll.advantage_sources == ["trait:PackTactics"]
 
 
 @pytest.mark.parametrize(("ally_col", "advantage"), [(2, "advantage"), (5, "normal")])

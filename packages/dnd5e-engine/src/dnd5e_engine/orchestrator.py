@@ -863,16 +863,11 @@ def _pop_help_grant(
     the NEXT attack roll"). For each target ``attacker_id`` attacked this
     resolution under an ally-of-a-helper grant, if an ``AttackRolled``
     against that target by ``attacker_id`` with ``"help"`` among its
-    sources landed in this resolution's event slice, remove exactly ONE
+    advantage sources landed in this resolution's event slice, remove exactly ONE
     matching helper from that target's grant list.
 
-    Consumed even on a miss, and even when the advantage was cancelled to
-    normal by a disadvantage source: ``roll_d20_test`` folds every
-    ``AdvantageSources.advantage`` entry into ``AttackRolled.sources``
-    regardless of the resolved mode, so "help" is present whenever the
-    grant applied to the roll at all — the SRD reading is "the next attack
-    roll" (singular, unconditional), not "the next attack roll that
-    resolves with advantage".
+    Consumed even on a miss or if disadvantage cancelled the advantage.
+    ``AttackRolled.advantage_sources`` retains Help whenever the grant applied.
     """
     allies = _allied_ids(live, attacker_id)
     if not allies:
@@ -886,7 +881,7 @@ def _pop_help_grant(
             isinstance(ev, AttackRolled)
             and ev.target_id == target.entity_id
             and ev.attacker_id == attacker_id
-            and "help" in ev.sources
+            and "help" in ev.advantage_sources
             for ev in recent
         )
         if not fired:
@@ -3756,7 +3751,6 @@ def _roll_unarmed_option_save(
     roll = live_effect_lifecycle.roll_live_save(live, target, ability, dc)
     roll_total, succeeded = roll.total, roll.succeeded
     mode, natural, roll_modifier = roll.mode, roll.natural, roll.modifier
-    roll_sources = list(roll.sources)
     lr_remaining = roll.legendary_resistance_remaining
     event = SaveRolled(
         target_id=target_id,
@@ -3767,7 +3761,8 @@ def _roll_unarmed_option_save(
         advantage=mode,
         natural=natural,
         modifier=roll_modifier,
-        sources=roll_sources,
+        advantage_sources=list(roll.advantage_sources),
+        disadvantage_sources=list(roll.disadvantage_sources),
     )
     _emit(live, event)
     if lr_remaining is not None:

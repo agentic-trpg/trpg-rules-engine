@@ -226,7 +226,7 @@ def test_repeat_save_uses_migrated_scopes_with_exact_rng_and_event_order(
             advantage="disadvantage" if disadvantaged else "normal",
             natural=natural,
             modifier=modifier,
-            sources=["condition:target"] if disadvantaged else [],
+            disadvantage_sources=["target:Restrained"] if disadvantaged else [],
         )
     ]
     assert live.rng.getstate() == expected_rng

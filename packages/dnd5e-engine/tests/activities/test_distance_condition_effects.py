@@ -12,7 +12,6 @@ from dnd5e_srd_data.schema.condition import ConditionEffectKind as K
 
 from dnd5e_engine import PlayerIntent
 from dnd5e_engine.activities.context import ActivityResolutionContext
-from dnd5e_engine.activities.d20 import AdvantageSources, legacy_sources
 from dnd5e_engine.activities.resolver import resolve_activity
 from dnd5e_engine.events import AttackRolled, CombatEvent, DamageApplied
 from dnd5e_engine.orchestrator import _get_live, start_combat, submit_player_intent
@@ -96,12 +95,11 @@ def _assert_swing(
     rng: _RecordingRandom,
     *,
     mode: str,
-    adv: bool,
-    dis: bool,
+    advantage: list[str],
+    disadvantage: list[str],
     crit: bool,
     forced: int | None = None,
     hit: bool = True,
-    poisoned: bool = False,
 ) -> None:
     mirror = _RecordingRandom()
     if forced is None:
@@ -119,17 +117,8 @@ def _assert_swing(
     assert attack.modifier == 5
     assert attack.roll_total == natural + 5 + mirror.randint(1, 4)
     assert attack.advantage == mode
-    assert list(legacy_sources(AdvantageSources(tuple(attack.advantage_sources)))) == (
-        ["condition:target"] if adv else []
-    )
-    assert list(
-        legacy_sources(AdvantageSources(disadvantage=tuple(attack.disadvantage_sources)))
-    ) == ((["condition:attacker"] if poisoned else []) + (["condition:target"] if dis else []))
-    assert attack.sources == list(
-        legacy_sources(
-            AdvantageSources(tuple(attack.advantage_sources), tuple(attack.disadvantage_sources))
-        )
-    )
+    assert attack.advantage_sources == advantage
+    assert attack.disadvantage_sources == disadvantage
     assert (attack.is_hit, attack.is_crit) == (hit, crit)
     if hit:
         assert [event.type for event in events] == [
@@ -234,7 +223,17 @@ def test_distance_matrix_hit_damage_sources_draw_order_and_determinism(
     condition: str, distance: int | None, mode: str, adv: bool, dis: bool, crit: bool
 ) -> None:
     events, rng = _swing([condition], distance)
-    _assert_swing(events, rng, mode=mode, adv=adv, dis=dis, crit=crit)
+    advantage = [f"target:{condition.title()}"] if adv else []
+    if condition == "unconscious" and distance is not None and distance <= 5:
+        advantage.append("target:Prone")
+    _assert_swing(
+        events,
+        rng,
+        mode=mode,
+        advantage=advantage,
+        disadvantage=["target:Prone"] if dis else [],
+        crit=crit,
+    )
     repeated_events, repeated_rng = _swing([condition], distance)
     assert repeated_events == events
     assert repeated_rng.draws == rng.draws
@@ -251,8 +250,10 @@ def test_nearby_auto_crit_never_overrides_miss_and_natural_twenty_still_crits(
         events,
         rng,
         mode="advantage",
-        adv=True,
-        dis=False,
+        advantage=["target:Unconscious", "target:Prone"]
+        if condition == "unconscious"
+        else ["target:Paralyzed"],
+        disadvantage=[],
         crit=forced == 20,
         hit=forced == 20,
         forced=forced,
@@ -261,28 +262,37 @@ def test_nearby_auto_crit_never_overrides_miss_and_natural_twenty_still_crits(
 
 def test_natural_twenty_crits_without_any_condition_or_distance() -> None:
     events, rng = _swing([], None, ac=100, forced=20)
-    _assert_swing(events, rng, mode="normal", adv=False, dis=False, crit=True, forced=20)
+    _assert_swing(events, rng, mode="normal", advantage=[], disadvantage=[], crit=True, forced=20)
 
 
 @pytest.mark.parametrize("distance", [5, 6])
 def test_poisoned_attacker_cancellation_still_consumes_one_d20(distance: int) -> None:
     events, rng = _swing(["paralyzed"], distance, poisoned=True)
     _assert_swing(
-        events, rng, mode="normal", adv=True, dis=False, crit=distance == 5, poisoned=True
+        events,
+        rng,
+        mode="normal",
+        advantage=["target:Paralyzed"],
+        disadvantage=["attacker:Poisoned"],
+        crit=distance == 5,
     )
 
 
 @pytest.mark.parametrize(
-    "conditions",
+    ("conditions", "advantage"),
     [
-        ["paralyzed", "unconscious"],
-        ["PARALYZED", "paralyzed"],
-        ["UNCONSCIOUS", "unconscious"],
-        ["unconscious", "paralyzed", "PRONE", "prone"],
+        (["paralyzed", "unconscious"], ["target:Paralyzed", "target:Unconscious", "target:Prone"]),
+        (["PARALYZED", "paralyzed"], ["target:Paralyzed"]),
+        (["UNCONSCIOUS", "unconscious"], ["target:Unconscious", "target:Prone"]),
+        (
+            ["unconscious", "paralyzed", "PRONE", "prone"],
+            ["target:Unconscious", "target:Paralyzed", "target:Prone"],
+        ),
     ],
 )
 def test_multiple_auto_crit_conditions_match_single_condition_events_and_rng(
     conditions: list[str],
+    advantage: list[str],
 ) -> None:
     events, rng = _swing(conditions, 5)
     expected, baseline_rng = _swing(["paralyzed"], 5)
@@ -294,7 +304,7 @@ def test_multiple_auto_crit_conditions_match_single_condition_events_and_rng(
     ]
     assert rng.draws == baseline_rng.draws
     assert rng.getstate() == baseline_rng.getstate()
-    _assert_swing(events, rng, mode="advantage", adv=True, dis=False, crit=True)
+    _assert_swing(events, rng, mode="advantage", advantage=advantage, disadvantage=[], crit=True)
 
 
 @pytest.mark.parametrize(
@@ -317,9 +327,6 @@ def test_unconscious_implied_prone_has_one_reason_even_when_materialized(
     assert rolled.advantage == mode
     assert rolled.advantage_sources == advantage
     assert rolled.disadvantage_sources == disadvantage
-    assert rolled.sources == list(
-        legacy_sources(AdvantageSources(tuple(advantage), tuple(disadvantage)))
-    )
 
 
 def _remove_clause(slug: str, kind: K, source: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -355,8 +362,8 @@ def test_prone_distance_clauses_are_independent_of_each_other_and_own_disadvanta
             events,
             rng,
             mode="advantage" if adv else "disadvantage" if dis else "normal",
-            adv=adv,
-            dis=dis,
+            advantage=["target:Prone"] if adv else [],
+            disadvantage=["target:Prone"] if dis else [],
             crit=False,
         )
     assert rules.conditions_grant_advantage_on_attack(["prone"], [], distance_ft=5) == (False, True)
@@ -380,7 +387,10 @@ def test_auto_crit_removal_preserves_advantage_saves_speed_actions_and_implicati
     assert rules.project_speed(30, [slug]) == 0
     assert rules.conditions_block_actions([slug])
     events, rng = _swing([slug], 5)
-    _assert_swing(events, rng, mode="advantage", adv=True, dis=False, crit=False)
+    advantage = [f"target:{slug.title()}"]
+    if slug == "unconscious":
+        advantage.append("target:Prone")
+    _assert_swing(events, rng, mode="advantage", advantage=advantage, disadvantage=[], crit=False)
 
 
 @pytest.mark.parametrize("slug", ["poisoned", "grappled"])
@@ -401,7 +411,7 @@ def test_generic_scoped_support_does_not_opt_in_a_condition(
     assert rules._project_condition_changes([slug]) == before
     for distance in (5, 6):
         events, rng = _swing([slug], distance)
-        _assert_swing(events, rng, mode="normal", adv=False, dis=False, crit=False)
+        _assert_swing(events, rng, mode="normal", advantage=[], disadvantage=[], crit=False)
 
 
 @pytest.mark.parametrize("slug", ["prone", "paralyzed", "unconscious"])
@@ -427,8 +437,8 @@ def test_runtime_threshold_comes_from_value_and_never_qualifier(
             events,
             rng,
             mode="normal" if adv and dis else "advantage" if adv else "disadvantage",
-            adv=adv,
-            dis=dis,
+            advantage=[f"target:{slug.title()}"] if adv else [],
+            disadvantage=["target:Prone"] if dis else [],
             crit=slug != "prone" and distance == 10,
         )
 

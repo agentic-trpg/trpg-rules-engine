@@ -54,36 +54,31 @@ def test_forced_natural_consumes_zero_draws():
 
 def test_result_carries_typed_sources():
     r = roll_d20_test(random.Random(3), 0, AdvantageSources(("flag", "help"), ()))
-    assert set(r.sources) == {"flag", "help"}
+    assert r.advantage_sources == ("flag", "help")
+    assert r.disadvantage_sources == ()
+    assert r.mode == "advantage"
+    assert len(r.faces) == 2
 
 
-def test_legacy_sources_keep_repeated_effects_and_traits_but_coalesce_named_conditions():
+def test_cancellation_preserves_repeated_effects_and_distinct_traits_by_direction():
     sources = AdvantageSources(
         advantage=("effect", "effect", "trait", "trait:MagicResistance", "trait"),
         disadvantage=("attacker:Poisoned", "attacker:Frightened", "effect", "effect"),
     )
-    result = roll_d20_test(random.Random(3), 0, sources)
+    rng, mirror = random.Random(3), random.Random(3)
+    result = roll_d20_test(rng, 0, sources)
     assert result.mode == "normal"
-    assert result.sources == (
-        "effect",
-        "effect",
-        "trait",
-        "trait",
-        "trait",
-        "condition:attacker",
-        "effect",
-        "effect",
-    )
+    assert result.faces == (mirror.randint(1, 20),)
+    assert result.kept_index == 0
+    assert rng.getstate() == mirror.getstate()
     assert result.advantage_sources == sources.advantage
     assert result.disadvantage_sources == sources.disadvantage
 
 
-def test_heavy_directional_label_keeps_one_legacy_trait_without_erasing_other_repeats():
+def test_heavy_keeps_its_label_and_other_repeated_disadvantage_sources():
     sources = AdvantageSources(disadvantage=("effect", "effect", "weapon:Heavy", "trait", "effect"))
     result = roll_d20_test(random.Random(3), 0, sources)
     assert result.disadvantage_sources == sources.disadvantage
-    assert result.sources == ("effect", "effect", "trait", "effect")
-    heavy_only = roll_d20_test(
-        random.Random(3), 0, AdvantageSources(disadvantage=("weapon:Heavy",))
-    )
-    assert heavy_only.sources == ("trait",)
+    assert result.advantage_sources == ()
+    assert result.mode == "disadvantage"
+    assert len(result.faces) == 2

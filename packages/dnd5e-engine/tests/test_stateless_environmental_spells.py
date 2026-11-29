@@ -42,7 +42,8 @@ from dnd5e_engine.evaluation_environmental_spells import (
 )
 from dnd5e_engine.evaluation_rng import RNGState, RNGTransition
 from dnd5e_engine.evaluation_ruleset import freeze_ruleset, ruleset_binding
-from dnd5e_engine.events import IntentSubmitted, RollDieModifier, SaveRolled, SpellCast
+from dnd5e_engine.evaluation_spell_termination import WorldSpellEnd
+from dnd5e_engine.events import CheckRolled, IntentSubmitted, RollDieModifier, SaveRolled, SpellCast
 from dnd5e_engine.rules.conditions import CONDITION_IMPLIES, Condition
 from tests.evaluation_support import FOE, HERO
 from tests.test_stateless_attack import execute
@@ -570,7 +571,8 @@ def test_faerie_fire_magic_resistance_cancels_restraining_but_not_automatic_fail
     expected_rng = request.rng_context.state.restore()
     assert save.advantage == "normal"
     if name == "restrained":
-        assert set(save.sources) == {"trait", "condition:target"}
+        assert save.advantage_sources == ["trait:MagicResistance"]
+        assert save.disadvantage_sources == ["target:Restrained"]
         assert save.roll_detail.d20.faces == [expected_rng.randint(1, 20)]
         assert save.roll_detail.modifiers[-1].face == expected_rng.randint(1, 4)
     else:
@@ -1008,66 +1010,87 @@ def test_generic_dispel_verifies_bound_overlay_victim(recorded_level, accepted):
 
 def test_generic_dispel_checks_each_high_creature_spell_and_pays_once():
     """One payment resolves independent cast identities in stable order."""
-    wire, loader = _dispel_wire()
-    long_wire, long_loader = spell_wire(BundledAssetLoader().get_spell("longstrider"))
-    long_result = execute(_request(long_wire), long_loader)
-    effect = long_result.state_delta.operations[-1].value.effect.model_dump(mode="json")
-    second = dict(effect, origin=effect["origin"] + ":recast:second")
-    third = dict(effect, origin=effect["origin"] + ":recast:third")
+    wire, _ = _dispel_wire()
+    canonical = BundledAssetLoader()
+    longstrider = canonical.get_spell("longstrider")
+    applications = []
+    for level in (1, 4, 5):
+        cast_wire, cast_loader = spell_wire(longstrider, caster_level=2 * level - 1)
+        cast_wire["command_id"] = f"cast:longstrider:{level}"
+        cast_wire["payload"]["slot_level"] = level
+        snapshot = cast_wire["state_snapshot"]
+        snapshot["character_states"][0]["spell_slots"] = {level: 2}
+        snapshot["resource_state"]["pools"][0].update(pool_id=f"slots:{level}", level=level)
+        snapshot["effect_states"] = [application["effect"] for application in applications]
+        cast = execute(_request(cast_wire), cast_loader)
+        assert cast.status == "accepted", cast.error
+        application = cast.state_delta.operations[-1].value
+        assert application.effect.effect_instance_id
+        applications.append(
+            dict(
+                effect=application.effect.model_dump(mode="json"),
+                caster_id=application.source_id,
+                spell_id=longstrider.slug,
+                cast_command_id=application.command_id,
+                expires_tick=600,
+                concentration_id=None,
+                cast_slot_level=level,
+            )
+        )
+    assert len({a["effect"]["effect_instance_id"] for a in applications}) == 3
     wire["schema_version"] = DISPEL_MAGIC_SCHEMA_VERSION
     wire["payload"]["target"] = {"kind": "creature", "target_id": FOE}
     positions = wire["spell_positions"]
     positions.pop("target_effect")
     positions["visible_target_id"] = FOE
-    positions["target_applications"] = [
-        dict(
-            effect=effect,
-            caster_id=HERO,
-            spell_id="longstrider",
-            cast_command_id="cast:first",
-            expires_tick=600,
-            concentration_id=None,
-            cast_slot_level=1,
-        ),
-        dict(
-            effect=second,
-            caster_id=HERO,
-            spell_id="longstrider",
-            cast_command_id="cast:second",
-            expires_tick=600,
-            concentration_id=None,
-            cast_slot_level=4,
-        ),
-        dict(
-            effect=third,
-            caster_id=HERO,
-            spell_id="longstrider",
-            cast_command_id="cast:third",
-            expires_tick=600,
-            concentration_id=None,
-            cast_slot_level=5,
-        ),
+    positions["target_applications"] = applications
+    wire["state_snapshot"]["effect_states"] = [
+        application["effect"] for application in applications
     ]
-    wire["state_snapshot"]["effect_states"] = [effect, second, third]
-    canonical = BundledAssetLoader()
     loader = freeze_ruleset(
         MemoryAssetLoader(
-            spells=[canonical.get_spell("dispel-magic"), canonical.get_spell("longstrider")],
+            spells=[canonical.get_spell("dispel-magic"), longstrider],
             classes=[canonical.get_class("wizard")],
             items=[canonical.get_item("component-pouch")],
         )
     )
     wire["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")
+    wire["rng_context"]["state"] = RNGState.capture(Random(10)).model_dump(mode="json")
     request = _request(wire)
     result = execute(request, loader)
     assert result.status == "accepted", result.error
-    assert result.state_delta.operations[0].amount == -1
-    assert len(result.proposed_events) == 4
+    payment, *ends = result.state_delta.operations
+    assert isinstance(payment, ResourceUpdate)
+    assert (payment.expected.level, payment.amount) == (3, -1)
+    intent, spell_cast, *checks = result.proposed_events
+    assert isinstance(intent, IntentSubmitted)
+    assert isinstance(spell_cast, SpellCast)
+    low, *high = request.spell_positions.target_applications
+    high.sort(key=lambda fact: fact.identity)
+    assert len(checks) == 2
+    caster = next(a for a in request.state_snapshot.character_states if a.entity_id == HERO)
+    intelligence_modifier = (caster.intelligence - 10) // 2
+    rng = request.rng_context.state.restore()
+    ended = [low]
+    for fact, check in zip(high, checks, strict=True):
+        assert fact.cast_slot_level is not None
+        dc = 10 + fact.cast_slot_level
+        natural = rng.randint(1, 20)
+        total = natural + intelligence_modifier
+        succeeded = total >= dc
+        assert isinstance(check, CheckRolled)
+        assert (check.actor_id, check.ability, check.dc) == (HERO, "int", dc)
+        assert (check.natural, check.roll_total, check.succeeded) == (natural, total, succeeded)
+        if succeeded:
+            ended.append(fact)
+    assert len(ended) == 2
     assert result.rng_transition.state_changed
-    ends = result.state_delta.operations[1:]
-    assert ends[0].expected.identity == (FOE, effect["id"], effect["origin"])
-    assert all(end.reason == "dispelled" for end in ends)
-    assert len(ends) == 1 + sum(event.succeeded for event in result.proposed_events[2:])
+    result.rng_transition.verify_input(request.rng_context)
+    assert result.rng_transition.next_state == RNGState.capture(rng)
+    assert ends == [
+        WorldSpellEnd(expected=fact, reason="dispelled")
+        for fact in sorted(ended, key=lambda fact: fact.identity)
+    ]
     RuleEvaluationResult.model_validate_json(result.model_dump_json()).verify_request(request)
 
 

@@ -134,15 +134,7 @@ def test_pre_roll_observes_complete_sources_after_consuming_one_use() -> None:
     roll = next(e for e in events if isinstance(e, AttackRolled))
     assert roll.advantage == "normal"
     assert roll.disadvantage_sources == ["flag:AttackerDisadvantage", "attacker:Restrained"]
-    assert roll.sources == [
-        "flag",
-        "unseen",
-        "help",
-        "trait",
-        "effect",
-        "flag",
-        "condition:attacker",
-    ]
+    assert roll.advantage_sources == list(plan.advantage_sources)
     assert roll.modifier == 10
 
 

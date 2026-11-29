@@ -189,8 +189,8 @@ def test_ranged_in_melee_disadvantage_dropped_when_adjacent_hostile_is_blinded()
     rolled_a = next(e for e in events_of(live_a, AttackRolled) if e.target_id == "mon:far")
     rolled_b = next(e for e in events_of(live_b, AttackRolled) if e.target_id == "mon:far")
 
-    assert "ranged_in_melee" in rolled_a.sources
-    assert "ranged_in_melee" not in rolled_b.sources
+    assert "ranged_in_melee" in rolled_a.disadvantage_sources
+    assert "ranged_in_melee" not in rolled_b.disadvantage_sources
 
 
 # ── Task 2: Dodge "if you can see the attacker" ──────────────────────────
@@ -227,10 +227,10 @@ def test_dodge_disadvantage_dropped_when_dodger_cannot_see_attacker():
 
     lit = run_async(run(False))
     dark = run_async(run(True))
-    assert "dodge" in lit.sources
-    assert "dodge" not in dark.sources
+    assert "dodge" in lit.disadvantage_sources
+    assert "dodge" not in dark.disadvantage_sources
     assert (
-        "unseen" in dark.sources
+        "unseen" in dark.advantage_sources
     )  # foe can't see the hero → hero has advantage (pre-existing producer)
 
 
@@ -260,7 +260,7 @@ def test_opportunity_attack_has_advantage_when_mover_cannot_see_reactor():
     being Blinded. The reactor stands in the dark 0,0 and the mover in the
     lit 1,0, so the TRIGGER (reactor sees mover) still passes while the
     directional "unseen" row fires. The mover is ALSO given Blinded here
-    (unrelated to scene vision) to keep the "condition:target" advantage row
+    (unrelated to scene vision) to keep the "target:Blinded" advantage row
     covered in the same scenario."""
 
     grid = GridScene(width=10, height=10, lighting={cell(0, 0): "dark"})
@@ -270,8 +270,8 @@ def test_opportunity_attack_has_advantage_when_mover_cannot_see_reactor():
         live, mover_id="mon:foe", from_cell=cell(1, 0), to_cell=cell(2, 0)
     )
     rolled = _attacks(live, "char:hero")[0]
-    assert "unseen" in rolled.sources
-    assert "condition:target" in rolled.sources
+    assert "unseen" in rolled.advantage_sources
+    assert "target:Blinded" in rolled.advantage_sources
 
 
 def test_opportunity_attack_not_triggered_when_monster_reactor_cannot_see_mover():
@@ -298,7 +298,7 @@ def test_opportunity_attack_has_advantage_when_pc_mover_cannot_see_monster_react
     reactor stands in the dark 0,0 and the mover in the lit 1,0, so the
     TRIGGER (reactor sees mover) still passes while the directional "unseen"
     row fires. The mover is ALSO given Blinded here (unrelated to scene
-    vision) to keep the "condition:target" advantage row covered in the same
+    vision) to keep the "target:Blinded" advantage row covered in the same
     scenario."""
 
     grid = GridScene(width=10, height=10, lighting={cell(0, 0): "dark"})
@@ -308,8 +308,8 @@ def test_opportunity_attack_has_advantage_when_pc_mover_cannot_see_monster_react
         live, mover_id="char:hero", from_cell=cell(1, 0), to_cell=cell(2, 0)
     )
     rolled = _attacks(live, "mon:foe")[0]
-    assert "unseen" in rolled.sources
-    assert "condition:target" in rolled.sources
+    assert "unseen" in rolled.advantage_sources
+    assert "target:Blinded" in rolled.advantage_sources
 
 
 # ── Task 3: Invisible carve-out end-to-end ───────────────────────────────
@@ -343,9 +343,9 @@ def test_attack_on_invisible_target_normal_when_attacker_has_blindsight():
     no_sense = run_async(run(False))
     blindsight = run_async(run(True))
 
-    assert "condition:target" in no_sense.sources
+    assert "target:Invisible" in no_sense.disadvantage_sources
     assert no_sense.advantage == "disadvantage"
-    assert "condition:target" not in blindsight.sources
+    assert "target:Invisible" not in blindsight.disadvantage_sources
     assert blindsight.advantage == "normal"
 
 
@@ -377,9 +377,9 @@ def test_invisible_attacker_loses_advantage_against_truesight_target():
     no_pierce = run_async(run(False))
     pierced = run_async(run(True))
 
-    assert "condition:attacker" in no_pierce.sources
+    assert "attacker:Invisible" in no_pierce.advantage_sources
     assert no_pierce.advantage == "advantage"
-    assert "condition:attacker" not in pierced.sources
+    assert "attacker:Invisible" not in pierced.advantage_sources
     assert pierced.advantage == "normal"
 
 
@@ -409,7 +409,7 @@ def test_opportunity_attack_against_invisible_mover_seen_by_blindsight_is_normal
 
     assert no_sense == []
     assert len(blindsight) == 1
-    assert "condition:target" not in blindsight[0].sources
+    assert "target:Invisible" not in blindsight[0].disadvantage_sources
 
 
 # ── Task 4: Hide line-of-sight gate ──────────────────────────────────────
@@ -506,8 +506,8 @@ def test_frightened_attack_disadvantage_dropped_when_source_out_of_sight():
 
     lit = run_async(run(False))
     dark = run_async(run(True))
-    assert "condition:attacker" in lit.sources
-    assert "condition:attacker" not in dark.sources
+    assert "attacker:Frightened" in lit.disadvantage_sources
+    assert "attacker:Frightened" not in dark.disadvantage_sources
 
 
 def test_frightened_attack_disadvantage_stays_when_source_unknown():
@@ -525,7 +525,7 @@ def test_frightened_attack_disadvantage_stays_when_source_unknown():
         )
     )
     rolled = _attacks(live, "char:hero")[0]
-    assert "condition:attacker" in rolled.sources
+    assert "attacker:Frightened" in rolled.disadvantage_sources
 
 
 def test_frightened_mover_cannot_approach_visible_source():
@@ -596,9 +596,7 @@ def test_frightened_mover_cannot_approach_source_it_cannot_see():
 
 
 def test_mutual_unseen_reports_one_token_per_direction():
-    """Both in darkness, no darkvision: sources == ["unseen", "unseen"]
-    (unchanged union), advantage_sources == ["unseen"], disadvantage_sources
-    == ["unseen"], advantage == "normal"."""
+    """Mutual darkness leaves one unseen reason per side and a normal roll."""
     grid = GridScene(width=10, height=10, default_lighting="dark")
     handle, live = _start([_hero()], [_foe()], grid)
     _run(
@@ -610,7 +608,6 @@ def test_mutual_unseen_reports_one_token_per_direction():
     )
     rolled = _attacks(live, "char:hero")[0]
     assert rolled.advantage == "normal"
-    assert rolled.sources.count("unseen") == 2
     assert rolled.advantage_sources == ["unseen"]
     assert rolled.disadvantage_sources == ["unseen"]
 

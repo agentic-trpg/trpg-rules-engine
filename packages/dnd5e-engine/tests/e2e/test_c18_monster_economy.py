@@ -429,9 +429,11 @@ def test_c18_s05_magic_resistance_grants_advantage_on_saves_vs_spells():
     live_b = run_async(_run("hezrou", 175, 17))
     save_b = next(e for e in events_of(live_b, SaveRolled) if e.target_id == "mon:foe")
 
-    assert save_a.advantage == "normal" and save_a.sources == []  # noqa: PT018
+    assert save_a.advantage == "normal"
+    assert save_a.advantage_sources == save_a.disadvantage_sources == []
     assert save_b.advantage == "advantage", "Magic Resistance must roll the save with advantage"
-    assert "trait" in save_b.sources
+    assert save_b.advantage_sources == ["trait:MagicResistance"]
+    assert save_b.disadvantage_sources == []
 
 
 def test_c18_s06_pack_tactics_grants_attack_advantage_with_adjacent_ally():

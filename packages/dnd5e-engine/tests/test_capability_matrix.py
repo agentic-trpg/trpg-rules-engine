@@ -808,7 +808,8 @@ def _magic_resistance_repeat_contract_resolves() -> bool:
     result = roll_save(ctx, target, "wis", 15)
     return (
         result.mode == "advantage"
-        and result.sources == ("trait",)
+        and result.advantage_sources == ("trait:MagicResistance",)
+        and not result.disadvantage_sources
         and "is_magical=app.is_magical" in _src("live_effect_lifecycle.py")
         and "save_is_magical=is_magical" in _src("live_effect_lifecycle.py")
     )

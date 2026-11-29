@@ -23,6 +23,7 @@ from tests.test_stateless_attack import execute, pass_after_attack
 from tests.test_stateless_equipped_class_attack import equipped_case
 from tests.test_stateless_item_closure_core import isolate
 from tests.test_stateless_spell_feature import apply_healing
+from tests.turn_event_oracle import with_round_ends
 
 
 def sap_case(*, seed=0, npc=False, ac=10, immune=False, shield=True):
@@ -126,7 +127,7 @@ def test_sap_hit_miss_crit_zero_damage_independent_and_legacy(npc, seed, ac, imm
     passed, events = pass_after_attack(request, result, attacked, loader)
     after = apply_sap(attacked, passed)
     assert after == legacy_snapshot(live, after)
-    assert events == tuple(live.event_log)
+    assert events == with_round_ends(live.event_log)
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
     roll = next(e for e in result.proposed_events if isinstance(e, AttackRolled))
     rng = random.Random(seed)
@@ -232,7 +233,7 @@ def test_mark_next_attack_or_source_start_expiry_and_reproc(npc, consume, monkey
             last, events = pass_after_attack(current, result, after, loader)
             after = apply_sap(after, last)
         assert after == legacy_snapshot(live, after)
-        assert events == tuple(live.event_log[prior:])
+        assert events == with_round_ends(live.event_log[prior:])
         assert last.rng_transition.next_state == RNGState.capture(live.rng)
         if index == 0:
             assert after.combat_state.sap_marks == {FOE: HERO}
@@ -292,14 +293,13 @@ def test_sap_cancels_prone_advantage_in_actual_attack(monkeypatch):
     assert roll.natural == 13
     assert roll.advantage_sources == ["target:Prone"]
     assert roll.disadvantage_sources == ["trait:Sap"]
-    assert roll.sources == ["condition:target", "trait"]
     attacked = apply_sap(snapshot, result)
     assert not attacked.combat_state.sap_marks
     passed, events = pass_after_attack(request, result, attacked, loader)
     after = apply_sap(attacked, passed)
     assert after.combat_state.sap_marks == {}
     assert after == legacy_snapshot(live, after)
-    assert events == tuple(live.event_log)
+    assert events == with_round_ends(live.event_log)
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
 
 
@@ -505,7 +505,7 @@ def test_both_real_fighters_repeated_proc_consume_and_followup(npc, monkeypatch)
         snapshot = apply_sap(attacked, passed)
         assert snapshot == legacy_snapshot(live, snapshot)
         assert len(snapshot.combat_state.sap_marks) <= 1
-        assert events == tuple(live.event_log[prior:])
+        assert events == with_round_ends(live.event_log[prior:])
         assert passed.rng_transition.next_state == RNGState.capture(live.rng)
         rng = rng.model_copy(update={"state": passed.rng_transition.next_state})
     assert snapshot.character_states[0].hp_current == 40

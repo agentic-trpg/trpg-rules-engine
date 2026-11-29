@@ -102,7 +102,7 @@ async def _start(session_id: str, *, rng_seed: int = 1, hero_attack_bonus: int |
 def test_prone_reactor_aoo_rolls_disadvantage_with_condition_attacker_source():
     """(a) SRD 5.2 Prone: "You have Disadvantage on attack rolls." A PRONE
     PC reactor's AoO against a monster mover rolls with disadvantage and
-    names ``condition:attacker`` among the sources."""
+    names ``attacker:Prone`` among the disadvantage sources."""
 
     async def _run():
         start = await _start("t9-a-prone-reactor", hero_attack_bonus=0)
@@ -116,7 +116,7 @@ def test_prone_reactor_aoo_rolls_disadvantage_with_condition_attacker_source():
     live = run_async(_run())
     rolled = next(e for e in events_of(live, AttackRolled) if e.attacker_id == "char:hero")
     assert rolled.advantage == "disadvantage"
-    assert "condition:attacker" in rolled.sources
+    assert "attacker:Prone" in rolled.disadvantage_sources
 
 
 def test_dodging_mover_imposes_disadvantage_on_the_aoo_against_it():
@@ -136,7 +136,7 @@ def test_dodging_mover_imposes_disadvantage_on_the_aoo_against_it():
     live = run_async(_run())
     rolled = next(e for e in events_of(live, AttackRolled) if e.target_id == "char:hero")
     assert rolled.advantage == "disadvantage"
-    assert "dodge" in rolled.sources
+    assert "dodge" in rolled.disadvantage_sources
 
 
 def test_exhausted_reactor_d20_test_penalty_reaches_the_aoo_total():

@@ -819,7 +819,6 @@ def execute_empty_attack(
             advantage=rolled.d20.mode,
             natural=rolled.d20.kept,
             modifier=bonus,
-            sources=list(rolled.d20.sources),
             advantage_sources=list(sources.advantage),
             disadvantage_sources=list(sources.disadvantage),
             roll_detail=detail,

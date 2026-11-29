@@ -77,7 +77,7 @@ def test_automatic_success_consumes_clause_without_any_save_dice(ability: str) -
         0,
         "normal",
     )
-    assert roll.sources == ()
+    assert roll.advantage_sources == roll.disadvantage_sources == ()
     assert roll.legendary_resistance_remaining is None
     assert consumed == [target.entity_id]
     assert ctx.legendary_resistance_armed == {target.entity_id: 1}

@@ -218,7 +218,8 @@ def run_repeats(live: _LiveCombat, actor_id: str) -> None:
                 advantage=result.mode,
                 natural=result.natural,
                 modifier=result.modifier,
-                sources=list(result.sources),
+                advantage_sources=list(result.advantage_sources),
+                disadvantage_sources=list(result.disadvantage_sources),
             ),
         )
         if result.legendary_resistance_remaining is not None:

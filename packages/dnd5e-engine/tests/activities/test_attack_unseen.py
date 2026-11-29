@@ -53,38 +53,29 @@ def test_default_maps_roll_normal() -> None:
     ctx, out = _ctx()
     resolve_attack(_activity(), ctx)
     assert out[0].advantage == "normal"
-    assert out[0].sources == []
+    assert out[0].advantage_sources == []
+    assert out[0].disadvantage_sources == []
 
 
 def test_attacker_cannot_see_target_is_disadvantage() -> None:
     ctx, out = _ctx(target_unseen={"t": True})
     resolve_attack(_activity(), ctx)
     assert out[0].advantage == "disadvantage"
-    assert "unseen" in out[0].sources
+    assert out[0].advantage_sources == []
+    assert out[0].disadvantage_sources == ["unseen"]
 
 
 def test_target_cannot_see_attacker_is_advantage() -> None:
     ctx, out = _ctx(attacker_unseen_by={"t": True})
     resolve_attack(_activity(), ctx)
     assert out[0].advantage == "advantage"
-    assert "unseen" in out[0].sources
+    assert out[0].advantage_sources == ["unseen"]
+    assert out[0].disadvantage_sources == []
 
 
 def test_mutually_unseen_cancels_to_normal() -> None:
     ctx, out = _ctx(target_unseen={"t": True}, attacker_unseen_by={"t": True})
     resolve_attack(_activity(), ctx)
     assert out[0].advantage == "normal"
-    assert "unseen" in out[0].sources
-
-
-def test_mutually_unseen_splits_into_one_token_per_direction() -> None:
-    """C16b Task 6 — the union ``sources`` reports "unseen" twice (once per
-    direction), but the split lists each carry exactly one: the attacker's
-    disadvantage (can't see target) and the attacker's advantage (target
-    can't see attacker) are distinct D20 Test contributions that happen to
-    share a token."""
-    ctx, out = _ctx(target_unseen={"t": True}, attacker_unseen_by={"t": True})
-    resolve_attack(_activity(), ctx)
-    assert out[0].sources.count("unseen") == 2
     assert out[0].advantage_sources == ["unseen"]
     assert out[0].disadvantage_sources == ["unseen"]

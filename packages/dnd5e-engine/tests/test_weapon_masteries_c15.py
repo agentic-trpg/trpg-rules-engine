@@ -1027,8 +1027,8 @@ def test_c_cleave_chain_honors_a_dodging_candidate() -> None:
     live = run_async(_run())
     swings = [e for e in events_of(live, AttackRolled) if e.attacker_id == "char:hero"]
     assert [s.target_id for s in swings] == ["mon:a", "mon:b"]
-    assert "dodge" not in swings[0].sources
-    assert "dodge" in swings[1].sources
+    assert "dodge" not in swings[0].disadvantage_sources
+    assert "dodge" in swings[1].disadvantage_sources
     assert swings[1].advantage == "disadvantage"
 
 
@@ -1089,7 +1089,6 @@ def test_f3_heavy_plus_sap_retain_distinct_disadvantage_reasons() -> None:
 
     rolled = next(e for e in events if isinstance(e, AttackRolled))
     assert rolled.disadvantage_sources == ["weapon:Heavy", "trait:Sap"]
-    assert rolled.sources == ["trait"]
     assert rolled.advantage == "disadvantage"
 
 

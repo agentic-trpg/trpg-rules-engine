@@ -122,7 +122,7 @@ def test_beacon_changes_real_standalone_saves(ability, disadvantage, mode, natur
     assert result.status == "accepted", result.error
     (roll,) = result.proposed_events
     assert (roll.advantage, roll.natural) == (mode, natural)
-    assert ("effect" in roll.sources) == (ability == "wis")
+    assert ("effect" in roll.advantage_sources) == (ability == "wis")
     expected = Random(1)
     for _ in range(2 if mode == "advantage" else 1):
         expected.randint(1, 20)

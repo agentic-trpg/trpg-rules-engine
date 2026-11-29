@@ -91,7 +91,8 @@ def test_next_save_is_consumed_even_when_canceled_or_save_succeeds(advantaged, d
     roll = roll_save(ctx, target, "wis", dc)
     assert consumed == [HERO]
     assert roll.mode == ("normal" if advantaged else "disadvantage")
-    assert roll.sources == (("condition:target", "effect") if advantaged else ("effect",))
+    assert roll.advantage_sources == (("condition:target",) if advantaged else ())
+    assert roll.disadvantage_sources == ("effect",)
     assert roll.natural == natural
     assert roll.succeeded == (dc == 0)
     assert ctx.rng.getstate() == reference.getstate()
@@ -109,7 +110,8 @@ def test_condition_auto_failure_consumes_once_without_rng(ability):
     assert consumed == [HERO]
     assert result.natural is None
     assert not result.succeeded
-    assert result.sources == ()
+    assert result.advantage_sources == ()
+    assert result.disadvantage_sources == ()
     assert ctx.rng.getstate() == before
 
 
@@ -158,7 +160,8 @@ def test_explicit_magic_provenance_does_not_treat_ordinary_features_as_spells(ma
     result = roll_save(ctx, target, "con", 10)
     assert result.natural == natural
     assert result.mode == ("advantage" if magical else "normal")
-    assert result.sources == (("trait",) if magical else ())
+    assert result.advantage_sources == (("trait:MagicResistance",) if magical else ())
+    assert result.disadvantage_sources == ()
     assert ctx.rng.getstate() == reference.getstate()
 
 
@@ -182,7 +185,7 @@ def test_actual_repeat_save_consumes_one_use_at_target_turn_end():
     act(handle, HERO, intent_type="pass")
     [save] = events(live, SaveRolled)
     assert save.advantage == "disadvantage"
-    assert "effect" in save.sources
+    assert "effect" in save.disadvantage_sources
     consumed = events(live, EffectModifiersConsumed)
     assert len(consumed) == 1
     assert live.event_log.index(consumed[0]) < live.event_log.index(save)
@@ -231,7 +234,7 @@ def test_undead_fortitude_uses_save_modifiers_bonus_and_lr_without_incoming_magi
     assert save.roll_total == total
     assert save.modifier == 1
     assert save.advantage == "disadvantage"
-    assert save.sources == ["effect"]
+    assert save.disadvantage_sources == ["effect"]
     assert save.succeeded
     assert [event.type for event in emitted] == [
         "save_rolled",
@@ -267,7 +270,7 @@ def test_actual_spell_save_and_monster_repeat_share_one_use_consumption():
     )
     [initial] = events(live, SaveRolled)
     assert initial.advantage == "disadvantage"
-    assert initial.sources == ["effect"]
+    assert initial.disadvantage_sources == ["effect"]
     assert not initial.succeeded
     assert len(live.effect_lifecycles) == 1
     monster_turn(handle)
@@ -283,7 +286,7 @@ def test_actual_unarmed_option_save_consumes_one_use(option):
     act(handle, HERO, intent_type=option, target_id="mon:foe")
     [save] = events(live, SaveRolled)
     assert save.advantage == "disadvantage"
-    assert "effect" in save.sources
+    assert "effect" in save.disadvantage_sources
     assert len(events(live, EffectModifiersConsumed)) == 1
 
 
@@ -302,7 +305,8 @@ def test_actual_concentration_check_consumes_one_use_and_retains_other_clauses()
     )
     [check] = events(live, ConcentrationCheck)
     assert check.advantage == "disadvantage"
-    assert "effect" in check.sources
+    assert check.advantage_sources == []
+    assert check.disadvantage_sources == ["effect"]
     assert len(events(live, EffectModifiersConsumed)) == 1
     assert any(change.key == "speed.reduction" for change in live.active_effects[HERO][0].changes)
 

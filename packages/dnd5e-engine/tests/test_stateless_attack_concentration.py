@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from random import Random
 
 import pytest
@@ -24,6 +25,7 @@ from tests.test_stateless_attack import execute, next_request, pass_after_attack
 from tests.test_stateless_concentration import apply_candidate, concentration_case
 from tests.test_stateless_item_closure_core import isolate
 from tests.test_stateless_reactions import KNOWN
+from tests.turn_event_oracle import with_round_ends
 
 ATTACKER = "char:attacker"
 
@@ -190,15 +192,54 @@ def test_actual_attack_full_state_event_rng_parity(seed, success, mixed, pc, mon
     request, handle, live, loader = attack_concentration_case(seed=seed, mixed=mixed, pc=pc)
     original = deepcopy(request)
     asyncio.run(orch.submit_player_intent(handle, ATTACKER, request.payload))
+    attack_events = tuple(live.event_log)
     with monkeypatch.context() as scoped:
         isolate(scoped)
         result = execute(request, loader)
         assert result.status == "accepted", result.error
         assert execute(request, loader) == result
     attacked = apply_candidate(request.state_snapshot, result)
+    assert result.proposed_events == attack_events[: len(result.proposed_events)]
+    assert attacked.combat_state.current_turn_index == 0
+    assert attacked.combat_state.turn_serial == original.state_snapshot.combat_state.turn_serial
+    assert attacked.resource_state == original.state_snapshot.resource_state
     passed, events = pass_after_attack(request, result, attacked, loader)
     after = apply_candidate(attacked, passed)
-    expected = capture_combat_snapshot(
+    auto_handoff = success is None or not mixed or success
+    assert events[: len(attack_events)] == attack_events
+    extra = events[len(attack_events) :]
+    assert [e.type for e in extra] == (
+        ["turn_phase", "save_rolled"]
+        + (["effect_expired", "condition_removed"] if success is None else [])
+        + ["turn_ended", "turn_started", "turn_phase"]
+        if auto_handoff
+        else []
+    )
+    if auto_handoff:
+        assert extra[0].actor_id == HERO
+        assert extra[0].phase == "turn_end"
+        assert extra[1].target_id == HERO
+        assert extra[-2].actor_id == FOE
+        assert extra[-1].actor_id == FOE
+        assert extra[-1].phase == "turn_start"
+    assert after.combat_state.current_turn_index == (2 if auto_handoff else 1)
+    assert after.combat_state.turn_serial == attacked.combat_state.turn_serial + (
+        2 if auto_handoff else 1
+    )
+    assert after.combat_state.last_ended_turn == (
+        attacked.combat_state.round_number,
+        HERO if auto_handoff else ATTACKER,
+    )
+    if auto_handoff:
+        save = [e for e in passed.proposed_events if e.type == "save_rolled"]
+        assert len(save) == 1
+        rng = result.rng_transition.next_state.restore()
+        assert save[0].natural == rng.randint(1, 20)
+        assert passed.rng_transition.next_state == RNGState.capture(rng)
+    else:
+        assert not any(e.type == "save_rolled" for e in passed.proposed_events)
+        assert passed.rng_transition.next_state == result.rng_transition.next_state
+    legacy = capture_combat_snapshot(
         live,
         grid=GridScene(width=3, height=3),
         world_version=7,
@@ -207,9 +248,52 @@ def test_actual_attack_full_state_event_rng_parity(seed, success, mixed, pc, mon
         resource_state=after.resource_state,
         casting_state=after.casting_state,
     )
-    assert after == expected
-    assert events == tuple(live.event_log)
-    assert passed.rng_transition.next_state == RNGState.capture(live.rng)
+    actual_state = after.model_dump(mode="python")
+    legacy_state = legacy.model_dump(mode="python")
+    for state in (actual_state, legacy_state):
+        for field in ("current_turn_index", "last_ended_turn", "turn_serial"):
+            state["combat_state"].pop(field)
+        if auto_handoff:
+            state["combat_state"].pop("effect_lifecycles")
+        if success is None:
+            for field in (
+                "concentration_chain",
+                "concentration_rounds_remaining",
+                "conditions_by_effect",
+            ):
+                state["combat_state"].pop(field)
+            state.pop("effect_states")
+            for actor in state["character_states"]:
+                if actor["entity_id"] == HERO:
+                    actor.pop("conditions")
+                    actor.pop("movement_remaining")
+                elif actor["entity_id"] == FOE:
+                    actor.pop("concentration_effect_id")
+    if success is None:
+        assert not after.effect_states
+        assert not after.combat_state.effect_lifecycles
+        assert not after.combat_state.conditions_by_effect
+        assert FOE not in after.combat_state.concentration_chain
+        assert not next(a for a in after.character_states if a.entity_id == HERO).conditions
+    elif auto_handoff:
+        assert after.effect_states == attacked.effect_states
+        assert after.combat_state.conditions_by_effect == attacked.combat_state.conditions_by_effect
+        old_clock = attacked.combat_state.effect_lifecycles[0]
+        assert len(attacked.combat_state.effect_lifecycles) == 1
+        assert len(after.combat_state.effect_lifecycles) == 1
+        new_clock = after.combat_state.effect_lifecycles[0]
+        assert new_clock == old_clock.model_copy(
+            update={
+                "state": replace(
+                    old_clock.state,
+                    last_repeat_turn_serial=after.combat_state.turn_serial - 1,
+                )
+            }
+        )
+    if auto_handoff:
+        assert after.character_states[2].action_available
+    assert not after.character_states[0].action_available
+    assert actual_state == legacy_state
     checks = [e for e in result.proposed_events if isinstance(e, ConcentrationCheck)]
     assert len(checks) == (0 if success is None else 1)
     if success is not None:
@@ -266,7 +350,12 @@ def test_atomic_cleanup_on_lethal_attack_and_version_fence(pc, monkeypatch):
     assert not after.combat_state.effect_lifecycles
     assert not next(a for a in after.character_states if a.entity_id == HERO).conditions
     passed, events = pass_after_attack(request, result, after, loader)
-    assert events == tuple(live.event_log)
+    assert tuple(live.event_log)[: len(events)] == events
+    if not pc:
+        assert not any(e.type == "turn_started" for e in passed.proposed_events)
+        assert [e.type for e in passed.proposed_events][-1:] == ["turn_ended"]
+    else:
+        assert any(e.type == "turn_started" for e in passed.proposed_events)
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
     with pytest.raises(AssertionError):
         apply_candidate(request.state_snapshot, result, world_version=8)
@@ -430,7 +519,7 @@ def test_pass_after_attack_wraps_round_and_preserves_concentration_clock(monkeyp
         after.combat_state.concentration_rounds_remaining
         == snapshot.combat_state.concentration_rounds_remaining
     )
-    assert after == capture_combat_snapshot(
+    legacy = capture_combat_snapshot(
         live,
         grid=GridScene(width=3, height=3),
         world_version=7,
@@ -439,8 +528,24 @@ def test_pass_after_attack_wraps_round_and_preserves_concentration_clock(monkeyp
         resource_state=after.resource_state,
         casting_state=after.casting_state,
     )
-    assert events == tuple(live.event_log)
-    assert passed.rng_transition.next_state == RNGState.capture(live.rng)
+    assert after.character_states == legacy.character_states
+    assert after.effect_states == legacy.effect_states
+    assert after.combat_state.concentration_chain == legacy.combat_state.concentration_chain
+    assert [e.type for e in passed.proposed_events].count("round_ended") == 1
+    assert [e.type for e in passed.proposed_events][-5:] == [
+        "turn_phase",
+        "save_rolled",
+        "turn_ended",
+        "turn_started",
+        "turn_phase",
+    ]
+    expected_legacy_events = with_round_ends(live.event_log)
+    assert events[: len(expected_legacy_events)] == expected_legacy_events
+    save = [e for e in passed.proposed_events if e.type == "save_rolled"]
+    assert len(save) == 1
+    rng = result.rng_transition.next_state.restore()
+    assert save[0].natural == rng.randint(1, 20)
+    assert passed.rng_transition.next_state == RNGState.capture(rng)
 
 
 def test_self_damage_source_turn_hooks_refuse_before_rng(monkeypatch):
@@ -485,12 +590,37 @@ def test_immune_condition_does_not_run_incapacitation_cleanup(monkeypatch):
     assert after.combat_state.concentration_chain == snapshot.combat_state.concentration_chain
     assert not after.character_states[-1].conditions
     passed, events = pass_after_attack(request, result, after, loader)
-    assert events == tuple(live.event_log)
-    assert passed.rng_transition.next_state == RNGState.capture(live.rng)
+    assert events[: len(live.event_log)] == tuple(live.event_log)
+    assert [e.type for e in events[len(live.event_log) :]] == [
+        "turn_phase",
+        "save_rolled",
+        "turn_ended",
+        "turn_started",
+        "turn_phase",
+        "death_save_started",
+        "death_save_rolled",
+        "turn_phase",
+        "turn_ended",
+        "round_ended",
+        "round_started",
+        "turn_phase",
+        "turn_started",
+        "turn_phase",
+    ]
+    saves = [e for e in passed.proposed_events if e.type == "save_rolled"]
+    death_saves = [e for e in passed.proposed_events if e.type == "death_save_rolled"]
+    assert len(saves) == len(death_saves) == 1
+    rng = result.rng_transition.next_state.restore()
+    assert saves[0].natural == rng.randint(1, 20)
+    assert death_saves[0].natural == rng.randint(1, 20)
+    assert passed.rng_transition.next_state == RNGState.capture(rng)
     next_turn = apply_candidate(after, passed)
     assert next_turn.effect_states == snapshot.effect_states
     assert next_turn.combat_state.concentration_chain == snapshot.combat_state.concentration_chain
-    assert next_turn.combat_state.current_turn_index == 1
+    assert next_turn.combat_state.concentration_rounds_remaining[FOE] == 9
+    assert next_turn.combat_state.current_turn_index == 0
+    assert after.character_states[0].action_available is False
+    assert next_turn.character_states[0].action_available is True
     pending = next_request(
         request,
         passed,
@@ -499,6 +629,6 @@ def test_immune_condition_does_not_run_incapacitation_cleanup(monkeypatch):
         payload=CombatIntentPayload(intent_type="pass"),
     ).model_copy(update={"actor_id": HERO})
     refused = execute(pending, loader)
-    assert refused.status == "unsupported"
-    assert refused.error.code == "turn.capability"
+    assert refused.status == "rejected"
+    assert refused.error.code == "not_actor_turn"
     assert refused.state_delta is refused.rng_transition is None

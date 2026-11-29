@@ -39,6 +39,7 @@ from dnd5e_engine.events import AttackRolled
 from dnd5e_engine.specs import GridScene
 from dnd5e_engine.types.effects import ActiveEffect
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_combat, synthetic_loader
+from tests.turn_event_oracle import assert_legacy_mechanics, with_round_ends
 
 
 def request_and_live(**kwargs):
@@ -130,7 +131,7 @@ def test_fear_attack_requires_exact_directional_sight_before_roll(visible):
     ],
 )
 def test_instance_attack_admits_difficult_terrain_with_other_grid_checks_intact(obstruction):
-    """Terrain changes movement cost without changing ordinary attack range or damage."""
+    """Terrain and sunlight leave this attack unchanged; cover and dim light still gate it."""
     original, _, live = request_and_live()
     wire = original.model_dump(mode="json")
     wire["schema_version"] = "engine-evaluation/28"
@@ -175,7 +176,7 @@ def test_instance_attack_admits_difficult_terrain_with_other_grid_checks_intact(
         assert result.state_delta is None
         assert result.proposed_events == ()
         assert result.rng_transition is None
-    elif obstruction:
+    elif "default_lighting" in obstruction:
         assert (availability.status, result.status) == ("unknown", "unsupported")
         assert availability.reason.code == result.error.code == "snapshot.capability"
         assert result.state_delta is None
@@ -467,9 +468,45 @@ def test_legacy_stateless_complete_delta_events_and_rng(seed, ac, hp, temp_hp, d
     assert result.status == "accepted", result.error
     attacked = apply_delta(request.state_snapshot, result)
     passed, events = pass_after_attack(request, result, attacked)
-    assert events == tuple(live.event_log)
+    terminal = any(e.type == "death" for e in live.event_log)
+    if terminal:
+        # Legacy incorrectly starts another round after the last opponent dies.
+        assert tuple(e.type for e in live.event_log[-4:]) == (
+            "round_started",
+            "turn_phase",
+            "turn_started",
+            "turn_phase",
+        )
+        assert events == tuple(live.event_log[:-4])
+        assert not any(e.type == "round_started" for e in events)
+    else:
+        assert events == with_round_ends(live.event_log)
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
-    assert apply_delta(attacked, passed) == legacy
+    final = apply_delta(attacked, passed)
+    if terminal:
+        assert final.combat_state.round_number == request.state_snapshot.combat_state.round_number
+        assert final.combat_state.turn_serial == request.state_snapshot.combat_state.turn_serial
+        actor = next(a for a in final.character_states if a.entity_id == HERO)
+        assert (actor.attacks_remaining, actor.action_available) == (0, False)
+        assert (actor.attack_action_engaged, actor.attack_action_attacks_made) == (True, 1)
+        assert (actor.attack_rolls_made_this_turn, actor.action_taken_this_turn) == (1, True)
+        assert_legacy_mechanics(
+            final,
+            legacy,
+            combat_fields=("round_number", "turn_serial"),
+            actor_fields={
+                HERO: (
+                    "attacks_remaining",
+                    "action_available",
+                    "attack_action_engaged",
+                    "attack_action_attacks_made",
+                    "attack_rolls_made_this_turn",
+                    "action_taken_this_turn",
+                )
+            },
+        )
+    else:
+        assert final == legacy
     assert result == execute(request)
     assert request == before
     assert registered == orch._REGISTRY

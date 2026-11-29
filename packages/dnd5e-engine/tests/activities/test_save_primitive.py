@@ -386,7 +386,7 @@ def test_the_roll_reports_its_kept_natural_and_flat_modifier() -> None:
     assert roll.natural == 12
     assert roll.modifier == 3
     assert roll.total == roll.natural + roll.modifier
-    assert roll.sources == ()
+    assert roll.advantage_sources == roll.disadvantage_sources == ()
 
 
 def test_cover_lands_in_the_reported_modifier_on_a_dex_save() -> None:
@@ -425,7 +425,8 @@ def test_advantage_is_reported_as_a_target_condition_source() -> None:
     roll = roll_save(ctx, _target(), "wis", dc=1)
 
     assert roll.mode == "advantage"
-    assert roll.sources == ("condition:target",)
+    assert roll.advantage_sources == ("condition:target",)
+    assert roll.disadvantage_sources == ()
 
 
 def test_disadvantage_is_reported_as_a_target_condition_source() -> None:
@@ -434,7 +435,8 @@ def test_disadvantage_is_reported_as_a_target_condition_source() -> None:
     roll = roll_save(ctx, _target(), "dex", dc=1)
 
     assert roll.mode == "disadvantage"
-    assert roll.sources == ("condition:target",)
+    assert roll.advantage_sources == ()
+    assert roll.disadvantage_sources == ("condition:target",)
 
 
 def test_cancelling_sources_are_both_reported() -> None:
@@ -445,7 +447,7 @@ def test_cancelling_sources_are_both_reported() -> None:
     roll = roll_save(ctx, _target(), "wis", dc=1)
 
     assert roll.mode == "normal"
-    assert roll.sources == ("condition:target", "condition:target")
+    assert roll.advantage_sources == roll.disadvantage_sources == ("condition:target",)
     # ...and still exactly one die was drawn.
     assert roll.natural == random.Random(1).randint(1, 20)
 

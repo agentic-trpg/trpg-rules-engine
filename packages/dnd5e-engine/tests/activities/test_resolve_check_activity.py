@@ -637,7 +637,7 @@ def test_the_check_reports_its_natural_modifier_and_sources() -> None:
     assert (check.natural, check.modifier) == (11, 4)
     assert check.roll_total == check.natural + check.modifier
     assert check.advantage == "normal"
-    assert check.sources == []
+    assert check.advantage_sources == check.disadvantage_sources == []
 
 
 def test_a_check_with_no_disadvantage_draws_exactly_one_d20() -> None:
@@ -666,7 +666,8 @@ def test_condition_disadvantage_makes_the_actor_keep_the_lower_die() -> None:
     check = _only_check(events)
     assert check.natural == expected
     assert check.advantage == "disadvantage"
-    assert check.sources == ["condition:attacker"]
+    assert check.advantage_sources == []
+    assert check.disadvantage_sources == ["condition:attacker"]
 
 
 def test_the_disadvantage_flag_is_scoped_to_the_rolling_actor() -> None:
@@ -685,7 +686,7 @@ def test_the_disadvantage_flag_is_scoped_to_the_rolling_actor() -> None:
     assert check.actor_id == "npc:bound"
     assert check.natural == expected
     assert check.advantage == "normal"
-    assert check.sources == []
+    assert check.advantage_sources == check.disadvantage_sources == []
 
 
 def test_a_forced_check_d20_bypasses_the_disadvantage_draw() -> None:
@@ -752,7 +753,8 @@ def test_a_poisoned_pc_draws_two_dice_through_the_live_orchestrator() -> None:
     assert check.modifier == 2  # WIS 14, not proficient in Perception
     assert check.roll_total == expected + 2
     assert check.advantage == "disadvantage"
-    assert check.sources == ["condition:attacker"]
+    assert check.advantage_sources == []
+    assert check.disadvantage_sources == ["condition:attacker"]
 
 
 def test_exhaustion_penalty_is_folded_into_the_check_modifier() -> None:
@@ -780,4 +782,5 @@ def test_condition_check_disadvantage_reaches_the_roll_event(condition: str) -> 
     resolve_activity(_activity(ability="wis"), ctx)
     rolled = _only_check(events)
     assert rolled.advantage == "disadvantage"
-    assert "condition:attacker" in rolled.sources
+    assert rolled.advantage_sources == []
+    assert rolled.disadvantage_sources == ["condition:attacker"]

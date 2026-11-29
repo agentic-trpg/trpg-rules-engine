@@ -178,7 +178,6 @@ def test_a_prone_mover_ten_feet_away_imposes_disadvantage() -> None:
     assert rolled.advantage == "disadvantage"
     assert rolled.advantage_sources == []
     assert rolled.disadvantage_sources == ["target:Prone"]
-    assert rolled.sources == ["condition:target"]
 
 
 def test_the_reactors_after_the_one_that_drops_the_mover_attack_nothing() -> None:

@@ -268,7 +268,6 @@ def roll_death_save(
                 "advantage": "2d20kh1",
                 "disadvantage": "2d20kl1",
             }[roll.mode],
-            sources=list(roll.sources),
             advantage_sources=list(roll.advantage_sources),
             disadvantage_sources=list(roll.disadvantage_sources),
             roll_detail=RollDetail(

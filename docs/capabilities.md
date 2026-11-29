@@ -251,8 +251,8 @@ Every call returns typed `CombatEvent`s.
 
 `AttackRolled`, `SaveRolled`, `CheckRolled` and `ConcentrationCheck` all
 carry the roll breakdown: `natural` (the die kept after advantage/disadvantage),
-`modifier` (the flat bonus) and `sources` (which advantage/disadvantage sources
-applied) — so a host can render "14 + 5 = 19". Two residual limits:
+and `modifier` (the flat bonus), so a host can render "14 + 5 = 19".
+Two residual limits:
 
 - The target's effective AC is not reported, so a miss cannot be explained as
   "vs AC 16"; and `modifier` excludes Bless/Bane-style bonus DICE, which must be
@@ -263,9 +263,9 @@ applied) — so a host can render "14 + 5 = 19". Two residual limits:
   damage separately carries `source_actor_id` and `damage_instance_id`, so hosts
   can identify its actor and group the parts of one damage instance.
 
-Check, save and attack events also retain ordered `advantage_sources` and
-`disadvantage_sources`. These distinguish applicable rule causes even when they
-cancel to a normal roll; flattened `sources` keeps its earlier coarse labels.
+Check, save, concentration and attack events retain ordered `advantage_sources`
+and `disadvantage_sources`. Both lists retain the applicable rule causes when
+opposing sources cancel to a normal roll.
 Supported ordinary attack previews use those same directional attack labels.
 
 `TurnPhase(phase, actor_id, round_number)` marks each turn boundary —

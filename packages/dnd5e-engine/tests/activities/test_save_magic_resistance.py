@@ -39,7 +39,8 @@ def test_magic_resistance_rolls_spell_saves_with_advantage_from_the_trait_source
     ctx, target = _ctx(3, spell_level=3, traits=[MonsterTraitMechanic.MAGIC_RESISTANCE])
     roll = roll_save(ctx, target, "dex", 15)
     assert roll.mode == "advantage"
-    assert roll.sources == ("trait",)
+    assert roll.advantage_sources == ("trait:MagicResistance",)
+    assert roll.disadvantage_sources == ()
     # Two draws were consumed (advantage), and the kept die is the higher one.
     rng = random.Random(3)
     a, b = rng.randint(1, 20), rng.randint(1, 20)
@@ -50,7 +51,7 @@ def test_magic_resistance_is_inert_for_non_spell_saves():
     ctx, target = _ctx(3, spell_level=None, traits=[MonsterTraitMechanic.MAGIC_RESISTANCE])
     roll = roll_save(ctx, target, "dex", 15)
     assert roll.mode == "normal"
-    assert roll.sources == ()
+    assert roll.advantage_sources == roll.disadvantage_sources == ()
     assert roll.natural == random.Random(3).randint(1, 20)  # exactly one draw
 
 

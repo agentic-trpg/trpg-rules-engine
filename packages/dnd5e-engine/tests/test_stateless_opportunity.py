@@ -22,6 +22,7 @@ from tests.evaluation_support import FOE, HERO, WEAPON
 from tests.test_stateless_attack import apply_delta, execute
 from tests.test_stateless_item_closure_core import isolate
 from tests.test_stateless_movement import move_case
+from tests.turn_event_oracle import with_round_ends
 
 
 def opportunity_case(*, npc=True, seed=0, hp=40, ac=1, temp=0, destination="3,0"):
@@ -546,7 +547,7 @@ def test_full_cleric_move_oa_cantrip_pass_reset_cantrip(monkeypatch):
             rng = rng.model_copy(update={"state": passed.rng_transition.next_state})
             assert passed.proposed_events[0].type == "intent_submitted"
             events += passed.proposed_events[1:]
-        assert events == tuple(live.event_log[offset:])
+        assert events == with_round_ends(live.event_log[offset:])
         assert rng.state == RNGState.capture(live.rng)
         assert snapshot == capture_evaluation_snapshot(live, snapshot, GridScene(width=3, height=3))
     hero = next(a for a in snapshot.character_states if a.entity_id == HERO)

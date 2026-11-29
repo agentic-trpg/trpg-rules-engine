@@ -355,7 +355,7 @@ def _consumer_run(consumer, senses, *, slug="animated-armor"):
         ("animated-armor", "invisible", "normal", None),
         ("animated-armor", "dodge", "disadvantage", "dodge"),
         ("animated-armor", "ranged", "disadvantage", "ranged_in_melee"),
-        ("animated-armor", "frightened", "disadvantage", "condition:attacker"),
+        ("animated-armor", "frightened", "disadvantage", "attacker:Frightened"),
         ("avatar-of-death", "invisible", "normal", None),
         ("avatar-of-death", "dodge", "disadvantage", "dodge"),
     ],
@@ -374,17 +374,17 @@ def test_template_senses_reach_attack_dodge_frightened_and_ranged_consumers(
     assert template_roll == explicit_roll
     assert template_roll.advantage == expected_mode
     if source is not None:
-        assert source in template_roll.sources
-        assert source not in negative_roll.sources
+        assert source in template_roll.disadvantage_sources
+        assert source not in negative_roll.disadvantage_sources
     if consumer in ("invisible", "dodge"):
-        assert "condition:attacker" not in template_roll.sources
-        assert "condition:attacker" in negative_roll.sources
+        assert "attacker:Invisible" not in template_roll.advantage_sources
+        assert "attacker:Invisible" in negative_roll.advantage_sources
         assert negative_roll.advantage == "advantage"
     if consumer == "ranged":
         assert negative_roll.advantage == "normal"
     if consumer == "frightened":
-        assert "condition:target" not in template_roll.sources
-        assert "condition:target" in negative_roll.sources
+        assert "target:Invisible" not in template_roll.disadvantage_sources
+        assert "target:Invisible" in negative_roll.disadvantage_sources
     assert len(recorded_rng) == 3
 
 
@@ -394,11 +394,11 @@ def test_tremorsense_does_not_supply_sight_to_attack_consumers(consumer, recorde
     empty_roll, empty = _consumer_run(consumer, CombatantSenses(), slug="earth-elemental")
     assert template == empty
     assert template_roll == empty_roll
-    assert "dodge" not in template_roll.sources
-    assert "ranged_in_melee" not in template_roll.sources
+    assert "dodge" not in template_roll.disadvantage_sources
+    assert "ranged_in_melee" not in template_roll.disadvantage_sources
     if consumer == "frightened":
-        assert "condition:attacker" not in template_roll.sources
-        assert "condition:target" in template_roll.sources
+        assert "attacker:Frightened" not in template_roll.disadvantage_sources
+        assert "target:Invisible" in template_roll.disadvantage_sources
 
 
 @pytest.mark.parametrize(
@@ -431,7 +431,7 @@ def test_template_senses_flow_into_opportunity_trigger_with_rng_and_event_order(
             assert rolls[0].attacker_id == FOE
             assert rolls[0].advantage == "normal"
             assert rolls[0].natural == live.rng.draws[0][2]
-            assert "condition:target" not in rolls[0].sources
+            assert "target:Invisible" not in rolls[0].disadvantage_sources
             assert [(a, b) for a, b, _ in live.rng.draws] == [(1, 20), (1, 6)]
             types = [e.type for e in events]
             assert (

@@ -85,25 +85,29 @@ def _swing(
 def test_prone_target_within_5ft_grants_advantage() -> None:
     e = _swing(_fighter(), _foe("mon:foe", "prone"), distance_ft=5)
     assert e.advantage == "advantage"
-    assert "condition:target" in e.sources
+    assert e.advantage_sources == ["target:Prone"]
+    assert e.disadvantage_sources == []
 
 
 def test_prone_target_beyond_5ft_imposes_disadvantage() -> None:
     e = _swing(_fighter(), _foe("mon:foe", "prone"), distance_ft=30)
     assert e.advantage == "disadvantage"
-    assert "condition:target" in e.sources
+    assert e.advantage_sources == []
+    assert e.disadvantage_sources == ["target:Prone"]
 
 
 def test_prone_target_without_distance_sidecar_rolls_normally() -> None:
     e = _swing(_fighter(), _foe("mon:foe", "prone"))
     assert e.advantage == "normal"
-    assert e.sources == []
+    assert e.advantage_sources == []
+    assert e.disadvantage_sources == []
 
 
 def test_prone_attacker_has_disadvantage() -> None:
     e = _swing(_fighter("prone"), _foe(), distance_ft=5)
     assert e.advantage == "disadvantage"
-    assert "condition:attacker" in e.sources
+    assert e.advantage_sources == []
+    assert e.disadvantage_sources == ["attacker:Prone"]
 
 
 def test_grappled_attacker_vs_non_grappler_has_disadvantage() -> None:
@@ -156,7 +160,8 @@ def test_stunned_target_within_5ft_does_not_auto_crit() -> None:
 def test_poisoned_attacker_has_disadvantage() -> None:
     e = _swing(_fighter("poisoned"), _foe())
     assert e.advantage == "disadvantage"
-    assert "condition:attacker" in e.sources
+    assert e.advantage_sources == []
+    assert e.disadvantage_sources == ["attacker:Poisoned"]
 
 
 def test_exhaustion_penalty_lowers_attack_modifier_and_total_without_extra_draws() -> None:

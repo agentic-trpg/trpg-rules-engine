@@ -472,7 +472,7 @@ def test_attack_roll_monster_cast_consumes_a_help_grant():
     ]
     assert rolled
     assert rolled[0].advantage == "advantage"
-    assert "help" in rolled[0].sources
+    assert "help" in rolled[0].advantage_sources
     # The grant was CONSUMED by this attack roll -- the fix under test.
     assert live.help_grants.get("char:hero") in (None, [])
 

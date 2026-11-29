@@ -666,7 +666,6 @@ def test_forced_movement_ignores_a_later_save_of_a_target_that_saved():
             advantage="normal",
             natural=12 if succeeded else 5,
             modifier=0,
-            sources=[],
         )
 
     # Spell save SUCCEEDED, then a later save (Undead Fortitude's) FAILED.
@@ -734,7 +733,7 @@ def test_visibility_maps_are_directional_and_read_senses() -> None:
         e for e in events_of(live, events_module.AttackRolled) if e.target_id == "mon:foe"
     )
     assert rolled.advantage == "advantage"
-    assert "unseen" in rolled.sources
+    assert "unseen" in rolled.advantage_sources
 
 
 def test_monster_attack_against_unseen_pc_has_advantage() -> None:
@@ -771,23 +770,23 @@ def test_monster_attack_against_unseen_pc_has_advantage() -> None:
     rolled = [e for e in events_of(live, events_module.AttackRolled) if e.attacker_id == "mon:foe"]
     assert rolled
     assert rolled[0].advantage == "advantage"
-    assert "unseen" in rolled[0].sources
+    assert "unseen" in rolled[0].advantage_sources
 
 
 @pytest.mark.parametrize(
-    ("restrained", "dark", "expected_mode", "expected_sources"),
+    ("restrained", "dark", "expected_mode"),
     [
-        (False, False, "normal", []),
-        (True, False, "advantage", ["condition:target"]),
-        (False, True, "disadvantage", ["unseen"]),
-        (True, True, "normal", ["condition:target", "unseen"]),
+        (False, False, "normal"),
+        (True, False, "advantage"),
+        (False, True, "disadvantage"),
+        (True, True, "normal"),
     ],
 )
 def test_condition_advantage_and_unseen_disadvantage_compose(
-    restrained: bool, dark: bool, expected_mode: str, expected_sources: list[str]
+    restrained: bool, dark: bool, expected_mode: str
 ) -> None:
     """C12 × C16 interaction: a Restrained target grants advantage
-    (``condition:target``) while darkness the attacker cannot see into imposes
+    (``target:Restrained``) while darkness the attacker cannot see into imposes
     ``unseen`` disadvantage. Both present cancel to ``normal`` per SRD 5.2
     §Advantage and Disadvantage — and both sources stay on the event."""
     from dnd5e_engine import ActiveEffect
@@ -830,4 +829,5 @@ def test_condition_advantage_and_unseen_disadvantage_compose(
         e for e in events_of(live, events_module.AttackRolled) if e.target_id == "mon:foe"
     )
     assert rolled.advantage == expected_mode
-    assert sorted(rolled.sources) == expected_sources
+    assert rolled.advantage_sources == (["target:Restrained"] if restrained else [])
+    assert rolled.disadvantage_sources == (["unseen"] if dark else [])

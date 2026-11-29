@@ -21,6 +21,7 @@ from tests.evaluation_support import FOE, HERO
 from tests.test_stateless_attack import execute, pass_after_attack
 from tests.test_stateless_item_closure_core import isolate
 from tests.test_stateless_spell_feature import apply_healing, healing_case
+from tests.turn_event_oracle import with_round_ends
 
 
 def equipped_case(
@@ -258,7 +259,7 @@ def test_equipped_attack_pass_reset_next_attack(npc, monkeypatch):
         casting_state=snapshot.casting_state,
     )
     assert snapshot == legacy
-    assert tuple(events) == tuple(live.event_log)
+    assert tuple(events) == with_round_ends(live.event_log)
     assert rng.state == RNGState.capture(live.rng)
     assert snapshot.combat_state.round_number == 3
     assert snapshot.character_states[0].classes == {"cleric": 1}

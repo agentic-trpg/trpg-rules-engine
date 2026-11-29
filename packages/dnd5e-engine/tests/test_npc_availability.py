@@ -42,10 +42,11 @@ from dnd5e_engine.evaluation_rng import RNGContext, RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
 from dnd5e_engine.evaluation_state import InventoryState
-from dnd5e_engine.events import AttackRolled, DamageApplied
+from dnd5e_engine.events import AttackRolled, DamageApplied, TurnEnded, TurnPhase, TurnStarted
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_combat, synthetic_loader
 from tests.test_stateless_attack import apply_delta, execute, pass_after_attack, request_and_live
+from tests.turn_event_oracle import assert_legacy_mechanics, with_round_ends
 
 NPC_TEMPLATE = "synthetic-sentinel"
 NPC_ACTION = "synthetic-strike"
@@ -256,7 +257,26 @@ def test_explicit_npc_matches_legacy_complete_delta_events_rng_and_host_xp(
     assert result.status == "accepted", result.error
     attacked = apply_delta(request.state_snapshot, result)
     passed, events = pass_after_attack(request, result, attacked, loader)
-    assert events == tuple(live.event_log)
+    if hero_hp == hero_max == 1:
+        # The historical executor starts another round after the last PC dies.
+        assert events == tuple(live.event_log[:-4])
+        assert tuple(event.type for event in live.event_log[-4:]) == (
+            "round_started",
+            "turn_phase",
+            "turn_started",
+            "turn_phase",
+        )
+    elif hero_hp == 1:
+        # A living, unconscious PC gets a death save, then automatically yields.
+        assert events[:-4] == with_round_ends(live.event_log)
+        assert events[-4:] == (
+            TurnPhase(actor_id=HERO, phase="turn_end", round_number=2),
+            TurnEnded(actor_id=HERO),
+            TurnStarted(actor_id=FOE),
+            TurnPhase(actor_id=FOE, phase="turn_start", round_number=2),
+        )
+    else:
+        assert events == with_round_ends(live.event_log)
     assert passed.rng_transition.next_state == RNGState.capture(live.rng)
     after = capture_combat_snapshot(
         live,
@@ -267,7 +287,54 @@ def test_explicit_npc_matches_legacy_complete_delta_events_rng_and_host_xp(
         world_version=7,
         combat_id="combat:synthetic",
     )
-    assert apply_delta(attacked, passed) == after
+    actual_after = apply_delta(attacked, passed)
+    foe_budget_fields = (
+        "attack_rolls_made_this_turn",
+        "action_available",
+        "action_taken_this_turn",
+        "attack_action_attacks_made",
+        "attacks_remaining",
+        "attack_action_engaged",
+    )
+    foe_after = next(actor for actor in actual_after.character_states if actor.entity_id == FOE)
+    if hero_hp == hero_max == 1:
+        combat = actual_after.combat_state
+        assert (combat.current_turn_index, combat.round_number, combat.turn_serial) == (1, 1, 2)
+        assert combat.last_ended_turn == (1, FOE)
+        assert (
+            foe_after.attack_rolls_made_this_turn,
+            foe_after.action_available,
+            foe_after.action_taken_this_turn,
+            foe_after.attack_action_attacks_made,
+            foe_after.attacks_remaining,
+            foe_after.attack_action_engaged,
+        ) == (1, False, True, 1, 0, True)
+        assert_legacy_mechanics(
+            actual_after,
+            after,
+            combat_fields=("round_number", "turn_serial"),
+            actor_fields={FOE: foe_budget_fields},
+        )
+    elif hero_hp == 1:
+        combat = actual_after.combat_state
+        assert (combat.current_turn_index, combat.round_number, combat.turn_serial) == (1, 2, 4)
+        assert combat.last_ended_turn == (2, HERO)
+        assert (
+            foe_after.attack_rolls_made_this_turn,
+            foe_after.action_available,
+            foe_after.action_taken_this_turn,
+            foe_after.attack_action_attacks_made,
+            foe_after.attacks_remaining,
+            foe_after.attack_action_engaged,
+        ) == (0, True, False, 0, 1, False)
+        assert_legacy_mechanics(
+            actual_after,
+            after,
+            combat_fields=("current_turn_index", "last_ended_turn", "turn_serial"),
+            actor_fields={FOE: foe_budget_fields},
+        )
+    else:
+        assert actual_after == after
     assert after.combat_state.xp_value_by_entity == {FOE: 175}
     assert request == before
 
@@ -612,7 +679,7 @@ def test_canonical_bandit_explicit_attack_cost_turn_events_and_rng(action_id):
                 )
             }
         )
-    assert events == tuple(expected_events)
+    assert events == with_round_ends(expected_events)
     assert result.rng_transition.next_state == passed.rng_transition.next_state == expected_rng
     assert apply_delta(attacked, passed) == expected_after
 

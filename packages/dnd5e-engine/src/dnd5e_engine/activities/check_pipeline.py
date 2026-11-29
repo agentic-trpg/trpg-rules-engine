@@ -14,7 +14,6 @@ from dnd5e_srd_data.schema.monster import MonsterTraitMechanic
 from dnd5e_engine.activities.actor_stats import _SCORE_ATTR, check_modifier, proficiency_bonus_of
 from dnd5e_engine.activities.d20 import (
     AdvantageSources,
-    legacy_sources,
     resolve_mode,
     roll_d20_test,
 )
@@ -355,7 +354,6 @@ def resolve_check_request(
         activity_id=activity_id,
         auto_failure=failure,
         advantage=resolve_mode(sources),
-        sources=list(legacy_sources(sources)),
         advantage_sources=list(sources.advantage),
         disadvantage_sources=list(sources.disadvantage),
     )

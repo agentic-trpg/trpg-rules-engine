@@ -404,7 +404,6 @@ def resolve_attack(
                 is_opportunity_attack=ctx.is_opportunity_attack,
                 natural=roll.kept,
                 modifier=roll_bonus,
-                sources=list(roll.sources),
                 advantage_sources=list(sources.advantage),
                 disadvantage_sources=list(sources.disadvantage),
                 visual_effect_instances=ctx.target_visual_effect_instances.get(
@@ -570,7 +569,6 @@ def _resolve_cleave_chain(
             is_opportunity_attack=ctx.is_opportunity_attack,
             natural=roll.kept,
             modifier=roll_bonus,
-            sources=list(roll.sources),
             advantage_sources=list(sources.advantage),
             disadvantage_sources=list(sources.disadvantage),
             visual_effect_instances=ctx.target_visual_effect_instances.get(cid, ()),
@@ -741,9 +739,9 @@ def _attack_roll_sources(
     ``None`` denotes a legal blind-position attack at an empty cell. It keeps
     attacker and range causes but never reads target-owned facts or invents a
     creature. For a creature this is the per-target half of
-    ``resolve_attack`` (source ORDER is load-bearing: it is the order
-    ``AttackRolled.sources`` reports). Returns the typed sources plus the
-    target-keyed Vex flag (which ``resolve_attack`` ALSO feeds into the
+    ``resolve_attack`` (source order carries through to the separate advantage
+    and disadvantage lists in ``AttackRolled``). Returns the typed sources
+    plus the target-keyed Vex flag (which ``resolve_attack`` ALSO feeds into the
     Sneak Attack trigger). Split out (C15 Task 7) so the Cleave chain rolls
     its second attack through the exact same source geometry — for the
     chain's candidate the per-target maps (cover / help / vex / dodge /
@@ -844,9 +842,8 @@ def _attack_roll_sources(
     if target is not None and ctx.target_help_advantage.get(target_id):
         adv_sources.append("help")
     # SRD 5.2 §Weapon Mastery — Vex (C15 Task 6): "you have Advantage on
-    # your next attack roll against that creature". No dedicated
-    # Preserve this mastery separately from other trait grants. The legacy
-    # flattened event projection still uses its historical ``trait`` label.
+    # your next attack roll against that creature". Preserve this mastery
+    # separately from other trait grants.
     # ``target_attacker_has_advantage`` (below) folds this into the SAME
     # boolean ``sneak_attack_triggers`` reads, so a vex-advantaged Rogue
     # swing can Sneak Attack.
@@ -864,9 +861,7 @@ def _attack_roll_sources(
     # creature and the ally doesn't have the Incapacitated condition."
     # The geometry/Incapacitated predicate is PRE-RESOLVED per-target by
     # the orchestrator (``_pack_tactics_map``); this pure resolver only
-    # gates it on the attacker actually carrying the trait. Reuses the
-    # SAME "trait" token as Sap/Vex (no dedicated
-    # ``AdvantageSource`` for this trait).
+    # gates it on the attacker actually carrying the trait.
     if (
         MonsterTraitMechanic.PACK_TACTICS in ctx.caster.trait_mechanics
         and target is not None

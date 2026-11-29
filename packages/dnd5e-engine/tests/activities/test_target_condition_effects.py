@@ -83,7 +83,6 @@ def _assert_roll(
     assert rolled.modifier == 3
     assert rolled.roll_total == rolled.natural + 3
     assert rolled.advantage == mode
-    assert rolled.sources == advantage_sources + disadvantage_sources
     assert bool(rolled.advantage_sources) is bool(advantage_sources)
     assert bool(rolled.disadvantage_sources) is bool(disadvantage_sources)
     assert all(source.startswith("target:") for source in rolled.advantage_sources)
@@ -321,9 +320,6 @@ def test_player_intent_keeps_event_order_and_d20_then_bonus_then_damage_draws(
         ["target:Prone"] if condition == "unconscious" else []
     )
     assert attack.disadvantage_sources == (["attacker:Poisoned"] if poisoned_attacker else [])
-    assert attack.sources == ["condition:target"] + (
-        ["condition:attacker"] if poisoned_attacker else []
-    )
     assert attack.is_hit is True
     # Existing nearby auto-crit remains independent of the migrated advantage.
     is_crit = condition in {"paralyzed", "unconscious"}

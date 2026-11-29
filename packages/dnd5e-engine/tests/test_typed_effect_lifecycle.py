@@ -327,7 +327,8 @@ def test_canonical_hold_repeat_magic_resistance_and_captured_dc(spell_slug, leve
     assert isinstance(repeat, SaveRolled)
     assert repeat.dc == dc
     assert repeat.advantage == "advantage"
-    assert repeat.sources == ["trait"]
+    assert repeat.advantage_sources == ["trait:MagicResistance"]
+    assert repeat.disadvantage_sources == []
     assert live.rng.getstate() == expected.getstate()
     assert live.effect_lifecycles
     orch._update_combatant(live, TARGET, wisdom=100)

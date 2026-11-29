@@ -5,8 +5,8 @@ Before F2b ``activities/attack.py`` hard-coded ``mode = "normal"`` and
 These tests pin the four properties that change:
 
 * an attacker ``flags.advantage.attack`` effect → ``advantage`` mode, source
-  ``"flag"``, and exactly TWO d20 draws consumed from the seeded stream;
-* a Blinded TARGET → ``advantage`` from ``"condition:target"`` with no effect;
+  ``"flag:AttackerAttack"``, and exactly TWO d20 draws consumed from the seeded stream;
+* a Blinded TARGET → ``advantage`` from ``"target:Blinded"`` with no effect;
 * a Restrained attacker vs a Paralyzed target → the two sources CANCEL to
   ``normal`` (SRD §Advantage and Disadvantage) while both stay recorded;
 * NO source at all → exactly ONE draw, i.e. the pre-F2b seeded stream is
@@ -123,7 +123,8 @@ def test_attacker_advantage_flag_rolls_with_advantage_and_consumes_two_draws():
     first, second = mirror.randint(1, 20), mirror.randint(1, 20)
 
     assert event.advantage == "advantage"
-    assert event.sources == ["flag"]
+    assert event.advantage_sources == ["flag:AttackerAttack"]
+    assert event.disadvantage_sources == []
     assert event.natural == max(first, second)
 
 
@@ -137,11 +138,12 @@ def test_attacker_disadvantage_flag_keeps_the_lower_of_two_draws():
     first, second = mirror.randint(1, 20), mirror.randint(1, 20)
 
     assert event.advantage == "disadvantage"
-    assert event.sources == ["flag"]
+    assert event.advantage_sources == []
+    assert event.disadvantage_sources == ["flag:AttackerDisadvantage"]
     assert event.natural == min(first, second)
 
 
-# ── (b) blinded target → advantage from condition:target ─────────────────────
+# ── (b) blinded target → advantage from target:Blinded ─────────────────────
 
 
 def test_blinded_target_grants_advantage_from_a_condition_source():
@@ -150,7 +152,8 @@ def test_blinded_target_grants_advantage_from_a_condition_source():
     first, second = mirror.randint(1, 20), mirror.randint(1, 20)
 
     assert event.advantage == "advantage"
-    assert event.sources == ["condition:target"]
+    assert event.advantage_sources == ["target:Blinded"]
+    assert event.disadvantage_sources == []
     assert event.natural == max(first, second)
 
 
@@ -160,7 +163,8 @@ def test_restrained_attacker_alone_imposes_disadvantage():
     first, second = mirror.randint(1, 20), mirror.randint(1, 20)
 
     assert event.advantage == "disadvantage"
-    assert event.sources == ["condition:attacker"]
+    assert event.advantage_sources == []
+    assert event.disadvantage_sources == ["attacker:Restrained"]
     assert event.natural == min(first, second)
 
 
@@ -181,7 +185,8 @@ def test_restrained_target_grants_advantage():
     first, second = mirror.randint(1, 20), mirror.randint(1, 20)
 
     assert event.advantage == "advantage"
-    assert event.sources == ["condition:target"]
+    assert event.advantage_sources == ["target:Restrained"]
+    assert event.disadvantage_sources == []
     assert event.natural == max(first, second)
 
 
@@ -193,7 +198,8 @@ def test_petrified_target_grants_advantage():
     first, second = mirror.randint(1, 20), mirror.randint(1, 20)
 
     assert event.advantage == "advantage"
-    assert event.sources == ["condition:target"]
+    assert event.advantage_sources == ["target:Petrified"]
+    assert event.disadvantage_sources == []
     assert event.natural == max(first, second)
 
 
@@ -207,7 +213,8 @@ def test_invisible_target_imposes_disadvantage():
     first, second = mirror.randint(1, 20), mirror.randint(1, 20)
 
     assert event.advantage == "disadvantage"
-    assert event.sources == ["condition:target"]
+    assert event.advantage_sources == []
+    assert event.disadvantage_sources == ["target:Invisible"]
     assert event.natural == min(first, second)
 
 
@@ -218,7 +225,8 @@ def test_invisible_on_both_sides_cancels_to_normal():
     mirror = random.Random(_SEED)
 
     assert event.advantage == "normal"
-    assert sorted(event.sources) == ["condition:attacker", "condition:target"]
+    assert event.advantage_sources == ["attacker:Invisible"]
+    assert event.disadvantage_sources == ["target:Invisible"]
     assert event.natural == mirror.randint(1, 20)
 
 
@@ -232,7 +240,8 @@ def test_restrained_attacker_versus_paralyzed_target_cancels_to_normal():
     assert event.advantage == "normal"
     # Both sources stay recorded even though they cancel — the provenance is
     # the point of the typed source list.
-    assert sorted(event.sources) == ["condition:attacker", "condition:target"]
+    assert event.advantage_sources == ["target:Paralyzed"]
+    assert event.disadvantage_sources == ["attacker:Restrained"]
     # Cancelled ⇒ a NORMAL roll ⇒ exactly one draw.
     assert event.natural == mirror.randint(1, 20)
 
@@ -245,7 +254,8 @@ def test_no_advantage_source_consumes_exactly_one_draw():
     mirror = random.Random(_SEED)
 
     assert event.advantage == "normal"
-    assert event.sources == []
+    assert event.advantage_sources == []
+    assert event.disadvantage_sources == []
     assert event.natural == mirror.randint(1, 20)
 
 

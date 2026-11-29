@@ -294,22 +294,53 @@ def apply_candidate(snapshot, result, *, world_version=None):
         }
     )
     after = apply_delta(snapshot, filtered)
-    if concentration_ops:
+    for op in effects:
+        state = after.combat_state
         after = after.model_copy(
             update={
-                "effect_states": (),
+                "effect_states": tuple(
+                    op.effect if e == op.expected_effect else e
+                    for e in after.effect_states
+                    if e != op.expected_effect or op.effect is not None
+                ),
+                "combat_state": state.model_copy(
+                    update={
+                        "effect_lifecycles": tuple(
+                            op.lifecycle if e == op.expected_lifecycle else e
+                            for e in state.effect_lifecycles
+                            if e != op.expected_lifecycle or op.lifecycle is not None
+                        ),
+                        "conditions_by_effect": tuple(
+                            op.lineage if e == op.expected_lineage else e
+                            for e in state.conditions_by_effect
+                            if e != op.expected_lineage or op.lineage is not None
+                        ),
+                    }
+                ),
+            }
+        )
+    for op in concentration_ops:
+        state = after.combat_state
+        chain = dict(state.concentration_chain)
+        rounds = dict(state.concentration_rounds_remaining)
+        if op.chain:
+            chain[op.source_id] = list(op.chain)
+            rounds[op.source_id] = op.rounds
+        else:
+            chain.pop(op.source_id)
+            rounds.pop(op.source_id)
+        after = after.model_copy(
+            update={
                 "character_states": tuple(
-                    a.model_copy(update={"concentration_effect_id": None})
-                    if a.entity_id == concentration_ops[0].source_id
+                    a.model_copy(update={"concentration_effect_id": op.effect_id})
+                    if a.entity_id == op.source_id
                     else a
                     for a in after.character_states
                 ),
-                "combat_state": after.combat_state.model_copy(
+                "combat_state": state.model_copy(
                     update={
-                        "concentration_chain": {},
-                        "concentration_rounds_remaining": {},
-                        "conditions_by_effect": (),
-                        "effect_lifecycles": (),
+                        "concentration_chain": chain,
+                        "concentration_rounds_remaining": rounds,
                     }
                 ),
             }

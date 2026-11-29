@@ -125,7 +125,8 @@ def test_c07_s01_sneak_attack_adds_bounded_extra_damage_on_advantage():
     assert (attack_a.roll_total, attack_a.is_crit) == (attack_b.roll_total, attack_b.is_crit)
     # ...and the advantage really is live on both.
     assert attack_b.advantage == "advantage"
-    assert attack_b.sources == ["flag"]
+    assert attack_b.advantage_sources == ["flag:AttackerAttack"]
+    assert attack_b.disadvantage_sources == []
 
     # Catalog amendment 2026-07-03 (user-approved, NOT a weakening): the bound
     # is crit-aware. SRD 5.2 §Critical Hit ("Roll all of the attack's damage

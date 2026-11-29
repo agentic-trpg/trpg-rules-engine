@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import replace
 from random import Random
 
 import pytest
@@ -16,7 +17,17 @@ from dnd5e_engine.evaluation_resources import ResourceState, SlotResource
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
-from dnd5e_engine.events import ConcentrationCheck, DamageApplied, SaveRolled, SpellCast
+from dnd5e_engine.events import (
+    ConcentrationCheck,
+    DamageApplied,
+    RoundEnded,
+    RoundStarted,
+    SaveRolled,
+    SpellCast,
+    TurnEnded,
+    TurnPhase,
+    TurnStarted,
+)
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_stateless_attack import execute, pass_after_attack
@@ -25,6 +36,7 @@ from tests.test_stateless_concentration import apply_candidate
 from tests.test_stateless_item_closure_core import isolate
 from tests.test_stateless_reactions import reaction_case
 from tests.test_stateless_spell_feature import apply_healing, healing_case
+from tests.turn_event_oracle import assert_legacy_mechanics, with_round_ends
 
 CLERIC_KNOWN = (
     "sacred-flame",
@@ -184,7 +196,7 @@ def damage_spell_case(
     return request, handle, live, loader
 
 
-def parity(request, handle, live, loader, monkeypatch):
+def parity(request, handle, live, loader, monkeypatch, *, turn_outcome="ordinary"):
     original = deepcopy(request)
     asyncio.run(orch.submit_player_intent(handle, request.actor_id, request.payload))
     with monkeypatch.context() as scoped:
@@ -205,7 +217,7 @@ def parity(request, handle, live, loader, monkeypatch):
     ).action_available
     passed, legacy_events = pass_after_attack(request, result, after, loader)
     after = apply_candidate(after, passed)
-    assert after == capture_combat_snapshot(
+    legacy = capture_combat_snapshot(
         live,
         grid=GridScene(width=3, height=3),
         world_version=7,
@@ -214,8 +226,121 @@ def parity(request, handle, live, loader, monkeypatch):
         resource_state=after.resource_state,
         casting_state=after.casting_state,
     )
-    assert legacy_events == tuple(live.event_log)
-    assert passed.rng_transition.next_state == RNGState.capture(live.rng)
+    if turn_outcome == "ordinary":
+        assert after == legacy
+        assert legacy_events == with_round_ends(live.event_log)
+        assert passed.rng_transition.next_state == RNGState.capture(live.rng)
+    else:
+        # The historical executor either continues after the last foe falls or
+        # leaves an incapacitated actor on turn. Assert the C13 stages directly.
+        round_number = request.state_snapshot.combat_state.round_number
+        end_phase = TurnPhase(
+            actor_id=request.actor_id, phase="turn_end", round_number=round_number
+        )
+        assert result.proposed_events == tuple(live.event_log[: live.event_log.index(end_phase)])
+        turn_events = legacy_events[len(result.proposed_events) :]
+        assert turn_events[:2] == (end_phase, TurnEnded(actor_id=request.actor_id))
+        if turn_outcome == "terminal":
+            assert turn_events == turn_events[:2]
+            assert after.combat_state.round_number == round_number
+            assert after.combat_state.turn_serial == request.state_snapshot.combat_state.turn_serial
+            assert after.combat_state.last_ended_turn == (round_number, request.actor_id)
+            assert not any(
+                isinstance(event, (RoundStarted, TurnStarted)) for event in legacy_events
+            )
+            terminal_actor = next(
+                actor for actor in after.character_states if actor.entity_id == request.actor_id
+            )
+            assert not terminal_actor.action_available
+            assert terminal_actor.action_taken_this_turn
+            assert_legacy_mechanics(
+                after,
+                legacy,
+                combat_fields=("round_number", "turn_serial"),
+                actor_fields={request.actor_id: ("action_available", "action_taken_this_turn")},
+            )
+            assert passed.rng_transition.next_state == RNGState.capture(live.rng)
+        else:
+            assert turn_outcome in {"zero_hp", "paralyzed"}
+            assert not after.combat_state.ended
+            skipped_actor = request.state_snapshot.combat_state.initiative_ids[1]
+            assert turn_events[2:4] == (
+                TurnStarted(actor_id=skipped_actor),
+                TurnPhase(actor_id=skipped_actor, phase="turn_start", round_number=round_number),
+            )
+            if turn_outcome == "zero_hp":
+                assert [event.type for event in turn_events[4:6]] == [
+                    "death_save_started",
+                    "death_save_rolled",
+                ]
+                offset = 6
+            else:
+                offset = 4
+            assert turn_events[offset].type == "turn_phase"
+            assert turn_events[offset] == TurnPhase(
+                actor_id=skipped_actor, phase="turn_end", round_number=round_number
+            )
+            if turn_outcome == "paralyzed":
+                assert turn_events[offset + 1].type == "save_rolled"
+                offset += 1
+            assert turn_events[offset + 1] == TurnEnded(actor_id=skipped_actor)
+            assert after.combat_state.last_ended_turn == (round_number, skipped_actor)
+            if turn_outcome == "zero_hp":
+                assert turn_events[offset + 2 : offset + 5] == (
+                    RoundEnded(round_number=round_number),
+                    RoundStarted(round_number=round_number + 1),
+                    TurnPhase(actor_id=None, phase="round_start", round_number=round_number + 1),
+                )
+                offset += 3
+                next_actor = request.actor_id
+                next_round = round_number + 1
+            else:
+                next_actor = request.state_snapshot.combat_state.initiative_ids[2]
+                next_round = round_number
+            assert turn_events[offset + 2 :] == (
+                TurnStarted(actor_id=next_actor),
+                TurnPhase(actor_id=next_actor, phase="turn_start", round_number=next_round),
+            )
+            assert (
+                after.combat_state.initiative_ids[after.combat_state.current_turn_index]
+                == next_actor
+            )
+            assert after.combat_state.round_number == next_round
+            assert (
+                after.combat_state.turn_serial
+                == request.state_snapshot.combat_state.turn_serial + 2
+            )
+            assert next(
+                actor for actor in after.character_states if actor.entity_id == next_actor
+            ).action_available
+            if turn_outcome == "zero_hp":
+                refreshed_actor = next(
+                    actor for actor in after.character_states if actor.entity_id == request.actor_id
+                )
+                assert not refreshed_actor.action_taken_this_turn
+            combat_fields = ["current_turn_index", "last_ended_turn", "round_number", "turn_serial"]
+            if turn_outcome == "paralyzed":
+                (lifecycle,) = after.combat_state.effect_lifecycles
+                (legacy_lifecycle,) = legacy.combat_state.effect_lifecycles
+                assert lifecycle == legacy_lifecycle.model_copy(
+                    update={
+                        "state": replace(
+                            legacy_lifecycle.state,
+                            last_repeat_turn_serial=request.state_snapshot.combat_state.turn_serial
+                            + 1,
+                        )
+                    }
+                )
+                combat_fields.append("effect_lifecycles")
+            assert_legacy_mechanics(
+                after,
+                legacy,
+                combat_fields=combat_fields,
+                actor_fields={request.actor_id: ("action_available", "action_taken_this_turn")},
+            )
+            rng = result.rng_transition.next_state.restore()
+            rng.randint(1, 20)
+            assert passed.rng_transition.next_state == RNGState.capture(rng)
     assert request == original
     return result, after
 
@@ -296,7 +421,14 @@ def test_damage_defenses_and_temp_hp(defense, damage, monkeypatch):
 @pytest.mark.parametrize("pc", [True, False])
 def test_lethal_damage_life_state(pc, monkeypatch):
     request, handle, live, loader = damage_spell_case(seed=15, pc=pc, hp=1)
-    _, after = parity(request, handle, live, loader, monkeypatch)
+    _, after = parity(
+        request,
+        handle,
+        live,
+        loader,
+        monkeypatch,
+        turn_outcome="terminal" if pc else "zero_hp",
+    )
     assert after.character_states[-1].hp_current == 0
     assert after.character_states[-1].is_alive is (not pc)
     assert (FOE in after.combat_state.dead_ids) is pc
@@ -306,7 +438,14 @@ def test_lethal_damage_life_state(pc, monkeypatch):
 @pytest.mark.parametrize("pc", [True, False])
 def test_real_damage_composes_existing_concentration(pc, seed, concentration_success, monkeypatch):
     request, handle, live, loader = damage_spell_case(seed=seed, pc=pc, concentrating=True, temp=20)
-    result, after = parity(request, handle, live, loader, monkeypatch)
+    result, after = parity(
+        request,
+        handle,
+        live,
+        loader,
+        monkeypatch,
+        turn_outcome="paralyzed" if concentration_success is not False else "ordinary",
+    )
     checks = [e for e in result.proposed_events if isinstance(e, ConcentrationCheck)]
     assert len(checks) == (0 if concentration_success is None else 1)
     if checks:
@@ -327,7 +466,6 @@ def test_cantrip_costs_no_slot_and_dodge_uses_shared_save(monkeypatch):
     assert save.advantage == "advantage"
     assert save.advantage_sources == ["dodge"]
     assert save.disadvantage_sources == []
-    assert save.sources == ["condition:target"]
     assert after.resource_state == request.state_snapshot.resource_state
 
 

@@ -106,7 +106,8 @@ def test_concentration_check_carries_its_roll_breakdown() -> None:
     assert check.modifier == 7
     assert check.roll_total == check.natural + check.modifier
     assert check.advantage == "normal"
-    assert check.sources == []
+    assert check.advantage_sources == []
+    assert check.disadvantage_sources == []
 
 
 def test_no_concentration_means_no_check_event() -> None:

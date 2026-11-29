@@ -24,6 +24,7 @@ from tests.test_stateless_damage_spell import CLERIC_KNOWN
 from tests.test_stateless_equipped_class_attack import equipped_case
 from tests.test_stateless_item_closure_core import isolate
 from tests.test_stateless_spell_feature import apply_healing
+from tests.turn_event_oracle import with_round_ends
 
 
 def equipped_spell_case(
@@ -121,7 +122,7 @@ def test_equipped_spell_complete_legacy_and_independent(spell, npc, seed, weapon
         == request.state_snapshot.combat_state.movement_ledgers
     )
     passed, legacy_events = pass_after_attack(request, result, spell_after, loader)
-    assert legacy_events == tuple(live.event_log)
+    assert legacy_events == with_round_ends(live.event_log)
     assert result.rng_transition.next_state == RNGState.capture(live.rng)
     after = apply_healing(spell_after, passed)
     assert after == capture_combat_snapshot(
@@ -226,7 +227,7 @@ def test_equipped_spell_pass_reset_same_weapon_attack(spell, npc, monkeypatch):
         resource_state=snapshot.resource_state,
         casting_state=snapshot.casting_state,
     )
-    assert tuple(events) == tuple(live.event_log)
+    assert tuple(events) == with_round_ends(live.event_log)
     assert rng.state == RNGState.capture(live.rng)
 
 

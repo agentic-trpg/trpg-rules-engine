@@ -29,6 +29,27 @@ class PairedHPTransition(EvaluationModel):
     zero_consequence: Literal["none", "unconscious", "death"]
 
 
+def validate_max_only_hp_transition(transition: PairedHPTransition) -> PairedHPTransition:
+    """Check a fixed maximum-only end result without granting current HP.
+
+    The caller supplies the admitted old/new effective maximum bonuses. This
+    validates the C12 cap and non-damage consequence before host adoption; it
+    does not bind or authorize a new maximum-HP effect source.
+    """
+    prior_base = transition.expected_maximum - transition.old_bonus
+    maximum = prior_base + transition.new_bonus
+    if (
+        prior_base < 1
+        or transition.expected_current > transition.expected_maximum
+        or maximum < 1
+        or transition.maximum != maximum
+        or transition.current != min(transition.expected_current, maximum)
+        or transition.zero_consequence != "none"
+    ):
+        raise ValueError("Maximum-only HP transition differs from its fixed bonuses")
+    return transition
+
+
 @lru_cache(maxsize=1)
 def _reviewed_aid() -> Spell:
     """Keep the bundled, reviewed SRD definition as the admission reference."""

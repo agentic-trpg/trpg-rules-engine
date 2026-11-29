@@ -70,3 +70,43 @@ def decide_temp_hp_grant(request: TempHPGrantRequest) -> TempHPGrantDecision:
         balance=request.amount if replace else request.expected_balance,
         source=request.effect_instance_id if replace else request.expected_source,
     )
+
+
+class TempHPEndRequest(EvaluationModel):
+    """Fix the current balance, its source, and an admitted end rule."""
+
+    effect_instance_id: str = Field(min_length=1)
+    expected_balance: int = Field(ge=0)
+    expected_source: str | None
+    clears_on_end: bool
+
+    @model_validator(mode="after")
+    def source_matches_balance(self) -> "TempHPEndRequest":
+        """An exhausted balance cannot retain a grant identity."""
+        if self.expected_balance == 0 and self.expected_source is not None:
+            raise ValueError("Zero temporary HP cannot retain a source")
+        return self
+
+
+class TempHPEndDecision(EvaluationModel):
+    """Return the guarded balance after one exact effect ends."""
+
+    expected_balance: int
+    expected_source: str | None
+    balance: int
+    source: str | None
+
+
+def decide_temp_hp_end(request: TempHPEndRequest) -> TempHPEndDecision:
+    """Clear only the remaining balance owned by an effect whose rule recalls it."""
+    clear = (
+        request.clears_on_end
+        and request.expected_balance > 0
+        and request.expected_source == request.effect_instance_id
+    )
+    return TempHPEndDecision(
+        expected_balance=request.expected_balance,
+        expected_source=request.expected_source,
+        balance=0 if clear else request.expected_balance,
+        source=None if clear else request.expected_source,
+    )

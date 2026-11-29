@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable, Iterable, Sequence
+from typing import Protocol
 
 from dnd5e_srd_data.schema.condition import (
     ConditionEffect,
@@ -44,27 +45,51 @@ def strongest_latest[Effect](
     )
 
 
-def effective_effects(effects: Sequence[ActiveEffect]) -> tuple[ActiveEffect, ...]:
+class _StackingSpec(Protocol):
+    @property
+    def stacking(self) -> str | None: ...
+
+    @property
+    def stacking_group(self) -> str | None: ...
+
+
+class _StackingLifecycle(Protocol):
+    @property
+    def spec(self) -> _StackingSpec: ...
+
+
+class _StackingEffect(Protocol):
+    @property
+    def target_id(self) -> str: ...
+
+    @property
+    def disabled(self) -> bool: ...
+
+    @property
+    def lifecycle(self) -> _StackingLifecycle | None: ...
+
+
+def effective_effects[Effect: _StackingEffect](effects: Sequence[Effect]) -> tuple[Effect, ...]:
     """Project the latest equal-potency spell per target without ending older casts.
 
     Reviewed ``latest_applies`` groups keep independent duration/concentration
     ownership. An earlier overlapping spell resumes when the newer one ends.
     """
     latest = {
-        (effect.target_id, effect.lifecycle.spec.stacking_group): index
+        (effect.target_id, lifecycle.spec.stacking_group): index
         for index, effect in enumerate(effects)
         if not effect.disabled
-        and effect.lifecycle is not None
-        and effect.lifecycle.spec.stacking == "latest_applies"
+        and (lifecycle := effect.lifecycle) is not None
+        and lifecycle.spec.stacking == "latest_applies"
     }
     return tuple(
         effect
         for index, effect in enumerate(effects)
-        if effect.lifecycle is None
-        or effect.lifecycle.spec.stacking != "latest_applies"
+        if (lifecycle := effect.lifecycle) is None
+        or lifecycle.spec.stacking != "latest_applies"
         or (
             not effect.disabled
-            and latest.get((effect.target_id, effect.lifecycle.spec.stacking_group)) == index
+            and latest.get((effect.target_id, lifecycle.spec.stacking_group)) == index
         )
     )
 

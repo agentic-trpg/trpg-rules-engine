@@ -24,6 +24,7 @@ from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.activities.passive_stats import interpret_passive_stats
 from dnd5e_engine.areas import has_line_of_effect
 from dnd5e_engine.effect_lifecycle import allocate_effect_instance_id
+from dnd5e_engine.evaluation_ability_effects import admit_ability_change
 from dnd5e_engine.evaluation_aid import admit_aid_overlap, aid_profile, is_reviewed_aid
 from dnd5e_engine.evaluation_beacon import beacon_effect, reviewed_beacon_spell
 from dnd5e_engine.evaluation_casting import CastingStateV20
@@ -108,6 +109,9 @@ def _validate_passive_changes(
             raise ValueError("timed spell modifiers require concrete values")
         if source.key.startswith(("system.attributes.movement.", "system.attributes.senses.")):
             stat_changes.append(source)
+        elif source.key.startswith("system.abilities."):
+            if not admit_ability_change(change):
+                raise ValueError("unsupported timed spell ability modifier")
         elif change.key in ARMOR_CLASS_FLOOR_KEYS:
             armor_class_floor_value(change)
         elif not _flat_skill_bonus(change):
@@ -291,7 +295,6 @@ def _passive_profile(
         or passive.action_policy is not None
         or duration not in ({"seconds": seconds}, {"seconds": seconds, "rounds": 1})
         or any(type(value) is not int for value in duration.values())
-        or (not invisible and not passive.changes and not ritual_anchor)
     ):
         raise ValueError("requires an enabled passive effect with matching elapsed duration")
     active = passive_effect_to_active_effect(
@@ -500,7 +503,6 @@ def validate_elapsed_spell_shape(effect: EffectState, *, allow_concentration: bo
         or not effect.origin.removeprefix(prefix).strip()
         or effect.disabled
         or effect.transfer
-        or not effect.changes
         or effect.action_policy is not None
         or effect.statuses
         or (
@@ -547,6 +549,9 @@ def is_healing_neutral_elapsed_spell(effect: EffectState) -> bool:
             )
         elif change.key in ARMOR_CLASS_FLOOR_KEYS:
             armor_class_floor_value(change)
+        elif change.key.startswith("system.abilities."):
+            if not admit_ability_change(change):
+                return False
         elif not _flat_skill_bonus(change):
             return False
     return (

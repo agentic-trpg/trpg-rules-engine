@@ -1,7 +1,7 @@
 """Bounded explicit saving throws over supplied actor facts and private RNG."""
 
 import random
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from hashlib import sha256
 from json import dumps
@@ -41,6 +41,7 @@ from dnd5e_engine.evaluation_region_effect import (
 from dnd5e_engine.evaluation_rng import RNGContext, RNGTransition
 from dnd5e_engine.evaluation_ruleset import verify_ruleset
 from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot
+from dnd5e_engine.evaluation_timed_spells import is_healing_neutral_elapsed_spell
 from dnd5e_engine.evaluation_turn import TurnEvaluation, _refuse
 from dnd5e_engine.evaluation_wearables import reviewed_protective_cloak
 from dnd5e_engine.events import Ability, RollDieModifier, RollFixedModifier, SaveRolled
@@ -332,10 +333,17 @@ def resolve_snapshot_save(
     bonus_dice: tuple[SaveBonusDie, ...] = (),
     equipment_bonus: tuple[tuple[str, int], ...] = (),
     cover: str = "none",
+    effects: Sequence[EffectState] = (),
 ) -> SaveRolled:
     """Shared calculation seam; caller must prove full modifier/lifecycle admission."""
     roll = roll_snapshot_save(
-        state, payload, rng, bonus_dice=bonus_dice, equipment_bonus=equipment_bonus, cover=cover
+        state,
+        payload,
+        rng,
+        bonus_dice=bonus_dice,
+        equipment_bonus=equipment_bonus,
+        cover=cover,
+        effects=effects,
     )
     return SaveRolled(
         target_id=state.entity_id,
@@ -360,9 +368,10 @@ def roll_snapshot_save(
     bonus_dice: tuple[SaveBonusDie, ...] = (),
     equipment_bonus: tuple[tuple[str, int], ...] = (),
     cover: str = "none",
+    effects: Sequence[EffectState] = (),
 ) -> SaveRoll:
     """Roll with admitted actor, held item and directional cover using supplied RNG."""
-    target = combatant(state)
+    target = combatant(state, effects)
     projected = project_passive_save_modifiers([c.condition for c in target.conditions])
     ctx = ActivityResolutionContext(
         rng=rng,
@@ -603,19 +612,34 @@ def _prepare_save(
         for effect in snapshot.effect_states
         if effect.target_id == target.entity_id and not effect.disabled
     ]
+
+    def irrelevant_elapsed(effect: EffectState) -> bool:
+        """Admit reviewed non-save elapsed fields without consuming save dice identity."""
+        if (
+            effect.id in _SAVE_SPELL_DICE
+            or effect.duration.seconds is None
+            or effect.duration.rounds is not None
+        ):
+            return False
+        return is_healing_neutral_elapsed_spell(effect)
+
     try:
         condition_effects = _save_condition_effects(
             target, active_effects, snapshot.scene_state.scene_id, loader
         )
     except ValueError as exc:
         return _refuse("unsupported", "save.conditions", str(exc))
-    other_effects = [
-        effect
-        for effect in active_effects
-        if (effect.id, effect.origin) not in condition_effects
-        and not is_reviewed_beacon_effect(effect, loader)
-        and not _held_inspiration(effect, loader)
-    ]
+    try:
+        other_effects = [
+            effect
+            for effect in active_effects
+            if (effect.id, effect.origin) not in condition_effects
+            and not is_reviewed_beacon_effect(effect, loader)
+            and not _held_inspiration(effect, loader)
+            and not irrelevant_elapsed(effect)
+        ]
+    except ValueError as exc:
+        return _refuse("unsupported", "save.effects", str(exc))
     try:
         bonus_dice = project_save_bonus_dice(other_effects, loader).get(target.entity_id, ())
     except ValueError as exc:
@@ -760,7 +784,7 @@ def save_bardic_fingerprint(request: RuleEvaluationRequest, loader: AssetLoader)
     if not isinstance(prepared, tuple):
         raise ValueError("saving throw was rejected")  # noqa: TRY004
     target, payload, effects, bonus_dice, equipment_bonus, cover = prepared
-    roller = combatant(target)
+    roller = combatant(target, effects)
     selected = getattr(roller, _SCORE_ATTR[payload.ability])
     condition_projection = project_passive_save_modifiers(
         [condition.condition for condition in roller.conditions]
@@ -847,7 +871,7 @@ def evaluate_save(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnEv
     prepared = _prepare_save(request, loader)
     if not isinstance(prepared, tuple):
         return prepared
-    target, payload, _, bonus_dice, equipment_bonus, cover = prepared
+    target, payload, effects, bonus_dice, equipment_bonus, cover = prepared
     snapshot = request.state_snapshot
     rng = request.rng_context.state.restore()
     event = resolve_snapshot_save(
@@ -857,6 +881,7 @@ def evaluate_save(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnEv
         bonus_dice=bonus_dice,
         equipment_bonus=equipment_bonus,
         cover=cover,
+        effects=effects,
     )
     return dict(
         status="accepted",

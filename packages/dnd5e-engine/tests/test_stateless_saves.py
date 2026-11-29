@@ -845,9 +845,15 @@ def test_post_draw_fault_is_unpublished_and_inputs_unchanged(monkeypatch, fault)
 
     original = evaluation_saves.resolve_snapshot_save
 
-    def fail(state, payload, rng, *, bonus_dice, equipment_bonus, cover):
+    def fail(state, payload, rng, *, bonus_dice, equipment_bonus, cover, effects=()):
         event = original(
-            state, payload, rng, bonus_dice=bonus_dice, equipment_bonus=equipment_bonus, cover=cover
+            state,
+            payload,
+            rng,
+            bonus_dice=bonus_dice,
+            equipment_bonus=equipment_bonus,
+            cover=cover,
+            effects=effects,
         )
         assert event.natural == 13
         assert event.roll_total == 20

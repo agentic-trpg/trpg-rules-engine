@@ -977,7 +977,7 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
         )
     grant = None
     if intent.action_grant is not None:
-        effect = next(
+        grant_effect = next(
             (
                 effect
                 for effect in snapshot.effect_states
@@ -987,11 +987,11 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
         )
         if (
             intent.stat_block_action_id is not None
-            or effect is None
-            or not available_grant(current, effect, "attack")
+            or grant_effect is None
+            or not available_grant(current, grant_effect, "attack")
         ):
             return refused("rejected", "action_restricted", "invalid or spent Haste Attack grant")
-        grant = effect
+        grant = grant_effect
     stat_block_activity = None
     stat_block_item_range = None
     if intent.stat_block_action_id is not None:
@@ -1057,7 +1057,14 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
     target_state = next(a for a in snapshot.character_states if a.entity_id == target.entity_id)
     try:
         target = target.model_copy(
-            update={"ac": snapshot_current_armor_class(target_state, snapshot, loader)}
+            update={
+                "ac": snapshot_current_armor_class(
+                    target_state,
+                    snapshot,
+                    loader,
+                    target_effects=effects_by_target.get(target.entity_id, ()),
+                )
+            }
         )
     except (TypeError, ValueError) as exc:
         return refused("unsupported", "snapshot.capability", str(exc))
@@ -1066,7 +1073,7 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
         effect.target_id == target.entity_id
         and not effect.disabled
         and any(change.key in ("ac.min", "system.attributes.ac.min") for change in effect.changes)
-        for effect in snapshot.effect_states
+        for effect in effects_by_target.get(target.entity_id, ())
     ):
         target_ac_floor = None
     if refusal := _attack_economy_refusal(current, intent, grant):

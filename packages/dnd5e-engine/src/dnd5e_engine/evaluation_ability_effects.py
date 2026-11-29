@@ -3,8 +3,8 @@
 from collections.abc import Mapping, Sequence
 
 from dnd5e_engine.evaluation_effects import EffectState
+from dnd5e_engine.evaluation_field_selection import selected_field_effects
 from dnd5e_engine.rules.character import ABILITY_NAME_BY_CODE
-from dnd5e_engine.rules.effects import effective_effects
 
 ABILITY_KEYS: dict[str, str] = {str(code): str(name) for code, name in ABILITY_NAME_BY_CODE.items()}
 _CHANGE_KEYS = {f"system.abilities.{code}.value" for code in ABILITY_KEYS}
@@ -36,7 +36,7 @@ def project_ability_scores(
     changes = sorted(
         (
             change
-            for effect in effective_effects(effects)
+            for effect in selected_field_effects(effects)
             if effect.target_id == target_id and not effect.disabled
             for change in effect.changes
             if change.key in _CHANGE_KEYS

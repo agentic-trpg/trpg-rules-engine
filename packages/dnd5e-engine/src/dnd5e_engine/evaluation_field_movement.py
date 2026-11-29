@@ -1,25 +1,32 @@
 """Project fixed actor movement facts through typed ongoing source changes."""
 
 from collections.abc import Sequence
+from typing import Protocol
 
 from dnd5e_srd_data.schema.common import PassiveEffectChange
 
-from dnd5e_engine.activities.passive_stats import (
-    CombatantMovementModes,
-    interpret_passive_stats,
-)
+from dnd5e_engine.activities.passive_stats import interpret_passive_stats
 from dnd5e_engine.evaluation_effects import EffectState
+from dnd5e_engine.evaluation_field_selection import selected_field_effects
 from dnd5e_engine.movement import EffectiveSpeeds, project_speeds
-from dnd5e_engine.rules.effects import effective_effects
 
 _MODES = ("climb", "swim", "fly", "burrow")
 _PREFIX = "system.attributes.movement."
 _PASSIVE_MODES = {"add": 2, "upgrade": 4}
 
 
+class MovementModes(Protocol):
+    """Read the four shared speeds from either fixed state or working combatant."""
+
+    climb: int | None
+    swim: int | None
+    fly: int | None
+    burrow: int | None
+
+
 def current_speeds(
     base_speed: int,
-    movement_modes: CombatantMovementModes,
+    movement_modes: MovementModes,
     effects: Sequence[EffectState],
     target_id: str,
     *,
@@ -37,7 +44,7 @@ def current_speeds(
         for mode in _MODES
         if (value := getattr(movement_modes, mode)) is not None
     ]
-    for effect in effective_effects(tuple(e for e in effects if e.target_id == target_id)):
+    for effect in selected_field_effects(tuple(e for e in effects if e.target_id == target_id)):
         if effect.disabled:
             continue
         for change in effect.changes:

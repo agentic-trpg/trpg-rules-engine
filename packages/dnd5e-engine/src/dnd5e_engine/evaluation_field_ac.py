@@ -7,12 +7,12 @@ from dnd5e_srd_data.schema.item import Armor
 
 from dnd5e_engine.evaluation_ability_effects import project_ability_scores
 from dnd5e_engine.evaluation_effects import EffectState
+from dnd5e_engine.evaluation_field_selection import selected_field_effects
 from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot
 from dnd5e_engine.evaluation_wearables import protective_cloak_ac_bonus
 from dnd5e_engine.reaction_effect_rules import effective_armor_class
 from dnd5e_engine.rules.character import armor_class, defense_ac_bonus
 from dnd5e_engine.rules.dice import ability_modifier
-from dnd5e_engine.rules.effects import effective_effects
 
 
 def current_armor_class(
@@ -34,7 +34,7 @@ def current_armor_class(
     """
     selected = tuple(
         effect
-        for effect in effective_effects(tuple(e for e in effects if e.target_id == target_id))
+        for effect in selected_field_effects(tuple(e for e in effects if e.target_id == target_id))
     )
     ordinary = base["ac"]
     if any(
@@ -72,7 +72,11 @@ def current_armor_class(
 
 
 def snapshot_current_armor_class(
-    actor: CharacterStateV2, snapshot: CombatSnapshot, loader: AssetLoader
+    actor: CharacterStateV2,
+    snapshot: CombatSnapshot,
+    loader: AssetLoader,
+    *,
+    target_effects: Sequence[EffectState] | None = None,
 ) -> int:
     """Resolve exact bound equipment and all ongoing AC facts from one fixed Snapshot.
 
@@ -120,9 +124,10 @@ def snapshot_current_armor_class(
         for identities in snapshot.combat_state.reaction_effects_pending_expiry.values()
         for identity in identities
     }
+    source_effects = snapshot.effect_states if target_effects is None else target_effects
     applicable = tuple(
         effect
-        for effect in snapshot.effect_states
+        for effect in source_effects
         if not effect.disabled or (effect.target_id, effect.id, effect.origin) in retained
     )
     return current_armor_class(

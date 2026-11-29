@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dnd5e_engine.effect_lifecycle import EffectIdentity, effect_identity
 from dnd5e_engine.evaluation_aid import aid_potency
 from dnd5e_engine.evaluation_effects import EffectState
+from dnd5e_engine.evaluation_field_selection import selected_field_effects
 from dnd5e_engine.evaluation_timed_spells import (
     attack_world_spell_modifiers,
     is_reviewed_longstrider_application,
@@ -36,7 +37,7 @@ def world_spell_combat_modifiers(
     modifiers: dict[str, tuple[int, int | None]] = {}
     walk_effects: dict[str, EffectState] = {}
     walk_sources: set[EffectIdentity] = set()
-    for effect in effects:
+    for effect in selected_field_effects(tuple(effects)):
         if effect.id == "effect:aid" and (
             effect.duration.until_long_rest or effect.duration.overlay_fixed
         ):

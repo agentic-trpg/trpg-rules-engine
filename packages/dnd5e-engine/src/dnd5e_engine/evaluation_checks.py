@@ -22,6 +22,7 @@ from dnd5e_engine.evaluation_contracts import (
 )
 from dnd5e_engine.evaluation_delta import StateDelta
 from dnd5e_engine.evaluation_effects import EffectState, explicit_effect_fields
+from dnd5e_engine.evaluation_field_selection import selected_field_effects
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError
 from dnd5e_engine.evaluation_region_effect import (
     claims_region_condition_identity,
@@ -246,7 +247,7 @@ def _check_actor_effects(
     """Project fixed effects and validate the roller's conditional sight inputs."""
     pending_links: dict[tuple[str, str], EffectState] = {}
     active: list[ActiveEffect] = []
-    for effect in effects:
+    for effect in selected_field_effects(effects):
         if not effect.id.strip() or not effect.origin.strip():
             raise _InvalidCheckFactsError("active effect identity or origin is empty")
         regional = claims_region_condition_identity(effect.id, effect.origin)

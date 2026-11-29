@@ -409,6 +409,21 @@ def _admit_elapsed_overlap(
             return admit_aid_overlap(active, snapshot.effect_states)
         except ValueError:
             return None
+    if (
+        overlapping
+        and not spell.concentration
+        and all(
+            other
+            == effect_state(active).model_copy(
+                update={
+                    "origin": other.origin,
+                    "effect_instance_id": other.effect_instance_id,
+                }
+            )
+            for other in overlapping
+        )
+    ):
+        return active
     if not overlapping or (
         spell.concentration
         and all(

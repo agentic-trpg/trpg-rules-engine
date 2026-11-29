@@ -18,10 +18,17 @@ _PASSIVE_MODES = {"add": 2, "upgrade": 4}
 class MovementModes(Protocol):
     """Read the four shared speeds from either fixed state or working combatant."""
 
-    climb: int | None
-    swim: int | None
-    fly: int | None
-    burrow: int | None
+    @property
+    def climb(self) -> int | None: ...
+
+    @property
+    def swim(self) -> int | None: ...
+
+    @property
+    def fly(self) -> int | None: ...
+
+    @property
+    def burrow(self) -> int | None: ...
 
 
 def current_speeds(

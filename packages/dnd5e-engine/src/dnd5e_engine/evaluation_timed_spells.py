@@ -97,6 +97,16 @@ def _flat_skill_bonus(change: ActiveEffectChange) -> bool:
     )
 
 
+def _flat_ac_bonus(change: ActiveEffectChange) -> bool:
+    """Admit a fixed signed ongoing AC change without a dice or context expression."""
+    return (
+        change.key in ("ac.bonus", "system.attributes.ac.bonus")
+        and change.mode == "add"
+        and type(change.value) is str
+        and change.value.strip().lstrip("+-").isdecimal()
+    )
+
+
 def _validate_passive_changes(
     passive: PassiveEffect, active: ActiveEffect, *, see_invisibility: bool = False
 ) -> None:
@@ -114,6 +124,8 @@ def _validate_passive_changes(
                 raise ValueError("unsupported timed spell ability modifier")
         elif change.key in ARMOR_CLASS_FLOOR_KEYS:
             armor_class_floor_value(change)
+        elif _flat_ac_bonus(change):
+            continue
         elif not _flat_skill_bonus(change):
             raise ValueError("unsupported timed spell modifier")
     if (
@@ -549,6 +561,8 @@ def is_healing_neutral_elapsed_spell(effect: EffectState) -> bool:
             )
         elif change.key in ARMOR_CLASS_FLOOR_KEYS:
             armor_class_floor_value(change)
+        elif _flat_ac_bonus(change):
+            continue
         elif change.key.startswith("system.abilities."):
             if not admit_ability_change(change):
                 return False
@@ -579,6 +593,10 @@ def attack_world_spell_modifiers(effect: EffectState) -> tuple[int, int | None]:
             walk.append(PassiveEffectChange(key=change.key, mode=2, value=change.value))
         elif change.key in ARMOR_CLASS_FLOOR_KEYS:
             floors.append(armor_class_floor_value(change))
+        elif _flat_ac_bonus(change) or (
+            change.key.startswith("system.abilities.") and admit_ability_change(change)
+        ):
+            continue
         elif not _flat_skill_bonus(change):
             raise ValueError("world spell may affect unreviewed attack dependencies")
     stats = interpret_passive_stats(changes=walk, trait_grants=(), species_senses=None)

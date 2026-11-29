@@ -85,7 +85,6 @@ from dnd5e_engine.events import (
 )
 from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.movement import project_speeds
-from dnd5e_engine.reaction_effect_rules import effective_armor_class
 from dnd5e_engine.rules.conditions import (
     active_condition_names,
     conditions_auto_crit_within_5ft,
@@ -892,14 +891,9 @@ def execute_attack(
             return computation.hit_reaction(attack)
         return attack.effective_ac
 
+    # The fixed target's ongoing bonus was folded into plan.target.ac during
+    # admission. Shield's new reaction uses hit_reaction's before/after delta.
     ac_bonus = 0
-    if isinstance(computation, ShieldComputation):
-        ac_bonus = computation.ac_bonus(plan.target.entity_id)
-    elif isinstance(computation, HasteComputation):
-        ac_bonus = effective_armor_class(
-            0,
-            [effect for effect in computation.effects if effect.target_id == plan.target.entity_id],
-        )
     ctx = _attack_context(
         snapshot,
         intent,

@@ -100,10 +100,10 @@ def evaluate_check(
             ),
             error=None,
         )
-    caster = combatant(actor)
+    caster = combatant(actor, snapshot.effect_states)
     # The shared resolver reads another actor only for a social target's conditions.
     targets = (
-        [combatant(target)]
+        [combatant(target, snapshot.effect_states)]
         if payload.social_interaction and target is not None and target is not actor
         else []
     )

@@ -24,6 +24,7 @@ from dnd5e_engine.evaluation_death import (
     turn_lifecycle_support_failure,
 )
 from dnd5e_engine.evaluation_effects import EffectState
+from dnd5e_engine.evaluation_field_ac import snapshot_current_armor_class
 from dnd5e_engine.evaluation_reaction_state import OpportunityAttackState, OpportunityDeclineState
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot, CombatState
@@ -941,7 +942,13 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
     state = snapshot.combat_state
     if state.ended:
         return refused("rejected", "combat_ended", "combat is ended")
-    actors = {a.entity_id: combatant(a) for a in snapshot.character_states}
+    effects_by_target: dict[str, list[EffectState]] = {}
+    for effect in snapshot.effect_states:
+        effects_by_target.setdefault(effect.target_id, []).append(effect)
+    actors = {
+        a.entity_id: combatant(a, effects_by_target.get(a.entity_id, []))
+        for a in snapshot.character_states
+    }
     if actor_id not in state.initiative_ids:
         return refused("rejected", "actor_not_in_initiative", "actor is absent from initiative")
     if state.initiative_ids[state.current_turn_index] != actor_id:
@@ -1047,6 +1054,21 @@ def prepare_attack(  # noqa: C901 - one bounded admission path combines source, 
         or not target.is_alive
     ):
         return refused("rejected", "target_invalid", "target must be a present living actor")
+    target_state = next(a for a in snapshot.character_states if a.entity_id == target.entity_id)
+    try:
+        target = target.model_copy(
+            update={"ac": snapshot_current_armor_class(target_state, snapshot, loader)}
+        )
+    except (TypeError, ValueError) as exc:
+        return refused("unsupported", "snapshot.capability", str(exc))
+    actors[target.entity_id] = target
+    if any(
+        effect.target_id == target.entity_id
+        and not effect.disabled
+        and any(change.key in ("ac.min", "system.attributes.ac.min") for change in effect.changes)
+        for effect in snapshot.effect_states
+    ):
+        target_ac_floor = None
     if refusal := _attack_economy_refusal(current, intent, grant):
         return refusal
     activity, range_bands, maximum, range_failure = attack_range_for_plan(

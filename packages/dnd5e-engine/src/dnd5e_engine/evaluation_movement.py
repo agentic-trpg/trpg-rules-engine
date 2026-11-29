@@ -7,6 +7,7 @@ from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
+from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_monster_movement import monster_movement_failure
 from dnd5e_engine.evaluation_opportunity import (
     OpportunityPlan,
@@ -71,8 +72,24 @@ def timed_walk_bonuses(snapshot: CombatSnapshot) -> dict[str, int]:
     }
 
 
-def walk_speed(actor: CharacterStateV2 | Combatant, bonus: int = 0) -> int:
-    """Project walking speed with the admitted additive bonus and condition locks."""
+def walk_speed(
+    actor: CharacterStateV2 | Combatant,
+    bonus: int = 0,
+    *,
+    effects: tuple[EffectState, ...] | None = None,
+) -> int:
+    """Project walking speed from admitted effects or a precomputed flat bonus."""
+    if effects is not None:
+        from dnd5e_engine.evaluation_field_movement import current_speeds
+
+        return current_speeds(
+            actor.base_speed,
+            actor.movement_modes,
+            effects,
+            actor.entity_id,
+            condition_names=active_condition_names(actor.conditions),
+            exhaustion_level=exhaustion_level_of(actor.conditions),
+        ).walk
     return project_speeds(
         actor.base_speed + bonus,
         actor.movement_modes,
@@ -174,7 +191,7 @@ def evaluate_movement(request: RuleEvaluationRequest, loader: AssetLoader) -> Tu
     speed = (
         speed_with_effects(actor, snapshot.effect_states)
         if speed_effect
-        else walk_speed(actor, bonus)
+        else walk_speed(actor, bonus, effects=snapshot.effect_states)
         if intent.intent_type == "move"
         else actor.base_speed
     )
@@ -379,7 +396,11 @@ def _execute_walk(
         cost = _walk_step_cost(grid, occupied, allied, actor, a, b)
         if cost is None:
             raise RuntimeError("preflight omitted an illegal movement step")
-        speed = walk_speed(actor, bonus) if bonus else computation.speed(actor)
+        speed = (
+            walk_speed(actor, bonus, effects=computation.snapshot.effect_states)
+            if bonus
+            else computation.speed(actor)
+        )
         ledger = computation.state.movement_ledgers[actor_id].spend(
             cost_ft=cost,
             distance_ft=grid.cell_size_ft,

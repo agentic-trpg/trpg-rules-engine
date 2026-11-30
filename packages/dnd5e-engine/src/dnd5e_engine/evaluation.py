@@ -68,9 +68,10 @@ from dnd5e_engine.evaluation_spell_termination import (
 from dnd5e_engine.evaluation_spells import evaluate_invocation
 from dnd5e_engine.evaluation_stages import EventStageFacts
 from dnd5e_engine.evaluation_state import CombatSnapshot
-from dnd5e_engine.evaluation_turn import TurnEvaluation, _refuse, evaluate_turn
+from dnd5e_engine.evaluation_turn import TurnEvaluation, _refuse, evaluate_turn_candidate
 from dnd5e_engine.events import IntentSubmitted
 from dnd5e_engine.lib_loader import scoped_lib_loader
+from dnd5e_engine.outcome_rules import derive_ended_reason
 from dnd5e_engine.turn_rules import (
     ordinary_action_payment,
     record_budget_changes,
@@ -91,7 +92,12 @@ class _ResultIdentity(TypedDict):
     read_set: tuple[ReadVersion, ...]
 
 
-def _turn_result(common: _ResultIdentity, outcome: TurnEvaluation) -> RuleEvaluationResult:
+def _turn_result(
+    common: _ResultIdentity,
+    outcome: TurnEvaluation,
+    *,
+    candidate_state: CombatSnapshot | None = None,
+) -> RuleEvaluationResult:
     """One computation supplies both mechanical results and independent coverage."""
     return RuleEvaluationResult(
         **common,
@@ -102,6 +108,7 @@ def _turn_result(common: _ResultIdentity, outcome: TurnEvaluation) -> RuleEvalua
         rng_transition=outcome["rng_transition"],
         choice=outcome["choice"],
         error=outcome["error"],
+        candidate_state=candidate_state or outcome.get("candidate_state"),
     )
 
 
@@ -715,12 +722,18 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
         return result
     snapshot = request.state_snapshot
     if request.payload.intent_type in {"pass", "move", "dash", "dodge", "disengage"}:
-        outcome = (
-            evaluate_turn(request, assets)
-            if request.payload.intent_type == "pass"
-            else evaluate_movement(request, assets)
-        )
-        result = _turn_result(common, outcome)
+        if request.payload.intent_type == "pass":
+            proposal = evaluate_turn_candidate(request, assets)
+            candidate = proposal.candidate_state
+            combat = candidate.combat_state if candidate is not None else None
+            terminal = combat is not None and derive_ended_reason(
+                (), combat.party_ids, combat.encounter_ids, combat.dead_ids
+            ) in {"victory", "defeat_tpk"}
+            result = _turn_result(
+                common, proposal.evaluation, candidate_state=candidate if terminal else None
+            )
+        else:
+            result = _turn_result(common, evaluate_movement(request, assets))
         result.verify_request(request)
         return result
     if rejection := _opportunity_attack_rejection(snapshot, assets, common):
@@ -861,6 +874,16 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
             rng_transition=RNGTransition.between(request.rng_context, rng),
             choice=None,
             error=None,
+            candidate_state=after
+            if after.combat_state.dead_ids != snapshot.combat_state.dead_ids
+            and derive_ended_reason(
+                (),
+                after.combat_state.party_ids,
+                after.combat_state.encounter_ids,
+                after.combat_state.dead_ids,
+            )
+            in {"victory", "defeat_tpk"}
+            else None,
         )
         result.verify_request(request)
         return result

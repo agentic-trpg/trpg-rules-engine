@@ -1182,7 +1182,7 @@ class MultiSpellWillingnessChoice(EvaluationModel):
 
 
 class RuleEvaluationResult(EvaluationModel):
-    """Return uncommitted Delta/events/RNG and verify their association with the request."""
+    """Return uncommitted Delta/events/RNG and an optional detached terminal candidate."""
 
     schema_version: EvaluationVersion
     session_id: Annotated[str, Field(min_length=1)]
@@ -1203,6 +1203,7 @@ class RuleEvaluationResult(EvaluationModel):
         | None
     )
     error: RuleError | None
+    candidate_state: CombatSnapshot | None = Field(default=None, exclude=True)
 
     @field_validator("proposed_events", mode="before")
     @classmethod

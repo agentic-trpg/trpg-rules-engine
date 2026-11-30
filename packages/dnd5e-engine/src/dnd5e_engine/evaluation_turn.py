@@ -51,6 +51,7 @@ class TurnEvaluation(TypedDict):
     choice: SpellWillingnessChoice | MultiSpellWillingnessChoice | None
     error: RuleError | None
     stage_facts: NotRequired[EventStageFacts]
+    candidate_state: NotRequired[CombatSnapshot | None]
 
 
 @dataclass(frozen=True)
@@ -75,11 +76,20 @@ def _refuse(status: Literal["rejected", "unsupported"], code: str, reason: str) 
 
 def evaluate_turn(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnEvaluation:
     """Evaluate an explicit Pass and return the ordered, uncommitted handoff."""
+    return evaluate_turn_candidate(request, loader).evaluation
+
+
+def evaluate_turn_candidate(
+    request: RuleEvaluationRequest, loader: AssetLoader
+) -> TurnPhaseEvaluation:
+    """Return the same Pass proposal with its detached post-handoff candidate."""
     try:
         result = _evaluate_turn(request, loader)
-        return result.evaluation if isinstance(result, TurnPhaseEvaluation) else result
+        return (
+            result if isinstance(result, TurnPhaseEvaluation) else TurnPhaseEvaluation(result, None)
+        )
     except TurnNoProgressError as exc:
-        return _refuse("unsupported", "turn.no_progress", str(exc))
+        return TurnPhaseEvaluation(_refuse("unsupported", "turn.no_progress", str(exc)), None)
 
 
 def evaluate_opening_turn(

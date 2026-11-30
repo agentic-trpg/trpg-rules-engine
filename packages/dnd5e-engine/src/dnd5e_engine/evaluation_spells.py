@@ -42,12 +42,12 @@ from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
 from dnd5e_engine.evaluation_delta import ResourceUpdate
 from dnd5e_engine.evaluation_healing_execution import (
-    HealingExecutionRule,
     PreparedHealing,
     UnsupportedHealingAmountError,
     cure_wounds_facts,
     prepare_healing_execution,
 )
+from dnd5e_engine.evaluation_healing_rule import HealingExecutionRule
 from dnd5e_engine.evaluation_paid_projection import payment_post_state, slot_ledger
 from dnd5e_engine.evaluation_payments import feature_payments, spell_payment
 from dnd5e_engine.evaluation_reactions import (

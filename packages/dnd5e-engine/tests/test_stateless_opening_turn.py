@@ -1,12 +1,15 @@
 """First actual Turn entry against fixed combat and random-stream facts."""
 
 from copy import deepcopy
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 
+from dnd5e_engine.evaluation_burning import apply_burning_turn_start, burning_turn_input
 from dnd5e_engine.evaluation_delta import CombatDurationClockUpdate
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset
+from dnd5e_engine.evaluation_speed_effects import SpeedEffectComputation
 from dnd5e_engine.evaluation_turn import evaluate_opening_turn
 from dnd5e_engine.events import (
     DamageApplied,
@@ -130,6 +133,40 @@ def test_first_turn_burning_with_converted_longstrider_keeps_both_results(second
     assert len(candidate.duration_clocks) == (1 if seconds > 1 else 0)
     if seconds > 1:
         assert candidate.duration_clocks[0].identity == clock.identity
+
+
+def test_removed_earlier_effect_does_not_take_burnings_position():
+    """Keep the start callback at its own position after an earlier effect is gone."""
+    request = cast_request()
+    ruleset = _duration_ruleset("target", "turn_start")
+    snapshot, first = with_longstrider(request.state_snapshot, ruleset, source=FOE, target=HERO)
+    snapshot, second = with_longstrider(snapshot, ruleset, source=FOE, target=HERO)
+    snapshot = snapshot.model_copy(
+        update={"duration_clocks": (first.model_copy(update={"phase": "turn_end"}), second)}
+    )
+    request = with_burning(
+        request.model_copy(update={"state_snapshot": snapshot}), ruleset, FOE, HERO, hp=10
+    )
+    plain, burning = burning_turn_input(request.state_snapshot, ruleset)
+    computation = SpeedEffectComputation(
+        plain,
+        request.rng_context.state.restore(),
+        boundary_effect_order=(first.identity, second.identity, None),
+    )
+    computation.end_current_turn(HERO)
+    computation.resolve_turn_start_effects(
+        HERO, partial(apply_burning_turn_start, burning, ruleset)
+    )
+    events = tuple(
+        e
+        for e in computation.result().proposed_events
+        if isinstance(e, (EffectExpired, DamageApplied))
+    )
+    assert tuple(type(e) for e in events) == (EffectExpired, EffectExpired, DamageApplied)
+    assert tuple(e.effect_instance_id for e in events if isinstance(e, EffectExpired)) == (
+        first.identity[-1],
+        second.identity[-1],
+    )
 
 
 @pytest.mark.parametrize("seconds", [1, 7])

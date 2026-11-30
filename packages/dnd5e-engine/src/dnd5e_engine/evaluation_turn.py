@@ -8,7 +8,12 @@ from typing import Literal, NotRequired, TypedDict
 
 from dnd5e_srd_data.loader import AssetLoader
 
-from dnd5e_engine.evaluation_burning import apply_burning_turn_start, burning_turn_input
+from dnd5e_engine.effect_identity import effect_identity
+from dnd5e_engine.evaluation_burning import (
+    BURNING_EFFECT_ID,
+    apply_burning_turn_start,
+    burning_turn_input,
+)
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
 from dnd5e_engine.evaluation_computation import (
     CombatComputation,
@@ -278,6 +283,11 @@ def _evaluate_turn_phases(
     if converted_speed and (failure := speed_effect_support_failure(snapshot, loader)):
         return _refuse("unsupported", "turn.capability", failure)
     start_effect = partial(apply_burning_turn_start, burning, loader) if burning else None
+    burning_effect = (
+        next(effect for effect in source_snapshot.effect_states if effect.id == BURNING_EFFECT_ID)
+        if burning
+        else None
+    )
 
     def accepted(
         computation: CombatComputation,
@@ -287,22 +297,16 @@ def _evaluate_turn_phases(
     ) -> TurnPhaseEvaluation:
         """Return the guarded proposal and restore separately dispatched input effects."""
         candidate = result.candidate_state
-        if burning and computation.snapshot is not source_snapshot:
+        if burning_effect is not None and computation.snapshot is not source_snapshot:
             retained = candidate.effect_states
             original = source_snapshot.effect_states
-            processed = snapshot.effect_states
-            (effect,) = (effect for effect in original if effect not in processed)
-            before = original[: original.index(effect)]
-            insertion = sum(
-                any(
-                    (e.target_id, e.id, e.origin, e.effect_instance_id)
-                    == (old.target_id, old.id, old.origin, old.effect_instance_id)
-                    for old in before
-                )
-                for e in retained
-            )
+            before = original[: original.index(burning_effect)]
+            preceding = {effect_identity(effect) for effect in before}
+            insertion = sum(effect_identity(effect) in preceding for effect in retained)
             candidate = candidate.model_copy(
-                update={"effect_states": (*retained[:insertion], effect, *retained[insertion:])}
+                update={
+                    "effect_states": (*retained[:insertion], burning_effect, *retained[insertion:])
+                }
             )
         return TurnPhaseEvaluation(
             TurnEvaluation(
@@ -425,9 +429,14 @@ def _evaluate_turn_phases(
         CombatComputation(snapshot, rng, passive_walk_bonuses=passive_walk_bonuses)
         if computation_type is CombatComputation
         else SpeedEffectComputation(
-            snapshot, rng, boundary_effect_order=source_snapshot.effect_states
+            snapshot,
+            rng,
+            boundary_effect_order=tuple(
+                None if effect is burning_effect else effect_identity(effect)
+                for effect in source_snapshot.effect_states
+            ),
         )
-        if computation_type is SpeedEffectComputation and burning
+        if computation_type is SpeedEffectComputation and burning_effect is not None
         else computation_type(snapshot, rng)
     )
     _run_phases(computation, actor_id, phase, start_effect, complete_profile=not burning)

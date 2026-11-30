@@ -15,7 +15,6 @@ from dnd5e_engine.effect_identity import (
     EffectIdentity,
     allocate_effect_instance_id,
     effect_identity,
-    effect_reference,
 )
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_delta import (
@@ -403,7 +402,7 @@ class SpeedEffectComputation(CombatComputation):
         rng: random.Random,
         *,
         creation_id: str | None = None,
-        boundary_effect_order: tuple[EffectState, ...] | None = None,
+        boundary_effect_order: tuple[EffectIdentity | None, ...] | None = None,
     ) -> None:
         """Keep the active effect and any admitted creation ID local to this evaluation."""
         super().__init__(snapshot, rng)
@@ -466,22 +465,15 @@ class SpeedEffectComputation(CombatComputation):
         actor_id: str,
         start_effect: Callable[[CombatComputation, str], None] | None,
     ) -> None:
-        """Visit the supplied effect list in order when start damage composes with speed."""
+        """Visit effects in order, using the None position for the separated callback."""
         if start_effect is None or self.boundary_effect_order is None:
             super().resolve_turn_start_effects(actor_id, start_effect)
             return
-        applied_damage = False
-        for effect in self.boundary_effect_order:
-            identity = effect_reference(
-                effect.target_id, effect.id, effect.origin, effect.effect_instance_id
-            )
-            if identity in self.effects:
-                self._settle_speed_boundary(actor_id, "turn_start", only=identity)
-            elif effect.target_id == actor_id and not applied_damage:
+        for identity in self.boundary_effect_order:
+            if identity is None:
                 start_effect(self, actor_id)
-                applied_damage = True
-        if not applied_damage:
-            start_effect(self, actor_id)
+            elif identity in self.effects:
+                self._settle_speed_boundary(actor_id, "turn_start", only=identity)
 
     def _settle_speed_boundary(
         self, actor_id: str, phase: TurnClockPhase, *, only: EffectIdentity | None = None

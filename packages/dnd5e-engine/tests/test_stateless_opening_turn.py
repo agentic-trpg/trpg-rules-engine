@@ -169,7 +169,10 @@ def test_removed_earlier_effect_does_not_take_burnings_position():
     )
 
 
-def test_two_burning_recipients_with_speed_clock_only_damage_the_actual_entrant():
+@pytest.mark.parametrize("burning_before_speed", [False, True])
+def test_two_burning_recipients_with_speed_clock_only_damage_the_actual_entrant(
+    burning_before_speed,
+):
     request = cast_request()
     ruleset = _duration_ruleset("target", "turn_start")
     snapshot, clock = with_longstrider(
@@ -180,6 +183,15 @@ def test_two_burning_recipients_with_speed_clock_only_damage_the_actual_entrant(
     )
     request = with_burning(request, ruleset, FOE, HERO, hp=10)
     request = with_burning(request, ruleset, HERO, FOE, hp=10)
+    if burning_before_speed:
+        speed, hero_burning, foe_burning = request.state_snapshot.effect_states
+        request = request.model_copy(
+            update={
+                "state_snapshot": request.state_snapshot.model_copy(
+                    update={"effect_states": (hero_burning, speed, foe_burning)}
+                )
+            }
+        )
     before = request.state_snapshot
     proposal = evaluate_opening(request, ruleset)
     evaluation = proposal.evaluation
@@ -192,8 +204,12 @@ def test_two_burning_recipients_with_speed_clock_only_damage_the_actual_entrant(
     ]
     assert (damage.target_id, damage.source_actor_id) == (HERO, FOE)
     assert expiry.effect_instance_id == clock.identity[-1]
-    assert evaluation["proposed_events"].index(expiry) < evaluation["proposed_events"].index(damage)
-    assert proposal.candidate_state.effect_states == before.effect_states[1:]
+    assert (
+        evaluation["proposed_events"].index(damage) < evaluation["proposed_events"].index(expiry)
+    ) == burning_before_speed
+    assert proposal.candidate_state.effect_states == tuple(
+        effect for effect in before.effect_states if effect.id == "effect:burning."
+    )
 
 
 @pytest.mark.parametrize("seconds", [1, 7])

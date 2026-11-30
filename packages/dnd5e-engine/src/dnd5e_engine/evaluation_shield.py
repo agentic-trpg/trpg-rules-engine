@@ -9,6 +9,7 @@ from dnd5e_srd_data.schema.common import ReactionTriggerKind, UtilityActivity
 from dnd5e_engine.activities.build_context import build_activity_context
 from dnd5e_engine.activities.context import AttackHitContext
 from dnd5e_engine.activities.resolver import resolve_activity
+from dnd5e_engine.effect_identity import effect_reference
 from dnd5e_engine.evaluation_burning import (
     BurningApplication,
     apply_burning_turn_start,
@@ -269,11 +270,16 @@ class ShieldComputation(CombatComputation):
     def on_turn_start(self, actor_id: str) -> None:
         """Settle matching start effects in supplied authority-list order."""
         pending = self.state.reaction_effects_pending_expiry.get(actor_id, [])
+        active_ids = {
+            effect_reference(effect.target_id, effect.id, effect.origin, effect.effect_instance_id)
+            for effect in self.effects
+        }
         # The persisted effect list is the authority for this one start boundary.
         # Each entry observes the candidate left by the preceding entry.
         for active_entry in tuple(self.effects):
             identity = (active_entry.target_id, active_entry.id, active_entry.origin)
-            if active_entry.target_id != actor_id or active_entry not in self.effects:
+            reference = effect_reference(*identity, active_entry.effect_instance_id)
+            if active_entry.target_id != actor_id or reference not in active_ids:
                 continue
             selected = self.burning_sources.get(actor_id)
             if selected is not None and active_entry == selected.effect:
@@ -291,6 +297,7 @@ class ShieldComputation(CombatComputation):
                 }
             )
             self.effects = [e for e in self.effects if (e.target_id, e.id, e.origin) != identity]
+            active_ids.discard(reference)
             self.state = self.state.model_copy(
                 update={
                     "conditions_by_effect": tuple(

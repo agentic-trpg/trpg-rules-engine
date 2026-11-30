@@ -30,6 +30,7 @@ from dnd5e_engine.evaluation_contracts import (
     SpellWillingnessChoice,
 )
 from dnd5e_engine.evaluation_delta import StateDelta
+from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_preflight import template_support_failure
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError, attack_delta
 from dnd5e_engine.evaluation_rng import RNGContext, RNGTransition
@@ -299,15 +300,22 @@ def _evaluate_turn_phases(
         """Return the guarded proposal and restore separately dispatched input effects."""
         candidate = result.candidate_state
         if burning and computation.snapshot is not source_snapshot:
-            retained = list(candidate.effect_states)
-            original = source_snapshot.effect_states
-            for index, effect in enumerate(original):
-                if effect_identity(effect) not in all_burning:
-                    continue
-                preceding = {effect_identity(previous) for previous in original[:index]}
-                insertion = sum(effect_identity(current) in preceding for current in retained)
-                retained.insert(insertion, effect)
-            candidate = candidate.model_copy(update={"effect_states": tuple(retained)})
+            retained = candidate.effect_states
+            retained_ids = {effect_identity(effect) for effect in retained}
+            positions: list[list[EffectState]] = [[] for _ in range(len(retained) + 1)]
+            prior_retained = 0
+            for effect in source_snapshot.effect_states:
+                identity = effect_identity(effect)
+                if identity in all_burning:
+                    positions[prior_retained].append(effect)
+                elif identity in retained_ids:
+                    prior_retained += 1
+            restored = []
+            for index, effect in enumerate(retained):
+                restored.extend(positions[index])
+                restored.append(effect)
+            restored.extend(positions[-1])
+            candidate = candidate.model_copy(update={"effect_states": tuple(restored)})
         return TurnPhaseEvaluation(
             TurnEvaluation(
                 status="accepted",

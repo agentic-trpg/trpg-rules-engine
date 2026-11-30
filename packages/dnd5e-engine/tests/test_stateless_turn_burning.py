@@ -284,6 +284,32 @@ def test_removing_newest_burning_reselects_the_surviving_instance():
     assert selected[HERO].source_id == FOE
 
 
+def test_many_independent_burning_instances_keep_their_order_and_damage_once():
+    request, loader = burning_case(hp=10)
+    snapshot = request.state_snapshot
+    (template,) = snapshot.effect_states
+    effects = tuple(
+        template.model_copy(update={"effect_instance_id": f"burning-instance:{index}"})
+        for index in range(64)
+    )
+    request = request.model_copy(
+        update={"state_snapshot": snapshot.model_copy(update={"effect_states": effects})}
+    )
+    proposal = evaluate_turn_candidate(request, loader)
+    assert proposal.evaluation["status"] == "accepted", proposal.evaluation["error"]
+    assert proposal.candidate_state.effect_states == effects
+    assert (
+        len(
+            [
+                event
+                for event in proposal.evaluation["proposed_events"]
+                if isinstance(event, DamageApplied)
+            ]
+        )
+        == 1
+    )
+
+
 @pytest.mark.parametrize("mutation", ["duplicate_instance", "duplicate_identity", "bad_second"])
 def test_multiple_burning_validates_every_instance_before_rng(mutation):
     request, loader = burning_case(hp=10)

@@ -82,7 +82,9 @@ def burning_turn_input(
             instance_ids.add(effect.effect_instance_id)
         validated.append(BurningApplication(effect=effect, source_id=source_id))
     selected = {application.effect.target_id: application for application in validated}
-    remaining = tuple(e for e in snapshot.effect_states if e not in burning)
+    remaining = tuple(
+        effect for effect in snapshot.effect_states if effect_identity(effect) not in identities
+    )
     return snapshot.model_copy(update={"effect_states": remaining}), selected
 
 

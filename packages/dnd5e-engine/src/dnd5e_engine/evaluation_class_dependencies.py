@@ -312,6 +312,7 @@ def operation_dependencies(
     reviewed_region_conditions: bool = False,
     allow_stowed_healing_potions: bool = False,
     reviewed_class_lifecycle: bool = False,
+    reviewed_life_cleric: bool = False,
     reviewed_closure: bool = False,
     reviewed_dying: bool = False,
 ) -> str | None:
@@ -322,6 +323,7 @@ def operation_dependencies(
     neutral turn checks; callers opt in without enabling movement geometry.
     Any world effect must already have been verified by the requesting operation.
     Plain Pass can keep reviewed stowed healing potions in the equipment closure.
+    Foundation admission may opt in to the reviewed Life Cleric used by Cure Wounds.
     Foundation admission and neutral Pass can opt in to the reviewed Lore Bard.
     Modern closure can retain the reviewed Wizard pouch and terminal conditions.
     The Aid overlay can admit its reviewed Life Cleric in neutral Pass and closure.
@@ -375,9 +377,14 @@ def operation_dependencies(
             reviewed_lore_bard=reviewed_class_lifecycle,
             reviewed_life_healing=(
                 not attack
-                and (reviewed_class_lifecycle or reviewed_closure)
-                and type(loader) is FrozenRuleset
-                and loader.covers_spell_duration("aid")
+                and (
+                    reviewed_life_cleric
+                    or (
+                        (reviewed_class_lifecycle or reviewed_closure)
+                        and type(loader) is FrozenRuleset
+                        and loader.covers_spell_duration("aid")
+                    )
+                )
             ),
             reviewed_wizard_pouch=reviewed_closure,
         )

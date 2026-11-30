@@ -1,5 +1,7 @@
 """Bind the effective typed corpus, including overlays, before evaluation."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 from collections.abc import Mapping
@@ -7,7 +9,7 @@ from datetime import date, datetime
 from enum import Enum
 from threading import Lock
 from types import MappingProxyType
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from dnd5e_srd_data.frozen import FrozenAssetLoader
 from dnd5e_srd_data.loader import AssetLoader, BundledAssetLoader, Category
@@ -16,6 +18,9 @@ from pydantic import BaseModel, Field, model_validator
 
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.turn_rules import ROUND_DURATION_SECONDS
+
+if TYPE_CHECKING:
+    from dnd5e_engine.evaluation_healing_rule import HealingExecutionRule
 
 EVALUATOR_VERSION = "dnd5e-evaluation/79"
 RULESET_ID = "dnd-2024-srd-5.2.1"
@@ -48,7 +53,7 @@ class SpellDurationOverlay(EvaluationModel):
     overrides: dict[DurationSpell, SpellDurationPolicy] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def validate_scope(self) -> "SpellDurationOverlay":
+    def validate_scope(self) -> SpellDurationOverlay:
         """Reject ambiguous coverage and overrides outside that coverage."""
         if len(set(self.applies_to)) != len(self.applies_to):
             raise ValueError("spell duration scope contains duplicate spells")
@@ -111,7 +116,11 @@ def canonical_bytes(value: Any) -> bytes:
     return _encode(_canonical(value)).encode("utf-8")
 
 
-def _compute_binding(loader: AssetLoader, overlay: RulesetOverlay | None = None) -> RulesetBinding:
+def _compute_binding(
+    loader: AssetLoader,
+    overlay: RulesetOverlay | None = None,
+    healing_execution: HealingExecutionRule | None = None,
+) -> RulesetBinding:
     """Hash every effective category/slug and its actual typed content.
 
     Loaders must enumerate their entire effective corpus, including homebrew and
@@ -146,6 +155,7 @@ def _compute_binding(loader: AssetLoader, overlay: RulesetOverlay | None = None)
         loader.get_trait,
     )
     corpus = []
+    has_cure_wounds = False
     for category, getter in zip(categories, methods, strict=True):
         slugs = loader.list_slugs(category)
         if len(slugs) != len(set(slugs)):
@@ -162,12 +172,22 @@ def _compute_binding(loader: AssetLoader, overlay: RulesetOverlay | None = None)
                 ):
                     raise RulesetBindingError("effective typed item accessors disagree")
             corpus.append([category, slug, _canonical(asset)])
+            if category == "spells" and slug == "cure-wounds":
+                has_cure_wounds = True
     bound_content: Any = corpus
     if overlay is not None:
         overlay_data = _canonical(overlay)
         if not overlay.spell_turn_clocks:
             del overlay_data["spell_turn_clocks"]
         bound_content = {"assets": corpus, "overlay": overlay_data}
+    if has_cure_wounds:
+        from dnd5e_engine.evaluation_healing_rule import bundled_healing_execution
+
+        if overlay is None:
+            bound_content = {"assets": corpus}
+        bound_content["spell_execution"] = _canonical(
+            healing_execution if healing_execution is not None else bundled_healing_execution()
+        )
     digest = hashlib.sha256(_encode(bound_content).encode("utf-8")).hexdigest()
     return RulesetBinding(
         ruleset_id=RULESET_ID, data_revision=f"sha256:{digest}", evaluator_version=EVALUATOR_VERSION
@@ -177,30 +197,53 @@ def _compute_binding(loader: AssetLoader, overlay: RulesetOverlay | None = None)
 class FrozenRuleset(FrozenAssetLoader):
     """A detached effective corpus and its locally computed, verified identity."""
 
-    __slots__ = ("__binding", "__spell_durations", "__spell_turn_clocks")
+    __slots__ = ("__binding", "__healing_execution", "__spell_durations", "__spell_turn_clocks")
     __binding: RulesetBinding
     __spell_durations: Mapping[str, SpellDurationPolicy]
     __spell_turn_clocks: Mapping[str, SpellTurnClock]
+    __healing_execution: HealingExecutionRule
 
-    def __init__(self, source: AssetLoader, *, overlay: RulesetOverlay | None = None) -> None:
+    def __init__(
+        self,
+        source: AssetLoader,
+        *,
+        overlay: RulesetOverlay | None = None,
+        healing_execution: HealingExecutionRule | None = None,
+    ) -> None:
         """Capture a detached effective dataset and compute its trusted rules binding.
 
         Invalid corpus/identity input becomes RulesetBindingError before the binding is
         published. The base loader retains private parsed assets and returns defensive
         copies; freezing does not create a cache of action evaluation results.
         """
+        from dnd5e_engine.evaluation_healing_rule import (
+            HealingExecutionRule,
+            bundled_healing_execution,
+        )
+
         try:
             super().__init__(source)
             if overlay is not None:
                 overlay = RulesetOverlay.model_validate(overlay)
             durations = _admit_spell_durations(self, overlay)
             turn_clocks = _admit_spell_turn_clocks(overlay, durations)
-            binding = _compute_binding(self) if overlay is None else _compute_binding(self, overlay)
+            if healing_execution is not None:
+                if self.get_spell("cure-wounds") is None:
+                    raise RulesetBindingError("healing execution requires the bound Cure Wounds")
+                healing_execution = HealingExecutionRule.model_validate(healing_execution)
+            else:
+                healing_execution = bundled_healing_execution()
+            binding = _compute_binding(self, overlay, healing_execution)
         except ValueError as exc:
             raise RulesetBindingError(str(exc)) from exc
         object.__setattr__(self, "_FrozenRuleset__binding", binding)
         object.__setattr__(self, "_FrozenRuleset__spell_durations", durations)
         object.__setattr__(self, "_FrozenRuleset__spell_turn_clocks", turn_clocks)
+        object.__setattr__(self, "_FrozenRuleset__healing_execution", healing_execution)
+
+    def healing_execution(self) -> HealingExecutionRule:
+        """Return the detached Cure Wounds recipe included in the effective revision."""
+        return self.__healing_execution.model_copy(deep=True)
 
     def spell_duration_policy(self, spell_id: str) -> SpellDurationPolicy:
         """Read a covered spell's effective policy from the detached snapshot."""
@@ -271,15 +314,31 @@ def _admit_spell_turn_clocks(
     return MappingProxyType(dict(clocks))
 
 
-def freeze_ruleset(loader: AssetLoader, *, overlay: RulesetOverlay | None = None) -> FrozenRuleset:
+def freeze_ruleset(
+    loader: AssetLoader,
+    *,
+    overlay: RulesetOverlay | None = None,
+    healing_execution: HealingExecutionRule | None = None,
+) -> FrozenRuleset:
     """Validate/copy a stable source once; retain and reuse the returned loader.
 
     Caller owns synchronization of mutable sources during construction. No
     per-source/session global cache is retained. Editing requires a new dataset.
     """
-    if type(loader) is FrozenRuleset and overlay is None:
+    if type(loader) is FrozenRuleset and overlay is None and healing_execution is None:
         return loader
-    return FrozenRuleset(loader, overlay=overlay)
+    return FrozenRuleset(loader, overlay=overlay, healing_execution=healing_execution)
+
+
+def spell_healing_execution(loader: AssetLoader, spell_id: str) -> HealingExecutionRule | None:
+    """Select the healing recipe under the supplied ruleset and exact spell identity."""
+    if spell_id != "cure-wounds":
+        return None
+    if type(loader) is FrozenRuleset:
+        return loader.healing_execution()
+    from dnd5e_engine.evaluation_healing_rule import bundled_healing_execution
+
+    return bundled_healing_execution()
 
 
 _DEFAULT_LOCK = Lock()

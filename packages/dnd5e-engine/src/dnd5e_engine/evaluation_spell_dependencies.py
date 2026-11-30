@@ -38,6 +38,7 @@ def invocation_dependencies(
     damaging: bool,
     ordinary_spell: bool = False,
     lore_healing_caster_id: str | None = None,
+    cure_wounds_caster_id: str | None = None,
 ) -> str | None:
     """Check invocation dependencies, allowing stowed stock for ordinary instant spells."""
     if not damaging:
@@ -47,6 +48,7 @@ def invocation_dependencies(
             target_id,
             allow_stowed_healing_potions=ordinary_spell,
             lore_healing_caster_id=lore_healing_caster_id,
+            cure_wounds_caster_id=cure_wounds_caster_id,
         )
     if snapshot.combat_state.pending_reactions:
         return "instant damage spell reactions are not migrated"
@@ -79,6 +81,7 @@ def healing_dependencies(
     *,
     allow_stowed_healing_potions: bool = False,
     lore_healing_caster_id: str | None = None,
+    cure_wounds_caster_id: str | None = None,
 ) -> str | None:
     """Check shared invocation dependencies and optionally admit canonical stowed potions."""
     if failure := reaction_dependencies(snapshot, loader):
@@ -101,6 +104,7 @@ def healing_dependencies(
             equipped=True,
             allow_stowed_healing_potions=actor_has_stowed_stock,
             reviewed_lore_bard=actor.entity_id == lore_healing_caster_id,
+            reviewed_life_healing=actor.entity_id == cure_wounds_caster_id,
         ):
             return f"unreviewed spell component/equipment profile: {failure}"
         if not (actor.class_slug or actor.classes) and (
@@ -128,5 +132,8 @@ def healing_dependencies(
         return None
 
     return snapshot_support_failure(
-        snapshot, actor_dependencies=dependencies, reviewed_reactions=True
+        snapshot,
+        actor_dependencies=dependencies,
+        reviewed_reactions=True,
+        reviewed_dying=cure_wounds_caster_id is not None,
     )

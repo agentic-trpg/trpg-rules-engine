@@ -18,6 +18,7 @@ from dnd5e_engine.evaluation_delta import (
     ResourceUpdate,
     SlotSpendLedgerUpdate,
 )
+from dnd5e_engine.evaluation_healing_execution import PreparedHealing
 from dnd5e_engine.evaluation_resources import FeatureResource, ResourceState, SlotResource
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
@@ -272,6 +273,24 @@ def apply_healing(snapshot, result, *, world_version=None):
     return CombatSnapshot.model_validate(value)
 
 
+def legacy_healing_evidence(events):
+    """Compare legacy event fields and require the new combat healing dice evidence."""
+    normalized = []
+    for event in events:
+        if isinstance(event, HealingApplied):
+            assert event.roll_detail is not None
+            assert len(event.roll_detail.dice) == 2
+            assert all(die.die_size == 8 for die in event.roll_detail.dice)
+            assert (
+                sum(die.face for die in event.roll_detail.dice)
+                + sum(addend.value for addend in event.roll_detail.fixed_addends)
+                == event.amount
+            )
+            event = event.model_copy(update={"roll_detail": None})
+        normalized.append(event)
+    return tuple(normalized)
+
+
 @pytest.mark.parametrize("feature", [False, True])
 @pytest.mark.parametrize("seed", [0, 1, 5, 31])
 def test_actual_class_full_legacy_state_event_rng_parity(feature, seed, monkeypatch):
@@ -303,7 +322,7 @@ def test_actual_class_full_legacy_state_event_rng_parity(feature, seed, monkeypa
             after.combat_state.current_turn_index
             == request.state_snapshot.combat_state.current_turn_index
         )
-        assert result.proposed_events == tuple(
+        assert legacy_healing_evidence(result.proposed_events) == tuple(
             event
             for event in live.event_log
             if event.type not in {"turn_phase", "turn_ended", "turn_started", "round_started"}
@@ -537,13 +556,16 @@ def test_complete_spell_eligibility(problem, monkeypatch):
 def test_resolver_failure_rolls_back_all_local_changes(cancel, feature, monkeypatch):
     request, loader, _, _ = healing_case(feature=feature)
     original = deepcopy(request)
-    real = evaluation_spells.resolve_activity
+    owner, method = (
+        (evaluation_spells, "resolve_activity") if feature else (PreparedHealing, "execute")
+    )
+    real = getattr(owner, method)
 
     def explode(activity, ctx):
         real(activity, ctx)
         raise asyncio.CancelledError() if cancel else RuntimeError("after heal")
 
-    monkeypatch.setattr(evaluation_spells, "resolve_activity", explode)
+    monkeypatch.setattr(owner, method, explode)
     with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
         execute(request, loader)
     assert request == original
@@ -585,7 +607,8 @@ def test_npc_uses_same_real_class_mechanics(feature, monkeypatch):
         result = execute(request, loader)
     assert result.status == "accepted"
     after = apply_healing(request.state_snapshot, result)
-    assert result.proposed_events == tuple(
+    actual = result.proposed_events if feature else legacy_healing_evidence(result.proposed_events)
+    assert actual == tuple(
         event
         for event in live.event_log
         if feature

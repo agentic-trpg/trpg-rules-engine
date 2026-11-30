@@ -8,6 +8,7 @@ that this vertical slice cannot yet execute; this is not a general combat runtim
 import random
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from dnd5e_engine.activities.context import DamageInstanceContext
 from dnd5e_engine.activities.effects import is_condition_immune
@@ -55,6 +56,9 @@ from dnd5e_engine.turn_rules import (
     next_turn_index,
 )
 from dnd5e_engine.types.combat import Combatant
+
+if TYPE_CHECKING:
+    from dnd5e_engine.evaluation_healing_execution import HealingExecution
 
 
 class TurnNoProgressError(ValueError):
@@ -232,6 +236,48 @@ class CombatComputation:
             )
 
         self.sample_event(event, index)
+
+    def apply_healing(self, healing: "HealingExecution") -> None:
+        """Adopt executed healing and its precise life changes into the combat candidate."""
+        from dnd5e_engine.evaluation_delta import ConditionsUpdate, DeathStateUpdate
+
+        if healing.event is None:
+            return
+        target_id = healing.event.target_id
+        self.emit(healing.event)
+        target = self.actors[target_id]
+        if target.hp_current != healing.resulting_hp:
+            raise RuntimeError("healing outcome disagrees with the combat candidate")
+        for change in healing.life_changes:
+            if isinstance(change, DeathStateUpdate):
+                restored = change.value.death_saves
+                self.actors[target_id] = self.actors[target_id].model_copy(
+                    update={"death_saves": restored.model_dump() if restored is not None else {}}
+                )
+            if isinstance(change, ConditionsUpdate):
+                self.actors[target_id] = self.actors[target_id].model_copy(
+                    update={
+                        "conditions": [
+                            condition
+                            for condition in self.actors[target_id].conditions
+                            if any(
+                                condition.model_dump() == kept.model_dump() for kept in change.value
+                            )
+                        ]
+                    }
+                )
+                ledger = self.state.movement_ledgers[target_id]
+                self.actors[target_id] = self.actors[target_id].model_copy(
+                    update={
+                        "movement_remaining": ledger.remaining(
+                            self.speed(self.actors[target_id], ledger.active_mode)
+                        )
+                    }
+                )
+                event = ConditionRemoved(target_id=target_id, condition="unconscious")
+                index = len(self.events)
+                self.events.append(event)
+                self.sample_event(event, index)
 
     def fold_death(self, event: Death, killer: str | None) -> None:
         """Update candidate actor/death records, ignoring an already recorded death."""

@@ -74,6 +74,7 @@ def _closure_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> s
         reviewed_world_effects=bool(overlay_effects)
         and len(overlay_effects) == len(snapshot.effect_states),
         reviewed_region_conditions=supports_fixed_combat_regions(snapshot, loader),
+        allow_authored_cover=True,
     ) or template_support_failure(snapshot, loader)
 
 

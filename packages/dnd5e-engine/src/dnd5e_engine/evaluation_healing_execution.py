@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 from random import Random
-from typing import Literal, cast
+from typing import Literal
 
 from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_srd_data.schema.monster import MonsterTraitMechanic
@@ -28,7 +28,6 @@ from dnd5e_engine.evaluation_healing_rule import (
 from dnd5e_engine.evaluation_resources import SlotResource
 from dnd5e_engine.evaluation_state import CharacterStateV2, CombatSnapshot, NonCombatSnapshot
 from dnd5e_engine.events import (
-    Ability,
     HealingApplied,
     HealingDieDraw,
     HealingRollDetail,
@@ -244,11 +243,7 @@ def cure_wounds_facts(
     from dnd5e_engine.evaluation_exploration_healing import exploration_healing_maximizes
 
     ability = actor.spellcasting_ability
-    modifier = (
-        ability_modifier_of(combatant(actor), cast(Ability, ability))
-        if ability in ABILITY_CODES
-        else None
-    )
+    modifier = ability_modifier_of(combatant(actor), ability) if ability in ABILITY_CODES else None
     # This feature applies when a slotted spell restores HP on the caster's turn.
     bonus = (
         2 + payment.expected.level

@@ -16,6 +16,7 @@ from dnd5e_engine.evaluation_delta import CombatClose, EffectLifecycleUpdate
 from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
+from dnd5e_engine.evaluation_turn import evaluate_turn_candidate
 from dnd5e_engine.events import DamageApplied, DeathSaveRolled, EffectExpired, TurnPhase
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_stateless_attack import apply_delta, execute
@@ -193,6 +194,19 @@ def test_burning_refuses_unverified_facts_without_results(mutation):
     assert result.error.code == "turn.burning"
     assert result.proposed_events == ()
     assert result.state_delta is result.rng_transition is None
+
+
+def test_burning_keeps_valid_runtime_instance_identity_through_pass():
+    request, loader = burning_case(hp=10)
+    snapshot = request.state_snapshot
+    (effect,) = snapshot.effect_states
+    identified = effect.model_copy(update={"effect_instance_id": "effect-instance:burning:1"})
+    snapshot = snapshot.model_copy(update={"effect_states": (identified,)})
+    request = request.model_copy(update={"state_snapshot": snapshot})
+    proposal = evaluate_turn_candidate(request, loader)
+    assert proposal.evaluation["status"] == "accepted", proposal.evaluation["error"]
+    assert proposal.candidate_state.effect_states == (identified,)
+    assert apply_delta(snapshot, execute(request, loader)).effect_states == (identified,)
 
 
 @pytest.mark.parametrize("target", [HERO, FOE])

@@ -265,7 +265,6 @@ def _evaluate_turn_phases(
         ShieldComputation,
         has_shield,
         shield_delta,
-        shield_graph,
         shield_support_failure,
     )
 
@@ -288,7 +287,7 @@ def _evaluate_turn_phases(
     ) -> TurnPhaseEvaluation:
         """Return the guarded proposal and restore separately dispatched input effects."""
         candidate = result.candidate_state
-        if phase != "pass" and burning and computation.snapshot is not source_snapshot:
+        if burning and computation.snapshot is not source_snapshot:
             retained = candidate.effect_states
             original = source_snapshot.effect_states
             processed = snapshot.effect_states
@@ -296,7 +295,8 @@ def _evaluate_turn_phases(
             before = original[: original.index(effect)]
             insertion = sum(
                 any(
-                    (e.target_id, e.id, e.origin) == (old.target_id, old.id, old.origin)
+                    (e.target_id, e.id, e.origin, e.effect_instance_id)
+                    == (old.target_id, old.id, old.origin, old.effect_instance_id)
                     for old in before
                 )
                 for e in retained
@@ -319,13 +319,6 @@ def _evaluate_turn_phases(
 
     haste_effect = has_haste_effects(snapshot)
     shield_effect = has_shield(snapshot)
-    if burning and (
-        (snapshot.effect_states and not (haste_effect or shield_effect))
-        or state.concentration_chain
-    ):
-        return _refuse(
-            "unsupported", "turn.burning", "Burning composes with a plain turn, Lethargy or Shield"
-        )
     if haste_effect:
         if schema_version != "engine-evaluation/30":
             return _refuse("unsupported", "turn.haste", "Haste turns require evaluation/30")
@@ -357,10 +350,6 @@ def _evaluate_turn_phases(
         failure = shield_support_failure(snapshot, loader, turn=True) or template_support_failure(
             snapshot, loader
         )
-        if not failure and burning:
-            graph = shield_graph(snapshot)
-            if graph is None or graph.expiry_owner_id not in burning:
-                failure = "Burning requires a retained Shield graph on its TurnStart owner"
         if failure:
             return _refuse("unsupported", "turn.shield", failure)
         rng = rng_context.state.restore()
@@ -435,6 +424,10 @@ def _evaluate_turn_phases(
     computation = (
         CombatComputation(snapshot, rng, passive_walk_bonuses=passive_walk_bonuses)
         if computation_type is CombatComputation
+        else SpeedEffectComputation(
+            snapshot, rng, boundary_effect_order=source_snapshot.effect_states
+        )
+        if computation_type is SpeedEffectComputation and burning
         else computation_type(snapshot, rng)
     )
     _run_phases(computation, actor_id, phase, start_effect, complete_profile=not burning)

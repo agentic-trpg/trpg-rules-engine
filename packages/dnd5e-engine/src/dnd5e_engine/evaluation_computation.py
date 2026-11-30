@@ -159,6 +159,18 @@ class CombatComputation:
         """Apply start mechanics before budget reset and return any event for the start phase."""
         return None
 
+    def resolve_turn_start_effects(
+        self,
+        actor_id: str,
+        start_effect: Callable[["CombatComputation", str], None] | None,
+    ) -> None:
+        """Run admitted start mechanics before the actor receives fresh budgets."""
+        start_event = self.on_turn_start(actor_id)
+        if start_event is not None:
+            self.emit(start_event)
+        if start_effect is not None:
+            start_effect(self, actor_id)
+
     def emit(self, event: CombatEvent) -> None:
         """Append an event and fold its mechanics into this computation's candidate state.
 
@@ -563,11 +575,7 @@ class CombatComputation:
                 },
             }
         )
-        start_event = self.on_turn_start(next_actor)
-        if start_event is not None:
-            self.emit(start_event)
-        if start_effect is not None:
-            start_effect(self, next_actor)
+        self.resolve_turn_start_effects(next_actor, start_effect)
         self.actors[next_actor] = fresh_turn_budget(
             self.actors[next_actor], effective_speed=self.speed(self.actors[next_actor])
         )

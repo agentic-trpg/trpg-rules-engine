@@ -24,7 +24,7 @@ from tests.test_stateless_attack import apply_delta
 from tests.test_stateless_elapsed_duration_clock import _duration_ruleset, with_longstrider
 from tests.test_stateless_spell_speed_effect import cast_request
 from tests.test_stateless_turn import turn_case
-from tests.test_stateless_turn_burning import burning_case
+from tests.test_stateless_turn_burning import burning_case, with_burning
 
 
 def evaluate_opening(request, loader, snapshot=None):
@@ -82,6 +82,54 @@ def test_first_burning_turn_adopts_entry_life_before_damage(seed, dying, hit_poi
     assert evaluation["rng_transition"].state_changed
     evaluation["rng_transition"].verify_input(request.rng_context)
     assert snapshot == before
+
+
+@pytest.mark.parametrize("seconds,burning_first", [(1, False), (1, True), (7, False)])
+def test_first_turn_burning_with_converted_longstrider_keeps_both_results(seconds, burning_first):
+    request = cast_request()
+    ruleset = _duration_ruleset("target", "turn_start")
+    snapshot, clock = with_longstrider(
+        request.state_snapshot, ruleset, source=FOE, target=HERO, seconds=seconds
+    )
+    request = request.model_copy(
+        update={"ruleset_binding": ruleset.binding, "state_snapshot": snapshot}
+    )
+    request = with_burning(request, ruleset, FOE, HERO, hp=10)
+    if burning_first:
+        effects = request.state_snapshot.effect_states
+        request = request.model_copy(
+            update={
+                "state_snapshot": request.state_snapshot.model_copy(
+                    update={"effect_states": (effects[-1], *effects[:-1])}
+                )
+            }
+        )
+    snapshot = request.state_snapshot
+    result = evaluate_opening(request, ruleset)
+    evaluation = result.evaluation
+    assert evaluation["status"] == "accepted", evaluation["error"]
+    assert len([e for e in evaluation["proposed_events"] if isinstance(e, DamageApplied)]) == 1
+    if seconds == 1:
+        damage = next(e for e in evaluation["proposed_events"] if isinstance(e, DamageApplied))
+        expiry = next(e for e in evaluation["proposed_events"] if isinstance(e, EffectExpired))
+        assert (
+            evaluation["proposed_events"].index(damage)
+            < evaluation["proposed_events"].index(expiry)
+        ) == burning_first
+    candidate = result.candidate_state
+    (clock_update,) = [
+        op
+        for op in evaluation["state_delta"].operations
+        if isinstance(op, CombatDurationClockUpdate)
+    ]
+    assert clock_update.expected == clock
+    hero = next(a for a in candidate.character_states if a.entity_id == HERO)
+    assert hero.hp_current < 10
+    assert hero.movement_remaining == hero.base_speed + (10 if seconds > 1 else 0)
+    assert len(candidate.effect_states) == (2 if seconds > 1 else 1)
+    assert len(candidate.duration_clocks) == (1 if seconds > 1 else 0)
+    if seconds > 1:
+        assert candidate.duration_clocks[0].identity == clock.identity
 
 
 @pytest.mark.parametrize("seconds", [1, 7])

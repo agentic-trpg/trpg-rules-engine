@@ -2,7 +2,7 @@
 
 import random
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
 from dnd5e_srd_data.loader import AssetLoader
@@ -15,6 +15,7 @@ from dnd5e_engine.effect_identity import (
     EffectIdentity,
     allocate_effect_instance_id,
     effect_identity,
+    effect_reference,
 )
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_delta import (
@@ -397,11 +398,17 @@ class SpeedEffectComputation(CombatComputation):
     """Keep active speed effects in authority order across one combat evaluation."""
 
     def __init__(
-        self, snapshot: CombatSnapshot, rng: random.Random, *, creation_id: str | None = None
+        self,
+        snapshot: CombatSnapshot,
+        rng: random.Random,
+        *,
+        creation_id: str | None = None,
+        boundary_effect_order: tuple[EffectState, ...] | None = None,
     ) -> None:
         """Keep the active effect and any admitted creation ID local to this evaluation."""
         super().__init__(snapshot, rng)
         self.creation_id = creation_id
+        self.boundary_effect_order = boundary_effect_order
         self.effects = {effect_identity(effect): effect for effect in snapshot.effect_states}
         self.duration_clocks = {clock.identity: clock for clock in snapshot.duration_clocks}
         from dnd5e_engine.evaluation_world_spell_modifiers import world_spell_combat_modifiers
@@ -454,12 +461,36 @@ class SpeedEffectComputation(CombatComputation):
         self._settle_speed_boundary(actor_id, "turn_start")
         return None
 
-    def _settle_speed_boundary(self, actor_id: str, phase: TurnClockPhase) -> None:
+    def resolve_turn_start_effects(
+        self,
+        actor_id: str,
+        start_effect: Callable[[CombatComputation, str], None] | None,
+    ) -> None:
+        """Visit the supplied effect list in order when start damage composes with speed."""
+        if start_effect is None or self.boundary_effect_order is None:
+            super().resolve_turn_start_effects(actor_id, start_effect)
+            return
+        applied_damage = False
+        for effect in self.boundary_effect_order:
+            identity = effect_reference(
+                effect.target_id, effect.id, effect.origin, effect.effect_instance_id
+            )
+            if identity in self.effects:
+                self._settle_speed_boundary(actor_id, "turn_start", only=identity)
+            elif effect.target_id == actor_id and not applied_damage:
+                start_effect(self, actor_id)
+                applied_damage = True
+        if not applied_damage:
+            start_effect(self, actor_id)
+
+    def _settle_speed_boundary(
+        self, actor_id: str, phase: TurnClockPhase, *, only: EffectIdentity | None = None
+    ) -> None:
         """Visit active passives in list order, settling each against the current candidate."""
         if phase == "turn_end" and not self.duration_clocks:
             return
         native = {record.identity: record for record in self.state.effect_lifecycles}
-        for identity in tuple(self.effects):
+        for identity in (only,) if only is not None else tuple(self.effects):
             if identity not in self.effects:
                 continue
             clock = self.duration_clocks.get(identity)

@@ -54,7 +54,8 @@ def burning_turn_input(
     active = passive_effect_to_active_effect(
         item.passive_effects[0], target_id=effect.target_id, caster_id=source_id
     )
-    if effect != effect_state(active.model_copy(update={"origin": effect.origin})):
+    expected = effect_state(active.model_copy(update={"origin": effect.origin}))
+    if effect != expected.model_copy(update={"effect_instance_id": effect.effect_instance_id}):
         raise ValueError("Burning application differs from its bound item effect")
     remaining = tuple(e for e in snapshot.effect_states if e != effect)
     return snapshot.model_copy(update={"effect_states": remaining}), {effect.target_id: source_id}

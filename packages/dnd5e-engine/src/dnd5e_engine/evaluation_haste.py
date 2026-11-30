@@ -78,7 +78,9 @@ def has_haste_effects(snapshot: CombatSnapshot) -> bool:
     )
 
 
-def _without_haste(snapshot: CombatSnapshot) -> CombatSnapshot:
+def _without_haste(
+    snapshot: CombatSnapshot, *, retain_life_conditions: bool = False
+) -> CombatSnapshot:
     """Expose the non-effect dependencies after separately validating the full Haste graph."""
     return snapshot.model_copy(
         update={
@@ -87,7 +89,13 @@ def _without_haste(snapshot: CombatSnapshot) -> CombatSnapshot:
                 actor.model_copy(
                     update={
                         "concentration_effect_id": None,
-                        "conditions": [],
+                        "conditions": [
+                            condition
+                            for condition in actor.conditions
+                            if condition.source_effect_id != LETHARGY_EFFECT_ID
+                        ]
+                        if retain_life_conditions
+                        else [],
                         **(
                             {"action_grants_spent": (), "action_grant_groups_spent": ()}
                             if snapshot.effect_states
@@ -109,7 +117,7 @@ def _without_haste(snapshot: CombatSnapshot) -> CombatSnapshot:
     )
 
 
-def _graph_failure(snapshot: CombatSnapshot) -> str | None:
+def _graph_failure(snapshot: CombatSnapshot, *, retain_life_conditions: bool = False) -> str | None:
     """Require the exact single effect, registered clock, conditions and concentration graph."""
     state = snapshot.combat_state
     if len(snapshot.effect_states) != 1 or len(state.conditions_by_effect) != 1:
@@ -155,11 +163,19 @@ def _graph_failure(snapshot: CombatSnapshot) -> str | None:
     spend_marks = (((parent.id, parent.origin),), (group,) if group is not None else ())
     for actor in actors.values():
         actual_marks = (actor.action_grants_spent, actor.action_grant_groups_spent)
+        conditions = actor.conditions
+        if retain_life_conditions:
+            conditions = [c for c in conditions if c.source_effect_id == effect.id]
+        excluded_life = not actor.is_alive or actor.entity_id in state.dead_ids
+        if retain_life_conditions:
+            # The Lethargy target's own deadline ends at death. A dead source
+            # can leave behind the bound follow-up on another living target.
+            excluded_life = actor.entity_id == target and excluded_life
+        else:
+            excluded_life = excluded_life or actor.hp_current <= 0
         if (
-            not actor.is_alive
-            or actor.hp_current <= 0
-            or actor.entity_id in state.dead_ids
-            or actor.conditions != (captured if actor.entity_id == target else [])
+            excluded_life
+            or conditions != (captured if actor.entity_id == target else [])
             or actor.concentration_effect_id
             != (effect.id if hasted and actor.entity_id == source else None)
             or (
@@ -172,7 +188,11 @@ def _graph_failure(snapshot: CombatSnapshot) -> str | None:
 
 
 def haste_support_failure(
-    snapshot: CombatSnapshot, loader: AssetLoader, *, attack: bool = False
+    snapshot: CombatSnapshot,
+    loader: AssetLoader,
+    *,
+    attack: bool = False,
+    actual_boundary: bool = False,
 ) -> str | None:
     """Check the exact Haste graph and supported remaining dependencies before evaluation."""
     reviewed = get_default_ruleset()
@@ -180,7 +200,14 @@ def haste_support_failure(
         "incapacitated"
     ) != reviewed.get_condition("incapacitated"):
         return "Haste spell or Incapacitated differs from the reviewed declaration"
-    if failure := _graph_failure(snapshot):
+    # A subsequent boundary receives independent life facts that an earlier
+    # phase has already adopted. Validate them in the ordinary Turn profile.
+    retain_life_conditions = (
+        actual_boundary
+        and len(snapshot.effect_states) == 1
+        and snapshot.effect_states[0].id == LETHARGY_EFFECT_ID
+    )
+    if failure := _graph_failure(snapshot, retain_life_conditions=retain_life_conditions):
         return failure
     if attack and snapshot.combat_state.concentration_chain:
         source = next(iter(snapshot.combat_state.concentration_chain))
@@ -189,7 +216,7 @@ def haste_support_failure(
             caster, loader, reviewed_identity=True, reviewed_concentration=True
         ):
             return failure
-    plain = _without_haste(snapshot)
+    plain = _without_haste(snapshot, retain_life_conditions=retain_life_conditions)
     return operation_dependencies(
         plain, loader, turn_lifecycle=True, movement=not attack, equipped=True, attack=attack
     ) or template_support_failure(plain, loader)

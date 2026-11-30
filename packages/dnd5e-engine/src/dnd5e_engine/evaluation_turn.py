@@ -483,7 +483,7 @@ def _evaluate_turn_phases(
     if haste_effect:
         if schema_version != "engine-evaluation/30":
             return _refuse("unsupported", "turn.haste", "Haste turns require evaluation/30")
-        if failure := haste_support_failure(snapshot, loader):
+        if failure := haste_support_failure(snapshot, loader, actual_boundary=boundary is not None):
             return _refuse("unsupported", "turn.haste", failure)
         rng = rng_context.state.restore()
         haste = HasteComputation(snapshot, rng)

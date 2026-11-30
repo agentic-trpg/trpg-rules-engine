@@ -8,7 +8,7 @@ from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from pydantic import ValidationError
 
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
-from dnd5e_engine.evaluation_burning import burning_turn_input
+from dnd5e_engine.evaluation_burning import BURNING_EFFECT_ID, burning_turn_input
 from dnd5e_engine.evaluation_contracts import (
     CombatClosePayload,
     CombatIntentPayload,
@@ -18,7 +18,7 @@ from dnd5e_engine.evaluation_delta import CombatClose, EffectLifecycleUpdate
 from dnd5e_engine.evaluation_effects import effect_state
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
-from dnd5e_engine.evaluation_turn import evaluate_turn_candidate
+from dnd5e_engine.evaluation_turn import evaluate_turn_candidate, evaluate_turn_phase
 from dnd5e_engine.events import DamageApplied, DeathSaveRolled, EffectExpired, TurnPhase
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_stateless_attack import apply_delta, execute
@@ -351,8 +351,7 @@ def test_burning_keeps_valid_runtime_instance_identity_through_pass():
     assert apply_delta(snapshot, execute(request, loader)).effect_states == (identified,)
 
 
-@pytest.mark.parametrize("target", [HERO, FOE])
-def test_burning_with_lethargy_uses_turn_end_or_refuses_unrepresentable_closure(target):
+def burning_with_lethargy(target):
     request, base_loader = haste_case(target=target)
     loader = MemoryAssetLoader(
         items=[base_loader.get_item(s) for s in base_loader.list_slugs("items")]
@@ -375,6 +374,13 @@ def test_burning_with_lethargy_uses_turn_end_or_refuses_unrepresentable_closure(
     request = with_burning(request, loader, outgoing, target, hp=1).model_copy(
         update={"actor_id": outgoing, "payload": CombatIntentPayload(intent_type="pass")}
     )
+    return request, loader
+
+
+@pytest.mark.parametrize("target", [HERO, FOE])
+def test_burning_with_lethargy_uses_turn_end_or_refuses_unrepresentable_closure(target):
+    request, loader = burning_with_lethargy(target)
+    outgoing = request.actor_id
     result = execute(request, loader)
     if target == FOE:
         assert result.status == "unsupported", result.error
@@ -401,4 +407,85 @@ def test_burning_with_lethargy_uses_turn_end_or_refuses_unrepresentable_closure(
     [retained] = after.effect_states
     assert retained.origin == f"item:alchemists-fire:{outgoing}"
     hero = next(a for a in after.character_states if a.entity_id == HERO)
+    assert [c.condition for c in hero.conditions] == ["unconscious"]
+
+
+def test_burning_knockout_candidate_keeps_its_actual_lethargy_turn_end():
+    request, loader = burning_with_lethargy(HERO)
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    rng = request.rng_context
+
+    def phase(snapshot, actor_id, boundary, started_turn_serial, rng_context, *, status="accepted"):
+        result = evaluate_turn_phase(
+            snapshot,
+            actor_id=actor_id,
+            phase=boundary,
+            started_turn_serial=started_turn_serial,
+            schema_version=request.schema_version,
+            ruleset_binding=request.ruleset_binding,
+            rng_context=rng_context,
+            loader=loader,
+        )
+        assert result.evaluation["status"] == status, result.evaluation["error"]
+        return result
+
+    result = phase(snapshot, request.actor_id, "turn_end", state.turn_serial, rng)
+    ended = result.candidate_state
+    cursor = ended.combat_state.model_copy(
+        update={
+            "current_turn_index": ended.combat_state.initiative_ids.index(HERO),
+            "round_number": state.round_number + 1,
+            "turn_serial": state.turn_serial + 1,
+        }
+    )
+    incoming = ended.model_copy(update={"combat_state": cursor})
+    result = phase(incoming, HERO, "turn_start", state.turn_serial, rng)
+    entered = result.candidate_state
+    assert result.actor_is_alive
+    assert not result.actor_can_act
+    assert [
+        type(event)
+        for event in result.evaluation["proposed_events"]
+        if isinstance(event, (DeathSaveRolled, DamageApplied))
+    ] == [DamageApplied]
+
+    next_rng = rng.model_copy(update={"state": result.evaluation["rng_transition"].next_state})
+    forged = entered.model_copy(
+        update={
+            "character_states": tuple(
+                actor.model_copy(
+                    update={
+                        "conditions": [
+                            c.model_copy(update={"source_entity_id": "implied:forged"})
+                            if c.condition == "unconscious"
+                            else c
+                            for c in actor.conditions
+                        ]
+                    }
+                )
+                if actor.entity_id == HERO
+                else actor
+                for actor in entered.character_states
+            )
+        }
+    )
+    refused = phase(forged, HERO, "turn_end", cursor.turn_serial, next_rng, status="unsupported")
+    assert refused.candidate_state is refused.evaluation["rng_transition"] is None
+    result = phase(entered, HERO, "turn_end", cursor.turn_serial, next_rng)
+    settled = result.candidate_state
+    assert result.evaluation["rng_transition"].next_state == next_rng.state
+    [expired] = [e for e in result.evaluation["proposed_events"] if isinstance(e, EffectExpired)]
+    [removal] = [
+        op
+        for op in result.evaluation["state_delta"].operations
+        if isinstance(op, EffectLifecycleUpdate)
+    ]
+    assert removal.expected_effect.id == expired.effect_id
+    assert removal.effect is removal.lifecycle is removal.lineage is None
+    assert settled.combat_state.last_ended_turn == (cursor.round_number, HERO)
+    assert [e.id for e in settled.effect_states] == [BURNING_EFFECT_ID]
+    hero = next(a for a in settled.character_states if a.entity_id == HERO)
+    assert hero.hp_current == 0
+    assert hero.is_alive
     assert [c.condition for c in hero.conditions] == ["unconscious"]

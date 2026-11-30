@@ -1,0 +1,32 @@
+{
+  "rule_id": "cure-wounds",
+  "spell_level": 1,
+  "entry": "roll_healing",
+  "steps": {
+    "roll_healing": {
+      "type": "roll_healing",
+      "args": {
+        "count": {
+          "type": "dice_count_by_slot_level",
+          "args": {
+            "base": 2,
+            "per_slot_above_spell_level": 2,
+            "spell_level": {"ref": "rule.spell_level"},
+            "slot_level": {"ref": "input.slot_level"}
+          }
+        },
+        "sides": 8,
+        "bonus": {"ref": "input.spellcasting_modifier"}
+      },
+      "next": "heal_target"
+    },
+    "heal_target": {
+      "type": "heal",
+      "args": {
+        "target_id": {"ref": "input.target_id"},
+        "amount": {"ref": "results.roll_healing.amount"}
+      },
+      "next": null
+    }
+  }
+}

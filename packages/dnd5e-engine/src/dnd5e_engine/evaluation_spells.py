@@ -41,6 +41,13 @@ from dnd5e_engine.evaluation_area_spells import (
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
 from dnd5e_engine.evaluation_delta import ResourceUpdate
+from dnd5e_engine.evaluation_healing_execution import (
+    HealingExecutionRule,
+    PreparedHealing,
+    UnsupportedHealingAmountError,
+    cure_wounds_facts,
+    prepare_healing_execution,
+)
 from dnd5e_engine.evaluation_paid_projection import payment_post_state, slot_ledger
 from dnd5e_engine.evaluation_payments import feature_payments, spell_payment
 from dnd5e_engine.evaluation_reactions import (
@@ -49,7 +56,7 @@ from dnd5e_engine.evaluation_reactions import (
     resolve_counterspell,
 )
 from dnd5e_engine.evaluation_rng import RNGTransition
-from dnd5e_engine.evaluation_ruleset import get_default_ruleset
+from dnd5e_engine.evaluation_ruleset import get_default_ruleset, spell_healing_execution
 from dnd5e_engine.evaluation_speed_effects import (
     SpeedEffectComputation,
     attack_speed_effect_template,
@@ -109,6 +116,7 @@ class InvocationPlan:
     attack_distance_ft: int | None = None
     hostile_adjacent: bool = False
     area: ActivityDeliveryPlan | None = None
+    healing: PreparedHealing | None = None
 
 
 def ordinary_spell_mechanism(loader: AssetLoader, spell_id: str) -> OrdinarySpellMechanism | None:
@@ -411,6 +419,46 @@ def spell_event(actor_id: str, spell: Spell, slot_level: int | None) -> SpellCas
     )
 
 
+def _selected_cast_level(spell: Spell, selected: int | None, *, allows_upcast: bool) -> int | None:
+    """Return the actual admitted level, with zero for a cantrip."""
+    if spell.level == 0:
+        return 0 if selected in (None, 0) else None
+    if selected is None or not spell.level <= selected <= 9:
+        return None
+    return selected if allows_upcast or selected == spell.level else None
+
+
+def _with_prepared_heal(
+    plan: InvocationPlan,
+    recipe: HealingExecutionRule | None,
+    snapshot: CombatSnapshot,
+    actor: CharacterStateV2,
+    actors: dict[str, CharacterStateV2],
+    loader: AssetLoader,
+) -> InvocationPlan | TurnEvaluation:
+    """Prepare the declared healing facts only for a migrated spell."""
+    if recipe is None:
+        return plan
+    (payment,) = plan.payment
+    if payment.expected.kind != "spell_slot":
+        return _refuse("rejected", "no_slot", "selected cast needs an ordinary spell slot")
+    target = actors[plan.target_ids[0]]
+    assert plan.slot_level is not None
+    try:
+        prepared = prepare_healing_execution(
+            recipe,
+            actor.entity_id,
+            target.entity_id,
+            plan.slot_level,
+            cure_wounds_facts(snapshot, actor, target, payment, loader),
+        )
+    except ValueError as exc:
+        return _refuse("unsupported", "healing.dependencies", str(exc))
+    if not isinstance(prepared, PreparedHealing):
+        return _refuse("unsupported", "healing.facts", repr(prepared))
+    return replace(plan, healing=prepared)
+
+
 def spell_plan(
     request: RuleEvaluationRequest,
     loader: AssetLoader,
@@ -445,11 +493,13 @@ def spell_plan(
     )
     if intent != basic:
         return _refuse("unsupported", "spell.inputs", "additional casting choices are not migrated")
-    if intent.slot_level not in ((None, 0) if spell.level == 0 else (spell.level,)):
+    recipe = spell_healing_execution(loader, spell.slug)
+    cast_level = _selected_cast_level(spell, intent.slot_level, allows_upcast=recipe is not None)
+    if cast_level is None:
         return _refuse(
             "rejected",
             "no_slot",
-            "Cantrips require no slot; a leveled spell requires its explicit base slot level",
+            "selected slot level is not legal for the bound spell",
         )
     if point_save:
         if intent.target_zone_id is None:
@@ -506,6 +556,7 @@ def spell_plan(
         spell,
         mechanism,
         composed_speed_rider=composed_speed_rider,
+        reviewed_exploration_cleric=recipe is not None,
     ):
         return _refuse("rejected", "spell.source", failure)
     actor = actors[request.actor_id]
@@ -543,7 +594,7 @@ def spell_plan(
             ally_ids=frozenset(allies),
             range_ft=spell_range_ft(spell),
             execution=True,
-            cast_level=spell.level,
+            cast_level=cast_level,
             base_level=spell.level,
         )
         if len(delivery.activities) != 1 or delivery.activities[0].target_ids != selected:
@@ -551,7 +602,7 @@ def spell_plan(
         target_ids = delivery.activities[0].target_ids
         assert snapshot.resource_state is not None
         payments = (
-            (spell_payment(snapshot.resource_state, request.actor_id, spell.level),)
+            (spell_payment(snapshot.resource_state, request.actor_id, cast_level),)
             if spell.level
             else ()
         )
@@ -578,9 +629,15 @@ def spell_plan(
             activity, target_ids, "int", payments, spell, None, distance, adjacent
         )
     assert isinstance(activity, (HealActivity, SaveActivity))
-    return InvocationPlan(
-        activity, target_ids, "cha" if multi_healing else "wis", payments, spell, spell.level
+    plan = InvocationPlan(
+        activity,
+        target_ids,
+        "cha" if multi_healing else "wis",
+        payments,
+        spell,
+        cast_level,
     )
+    return _with_prepared_heal(plan, recipe, snapshot, actor, actors, loader)
 
 
 def feature_plan(
@@ -707,10 +764,12 @@ def evaluate_invocation(request: RuleEvaluationRequest, loader: AssetLoader) -> 
             "spell.capability",
             "ordinary spell lacks a complete reviewed instant mechanism",
         )
+    cure = mechanism == "healing" and spell is not None and spell.slug == "cure-wounds"
     if mechanism != "area_save_damage" and (
         intent.target_id not in targets
-        or targets[intent.target_id].hp_current <= 0
+        or (targets[intent.target_id].hp_current <= 0 and not cure)
         or not targets[intent.target_id].is_alive
+        or intent.target_id in state.dead_ids
     ):
         return _refuse(
             "rejected",
@@ -750,6 +809,7 @@ def evaluate_invocation(request: RuleEvaluationRequest, loader: AssetLoader) -> 
         lore_healing_caster_id=(
             request.actor_id if spell is not None and _reviewed_multi_healing(spell) else None
         ),
+        cure_wounds_caster_id=request.actor_id if cure else None,
     ):
         return _refuse("unsupported", "healing.dependencies", failure)
     actor = combatant(current)
@@ -841,7 +901,13 @@ def _resolve_invocation(
         if plan.area is not None:
             assert plan.spell is not None
             computation.emit(point_save_event(plan.area, request.actor_id, plan.spell.slug))
-        if plan.target_ids:
+        if plan.healing is not None:
+            try:
+                healing = plan.healing.execute(rng)
+            except UnsupportedHealingAmountError as exc:
+                return _refuse("unsupported", "healing.amount", str(exc))
+            computation.apply_healing(healing)
+        elif plan.target_ids:
             resolve_activity(
                 plan.activity, invocation_context(computation, plan, loader, request.actor_id, rng)
             )

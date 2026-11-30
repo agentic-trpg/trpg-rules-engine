@@ -9,11 +9,12 @@ from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
 from dnd5e_srd_data.schema.common import ReactionTriggerKind
 from pydantic import ValidationError
 
-from dnd5e_engine import evaluation_reactions, evaluation_spells
+from dnd5e_engine import evaluation_reactions
 from dnd5e_engine import orchestrator as orch
 from dnd5e_engine.evaluation_casting import ActorCastingState, ClassSpellSource
 from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest, RuleEvaluationResult
 from dnd5e_engine.evaluation_delta import PendingReactionUpdate, ResourceUpdate
+from dnd5e_engine.evaluation_healing_execution import PreparedHealing
 from dnd5e_engine.evaluation_resources import FeatureResource, ResourceState, SlotResource
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
@@ -24,7 +25,7 @@ from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO
 from tests.test_stateless_attack import execute
 from tests.test_stateless_item_closure_core import isolate
-from tests.test_stateless_spell_feature import apply_healing, healing_case
+from tests.test_stateless_spell_feature import apply_healing, healing_case, legacy_healing_evidence
 
 OBSERVER = "char:observer"
 KNOWN = (
@@ -211,7 +212,7 @@ def test_full_legacy_state_event_rng_and_independent_srd_costs(seed, npc, monkey
     )
     assert after.combat_state.turn_serial == request.state_snapshot.combat_state.turn_serial
     assert after.combat_state.last_ended_turn == request.state_snapshot.combat_state.last_ended_turn
-    assert result.proposed_events == tuple(live.event_log[:-4])
+    assert legacy_healing_evidence(result.proposed_events) == tuple(live.event_log[:-4])
     assert tuple(e.type for e in live.event_log[-4:]) == (
         "turn_phase",
         "turn_ended",
@@ -393,7 +394,7 @@ def test_fault_or_cancel_discards_entire_candidate(fault, monkeypatch):
                 raise asyncio.CancelledError()
             raise ValueError("after reaction failure")
 
-        monkeypatch.setattr(evaluation_spells, "resolve_activity", fail)
+        monkeypatch.setattr(PreparedHealing, "execute", fail)
     with pytest.raises(asyncio.CancelledError if fault == "cancel" else ValueError):
         execute(request, loader)
     assert request == original

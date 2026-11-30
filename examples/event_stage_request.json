@@ -376,7 +376,7 @@
   },
   "ruleset_binding": {
     "ruleset_id": "dnd-2024-srd-5.2.1",
-    "data_revision": "sha256:b9a0819bc570b681ecefb0924781d5074d72a86f7c277254d2b7a6d105004aa6",
+    "data_revision": "sha256:332acdd355bab6f21b5045ff42ad0c18e57db7e12764f00d9a940e9040da3ccd",
     "evaluator_version": "dnd5e-evaluation/79"
   },
   "rng_context": {

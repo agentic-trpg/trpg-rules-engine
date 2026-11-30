@@ -28,9 +28,6 @@ from dnd5e_engine.activities.effects import apply_activity_effects
 from dnd5e_engine.activities.formula import resolve_damage_block
 from dnd5e_engine.events import (
     HealingApplied,
-    HealingDieDraw,
-    HealingRollDetail,
-    RollFixedModifier,
     TempHpApplied,
 )
 
@@ -59,7 +56,6 @@ def resolve_heal(
     ctx: ActivityResolutionContext,
     *,
     modifiers: Mapping[str, HealingModifiers] | None = None,
-    record_roll_detail: bool = False,
 ) -> None:
     """Resolve one heal per target, with caller-supplied modifiers only for HP restoration.
 
@@ -67,8 +63,6 @@ def resolve_heal(
     (``number``/``denomination``), no ``bonus``, AND no active ``custom.formula``.
     A custom-only block (Heroism's ``custom.formula == "@mod"`` temp-HP grant) is
     NOT empty — its magnitude lives entirely in ``custom.formula``.
-    ``record_roll_detail`` captures only the reviewed additive exploration spell
-    profile; maximized dice have no raw RNG faces and retain absent detail.
     """
     healing = activity.healing
     has_dice = healing.number is not None and healing.denomination is not None
@@ -100,14 +94,6 @@ def resolve_heal(
             if modifiers and not is_temp_hp
             else unmodified
         )
-        additive_profile = (
-            record_roll_detail
-            and not is_temp_hp
-            and not contribution.maximize_dice
-            and not healing.custom.enabled
-            and not healing.scaling.formula
-        )
-        draws: list[tuple[int, int]] | None = [] if additive_profile else None
         amount = (
             roll_damage_part(
                 healing,
@@ -115,27 +101,13 @@ def resolve_heal(
                 slot_level=ctx.slot_level,
                 base_level=ctx.base_spell_level,
                 maximize_dice=contribution.maximize_dice,
-                die_draws=draws,
             )
             + contribution.bonus
         )
         if is_temp_hp:
             ctx.event_emitter(TempHpApplied(target_id=target.entity_id, amount=amount))
         else:
-            detail = None
-            if additive_profile and draws is not None:
-                # The reviewed exploration Cure Wounds profile is additive dice + resolved @mod;
-                # no custom expression or scaling formula is interpreted as a bonus.
-                detail = HealingRollDetail(
-                    dice=tuple(HealingDieDraw(die_size=size, face=face) for size, face in draws),
-                    fixed_addends=(
-                        RollFixedModifier(source="spell_bonus", value=int(healing.bonus or 0)),
-                        RollFixedModifier(source="recipient_bonus", value=contribution.bonus),
-                    ),
-                )
-            ctx.event_emitter(
-                HealingApplied(target_id=target.entity_id, amount=amount, roll_detail=detail)
-            )
+            ctx.event_emitter(HealingApplied(target_id=target.entity_id, amount=amount))
         # Heal carries effect riders too (Aid's +max-HP, Heroism's frightened-
         # immunity): apply them PER target AFTER that target's heal event, matching
         # save.py's event-then-rider order. Heal has no save, so save_succeeded=None.

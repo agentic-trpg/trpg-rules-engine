@@ -1,5 +1,6 @@
 """Resolve an existing SRD Burning application at its target's TurnStart."""
 
+from dataclasses import dataclass
 from functools import partial
 
 from dnd5e_srd_data.loader import AssetLoader
@@ -8,8 +9,9 @@ from dnd5e_engine.activities.apply import apply_damage
 from dnd5e_engine.activities.context import ActivityResolutionContext
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
 from dnd5e_engine.attack_rules import static_damage_modifiers
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.evaluation_computation import CombatComputation
-from dnd5e_engine.evaluation_effects import effect_state
+from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd5e_engine.lib_loader import scoped_lib_loader
@@ -20,14 +22,22 @@ BURNING_DAMAGE_SOURCE = f"item:{BURNING_ITEM}"
 _ORIGIN_PREFIX = f"{BURNING_DAMAGE_SOURCE}:"
 
 
+@dataclass(frozen=True)
+class BurningApplication:
+    """One validated persistent Burning instance and its exact item source actor."""
+
+    effect: EffectState
+    source_id: str
+
+
 def burning_turn_input(
     snapshot: CombatSnapshot, loader: AssetLoader
-) -> tuple[CombatSnapshot, dict[str, str]]:
-    """Validate the fixed Burning application and separate it from other mechanical effects.
+) -> tuple[CombatSnapshot, dict[str, BurningApplication]]:
+    """Validate every Burning instance and select the newest one per target.
 
-    Return the remaining dependency profile and the Burning target-to-source mapping.
-    This application has no clock or condition lineage. Invalid application facts raise
-    ValueError before evaluation. The caller retains the original supplied application.
+    Remove Burning from other dependency profiles while retaining every instance in
+    the original candidate. Equal-strength applications on one target deal damage
+    once, from the last applicable entry in the authoritative effect list.
     """
     burning = tuple(
         e
@@ -36,10 +46,6 @@ def burning_turn_input(
     )
     if not burning:
         return snapshot, {}
-    # RUO-45-F1: the host's reviewed TurnStart adoption covers one damage instance.
-    if len(burning) != 1:
-        raise ValueError("RUO-45-F1: TurnStart adoption supports one Burning application")
-    (effect,) = burning
     item = loader.get_item(BURNING_ITEM)
     if (
         item is None
@@ -48,29 +54,49 @@ def burning_turn_input(
     ):
         raise ValueError("Burning requires the reviewed Alchemist's Fire declaration")
     actors = {a.entity_id for a in snapshot.character_states}
-    source_id = effect.origin.removeprefix(_ORIGIN_PREFIX)
-    if not effect.origin.startswith(_ORIGIN_PREFIX) or not {source_id, effect.target_id} <= actors:
-        raise ValueError("Burning requires explicit item provenance and combat source and target")
-    active = passive_effect_to_active_effect(
-        item.passive_effects[0], target_id=effect.target_id, caster_id=source_id
-    )
-    expected = effect_state(active.model_copy(update={"origin": effect.origin}))
-    if effect != expected.model_copy(update={"effect_instance_id": effect.effect_instance_id}):
-        raise ValueError("Burning application differs from its bound item effect")
-    remaining = tuple(e for e in snapshot.effect_states if e != effect)
-    return snapshot.model_copy(update={"effect_states": remaining}), {effect.target_id: source_id}
+    validated: list[BurningApplication] = []
+    identities = set()
+    instance_ids = set()
+    for effect in burning:
+        source_id = effect.origin.removeprefix(_ORIGIN_PREFIX)
+        if (
+            not effect.origin.startswith(_ORIGIN_PREFIX)
+            or not {source_id, effect.target_id} <= actors
+        ):
+            raise ValueError(
+                "Burning requires explicit item provenance and combat source and target"
+            )
+        active = passive_effect_to_active_effect(
+            item.passive_effects[0], target_id=effect.target_id, caster_id=source_id
+        )
+        expected = effect_state(active.model_copy(update={"origin": effect.origin}))
+        if effect != expected.model_copy(update={"effect_instance_id": effect.effect_instance_id}):
+            raise ValueError("Burning application differs from its bound item effect")
+        identity = effect_identity(effect)
+        if identity in identities or (
+            effect.effect_instance_id is not None and effect.effect_instance_id in instance_ids
+        ):
+            raise ValueError("Burning applications require distinct instance identities")
+        identities.add(identity)
+        if effect.effect_instance_id is not None:
+            instance_ids.add(effect.effect_instance_id)
+        validated.append(BurningApplication(effect=effect, source_id=source_id))
+    selected = {application.effect.target_id: application for application in validated}
+    remaining = tuple(e for e in snapshot.effect_states if e not in burning)
+    return snapshot.model_copy(update={"effect_states": remaining}), selected
 
 
 def apply_burning_turn_start(
-    sources: dict[str, str],
+    sources: dict[str, BurningApplication],
     loader: AssetLoader,
     computation: CombatComputation,
     actor_id: str,
 ) -> None:
     """Apply SRD 5.2.1 p. 178 Burning through the shared candidate damage path."""
-    source_id = sources.get(actor_id)
-    if source_id is None or actor_id in computation.state.dead_ids:
+    application = sources.get(actor_id)
+    if application is None or actor_id in computation.state.dead_ids:
         return
+    source_id = application.source_id
     target = computation.actors[actor_id]
     with scoped_lib_loader(loader):
         context = ActivityResolutionContext(

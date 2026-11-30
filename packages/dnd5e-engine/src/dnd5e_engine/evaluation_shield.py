@@ -9,7 +9,10 @@ from dnd5e_srd_data.schema.common import ReactionTriggerKind, UtilityActivity
 from dnd5e_engine.activities.build_context import build_activity_context
 from dnd5e_engine.activities.context import AttackHitContext
 from dnd5e_engine.activities.resolver import resolve_activity
-from dnd5e_engine.evaluation_burning import BURNING_EFFECT_ID, apply_burning_turn_start
+from dnd5e_engine.evaluation_burning import (
+    BurningApplication,
+    apply_burning_turn_start,
+)
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_delta import ResourceUpdate, StateDelta
@@ -238,7 +241,7 @@ class ShieldComputation(CombatComputation):
         rng: random.Random,
         loader: AssetLoader,
         *,
-        burning_sources: dict[str, str] | None = None,
+        burning_sources: dict[str, BurningApplication] | None = None,
     ) -> None:
         """Keep supplied effect order and optional Burning source in one candidate."""
         super().__init__(snapshot, rng)
@@ -272,7 +275,8 @@ class ShieldComputation(CombatComputation):
             identity = (active_entry.target_id, active_entry.id, active_entry.origin)
             if active_entry.target_id != actor_id or active_entry not in self.effects:
                 continue
-            if active_entry.id == BURNING_EFFECT_ID and self.burning_sources:
+            selected = self.burning_sources.get(actor_id)
+            if selected is not None and active_entry == selected.effect:
                 apply_burning_turn_start(self.burning_sources, self.loader, self, actor_id)
                 continue
             if identity not in pending:

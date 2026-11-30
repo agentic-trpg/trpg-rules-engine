@@ -5,8 +5,10 @@ from random import Random
 
 import pytest
 from dnd5e_srd_data import BundledAssetLoader, MemoryAssetLoader
+from pydantic import ValidationError
 
 from dnd5e_engine.activities.effects import passive_effect_to_active_effect
+from dnd5e_engine.evaluation_burning import burning_turn_input
 from dnd5e_engine.evaluation_contracts import (
     CombatClosePayload,
     CombatIntentPayload,
@@ -128,8 +130,28 @@ def test_temporary_hp_absorbs_fire_and_handoff_remains_with_the_entrant():
     assert (hero.hp_current, hero.temp_hp, hero.conditions) == (1, 0, [])
 
 
-def test_turn_start_death_can_use_normal_terminal_closure_without_another_handoff():
+@pytest.mark.parametrize("extra_burning", [False, True])
+def test_turn_start_death_can_use_normal_terminal_closure_without_another_handoff(
+    extra_burning,
+):
     request, loader = burning_case(target=FOE, source=HERO)
+    if extra_burning:
+        request = with_burning(request, loader, FOE, HERO, hp=10)
+        snapshot = request.state_snapshot
+        request = request.model_copy(
+            update={
+                "state_snapshot": snapshot.model_copy(
+                    update={
+                        "effect_states": tuple(
+                            effect.model_copy(
+                                update={"effect_instance_id": f"burning-instance:{index}"}
+                            )
+                            for index, effect in enumerate(snapshot.effect_states)
+                        )
+                    }
+                )
+            }
+        )
     result = execute(request, loader)
     assert result.status == "accepted", result.error
     assert phases(result) == [("turn_end", HERO, 1), ("turn_start", FOE, 1)]
@@ -176,7 +198,7 @@ def test_natural_twenty_restores_hp_before_burning_knocks_entrant_out_again():
     assert phases(result)[-2:] == [("turn_end", HERO, 2), ("turn_start", FOE, 2)]
 
 
-@pytest.mark.parametrize("mutation", ["bad_origin", "altered_effect", "multiple"])
+@pytest.mark.parametrize("mutation", ["bad_origin", "altered_effect"])
 def test_burning_refuses_unverified_facts_without_results(mutation):
     request, loader = burning_case()
     snapshot = request.state_snapshot
@@ -184,13 +206,107 @@ def test_burning_refuses_unverified_facts_without_results(mutation):
     effects = {
         "bad_origin": (effect.model_copy(update={"origin": "environment"}),),
         "altered_effect": (effect.model_copy(update={"disabled": True}),),
-        "multiple": (effect, effect.model_copy(update={"origin": f"item:alchemists-fire:{HERO}"})),
     }[mutation]
     request = request.model_copy(
         update={"state_snapshot": snapshot.model_copy(update={"effect_states": effects})}
     )
     result = execute(request, loader)
     assert result.status == "unsupported", result.error
+    assert result.error.code == "turn.burning"
+    assert result.proposed_events == ()
+    assert result.state_delta is result.rng_transition is None
+
+
+def test_two_burning_targets_resolve_at_their_actual_starts_in_one_pass():
+    request, loader = burning_case(hp=1, seed=0)
+    request = with_burning(request, loader, HERO, FOE, hp=10)
+    snapshot = request.state_snapshot
+    effects = tuple(
+        effect.model_copy(update={"effect_instance_id": f"burning-instance:{index}"})
+        for index, effect in enumerate(snapshot.effect_states)
+    )
+    snapshot = snapshot.model_copy(update={"effect_states": effects})
+    request = request.model_copy(update={"state_snapshot": snapshot})
+    proposal = evaluate_turn_candidate(request, loader)
+    assert proposal.evaluation["status"] == "accepted", proposal.evaluation["error"]
+    events = proposal.evaluation["proposed_events"]
+    damage = [event for event in events if isinstance(event, DamageApplied)]
+    assert [(event.target_id, event.source_actor_id) for event in damage] == [
+        (HERO, FOE),
+        (FOE, HERO),
+    ]
+    rng = Random(0)
+    assert [event.amount for event in damage] == [rng.randint(1, 4), rng.randint(1, 4)]
+    assert proposal.evaluation["rng_transition"].next_state == RNGState.capture(rng)
+    assert proposal.candidate_state.effect_states == effects
+    result = execute(request, loader)
+    assert apply_delta(snapshot, result).effect_states == effects
+
+
+@pytest.mark.parametrize("latest_source", [HERO, FOE])
+def test_same_target_independent_burning_uses_newest_source_once(latest_source):
+    request, loader = burning_case(hp=10, seed=0)
+    request = with_burning(request, loader, HERO, HERO, hp=10)
+    snapshot = request.state_snapshot
+    effects = tuple(
+        effect.model_copy(update={"effect_instance_id": f"burning-instance:{index}"})
+        for index, effect in enumerate(snapshot.effect_states)
+    )
+    if latest_source == FOE:
+        effects = tuple(reversed(effects))
+    snapshot = snapshot.model_copy(update={"effect_states": effects})
+    request = request.model_copy(update={"state_snapshot": snapshot})
+    result = execute(request, loader)
+    assert result.status == "accepted", result.error
+    [damage] = [event for event in result.proposed_events if isinstance(event, DamageApplied)]
+    assert (damage.target_id, damage.source_actor_id) == (HERO, latest_source)
+    rng = Random(0)
+    assert damage.amount == rng.randint(1, 4)
+    assert result.rng_transition.next_state == RNGState.capture(rng)
+    assert apply_delta(snapshot, result).effect_states == effects
+
+
+def test_removing_newest_burning_reselects_the_surviving_instance():
+    request, loader = burning_case(hp=10)
+    request = with_burning(request, loader, HERO, HERO, hp=10)
+    snapshot = request.state_snapshot
+    first, second = (
+        effect.model_copy(update={"effect_instance_id": f"burning-instance:{index}"})
+        for index, effect in enumerate(snapshot.effect_states)
+    )
+    snapshot = snapshot.model_copy(update={"effect_states": (first, second)})
+    _, selected = burning_turn_input(snapshot, loader)
+    assert selected[HERO].effect == second
+    assert selected[HERO].source_id == HERO
+    remaining = snapshot.model_copy(update={"effect_states": (first,)})
+    _, selected = burning_turn_input(remaining, loader)
+    assert selected[HERO].effect == first
+    assert selected[HERO].source_id == FOE
+
+
+@pytest.mark.parametrize("mutation", ["duplicate_instance", "duplicate_identity", "bad_second"])
+def test_multiple_burning_validates_every_instance_before_rng(mutation):
+    request, loader = burning_case(hp=10)
+    request = with_burning(request, loader, HERO, FOE, hp=10)
+    snapshot = request.state_snapshot
+    first, second = snapshot.effect_states
+    first = first.model_copy(update={"effect_instance_id": "burning-instance:shared"})
+    second = second.model_copy(update={"effect_instance_id": "burning-instance:second"})
+    if mutation == "duplicate_instance":
+        second = second.model_copy(update={"effect_instance_id": first.effect_instance_id})
+    elif mutation == "duplicate_identity":
+        second = first
+    else:
+        second = second.model_copy(update={"disabled": True})
+    request = request.model_copy(
+        update={"state_snapshot": snapshot.model_copy(update={"effect_states": (first, second)})}
+    )
+    if mutation != "bad_second":
+        with pytest.raises(ValidationError, match="duplicate effect identity"):
+            execute(request, loader)
+        return
+    result = execute(request, loader)
+    assert result.status == "unsupported"
     assert result.error.code == "turn.burning"
     assert result.proposed_events == ()
     assert result.state_delta is result.rng_transition is None

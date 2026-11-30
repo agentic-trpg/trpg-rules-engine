@@ -16,6 +16,7 @@ from dnd5e_engine.effect_identity import (
     allocate_effect_instance_id,
     effect_identity,
 )
+from dnd5e_engine.evaluation_burning import BurningApplication
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_delta import (
     CombatDurationClockUpdate,
@@ -402,7 +403,7 @@ class SpeedEffectComputation(CombatComputation):
         rng: random.Random,
         *,
         creation_id: str | None = None,
-        boundary_effect_order: tuple[EffectIdentity | None, ...] | None = None,
+        boundary_effect_order: tuple[EffectIdentity | BurningApplication, ...] | None = None,
     ) -> None:
         """Keep the active effect and any admitted creation ID local to this evaluation."""
         super().__init__(snapshot, rng)
@@ -465,15 +466,16 @@ class SpeedEffectComputation(CombatComputation):
         actor_id: str,
         start_effect: Callable[[CombatComputation, str], None] | None,
     ) -> None:
-        """Visit effects in order, using the None position for the separated callback."""
+        """Visit exact active instances in order, including selected Burning."""
         if start_effect is None or self.boundary_effect_order is None:
             super().resolve_turn_start_effects(actor_id, start_effect)
             return
-        for identity in self.boundary_effect_order:
-            if identity is None:
-                start_effect(self, actor_id)
-            elif identity in self.effects:
-                self._settle_speed_boundary(actor_id, "turn_start", only=identity)
+        for entry in self.boundary_effect_order:
+            if isinstance(entry, BurningApplication):
+                if entry.effect.target_id == actor_id:
+                    start_effect(self, actor_id)
+            elif entry in self.effects:
+                self._settle_speed_boundary(actor_id, "turn_start", only=entry)
 
     def _settle_speed_boundary(
         self, actor_id: str, phase: TurnClockPhase, *, only: EffectIdentity | None = None

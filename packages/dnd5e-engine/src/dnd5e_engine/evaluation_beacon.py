@@ -57,7 +57,7 @@ def _canonical_beacon_effect() -> EffectState:
 
 
 def is_reviewed_beacon_effect(effect: EffectState, loader: AssetLoader) -> bool:
-    """Recognize this binding's exact Beacon effect while preserving application identity."""
+    """Match the bound Beacon template with the supplied application's identity and links."""
     prefix = "cast:hopeful:"
     if effect.id != "effect:hopeful" or not effect.origin.startswith(prefix):
         return False
@@ -71,6 +71,10 @@ def is_reviewed_beacon_effect(effect: EffectState, loader: AssetLoader) -> bool:
         and reviewed_beacon_spell(spell)
         and effect
         == _canonical_beacon_effect().model_copy(
-            update={"target_id": effect.target_id, "origin": effect.origin}
+            update={
+                "target_id": effect.target_id,
+                "origin": effect.origin,
+                "effect_instance_id": effect.effect_instance_id,
+            }
         )
     )

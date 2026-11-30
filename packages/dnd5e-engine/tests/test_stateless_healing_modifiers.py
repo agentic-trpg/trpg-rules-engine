@@ -88,6 +88,7 @@ def _cast_beacon(target_id=FOE):
     assert spend.expected.level == 3
     assert isinstance(create, WorldEffectCreate)
     assert create.value.effect.target_id == target_id
+    assert create.value.effect.effect_instance_id
     assert create.value.duration_seconds == 60
     assert create.value.concentration
     applied = result.proposed_events[-1]
@@ -129,10 +130,16 @@ def test_beacon_changes_real_standalone_saves(ability, disadvantage, mode, natur
     assert result.rng_transition.next_state == RNGState.capture(expected)
     assert not result.state_delta.operations
 
-    wire["state_snapshot"]["effect_states"][0]["changes"][0]["value"] = False
-    forged = execute(RuleEvaluationRequest.model_validate_json(json.dumps(wire)), loader)
-    assert forged.error.code == "save.effects"
-    assert forged.rng_transition is None
+    application = wire["state_snapshot"]["effect_states"][0]
+    changes = application["changes"]
+    for forged_changes in (
+        [{**changes[0], "value": False}, *changes[1:]],
+        [*changes, {**changes[0], "key": "flags.advantage.save.dex"}],
+    ):
+        application["changes"] = forged_changes
+        forged = execute(RuleEvaluationRequest.model_validate_json(json.dumps(wire)), loader)
+        assert forged.error.code == "save.effects"
+        assert forged.rng_transition is None
 
 
 def test_beacon_changes_the_shared_death_save_primitive_for_its_recipient():

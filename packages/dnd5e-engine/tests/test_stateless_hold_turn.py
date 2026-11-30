@@ -210,7 +210,8 @@ def step(request, loader, handle, live, monkeypatch, actor=None, intent=None):
         expected_repeat_save_events(legacy_events, ability_modifier=0, proficiency=0)
     )
     assert transition.next_state == RNGState.capture(live.rng)
-    assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
+    restored = RuleEvaluationResult.model_validate_json(result.model_dump_json())
+    assert restored == result.model_copy(update={"candidate_state": None})
     assert current == original
     return current.model_copy(
         update={

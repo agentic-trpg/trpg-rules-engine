@@ -10,10 +10,17 @@ EffectIdentity = tuple[str, str, str] | tuple[str, str, str, str]
 class _EffectReference(Protocol):
     """Facts needed to refer to one effect in a candidate or event."""
 
-    target_id: str
-    id: str
-    origin: str
-    effect_instance_id: str | None
+    @property
+    def target_id(self) -> str: ...
+
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def origin(self) -> str: ...
+
+    @property
+    def effect_instance_id(self) -> str | None: ...
 
 
 def effect_identity(effect: _EffectReference) -> EffectIdentity:

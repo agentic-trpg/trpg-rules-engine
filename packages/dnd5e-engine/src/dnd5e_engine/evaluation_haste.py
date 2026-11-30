@@ -155,8 +155,8 @@ def _graph_failure(snapshot: CombatSnapshot, *, retain_life_conditions: bool = F
         return "Lethargy has no concentration dependency"
     link = state.conditions_by_effect[0]
     statuses = applicable_effect_statuses(combatant(actors[target]), effect.statuses)
-    conditions, _ = conditions_after_effect_application([], effect.id, statuses)
-    captured = [ConditionRecord.model_validate(c.model_dump()) for c in conditions]
+    linked_conditions, _ = conditions_after_effect_application([], effect.id, statuses)
+    captured = [ConditionRecord.model_validate(c.model_dump()) for c in linked_conditions]
     if link.identity != clock.identity or link.statuses != statuses:
         return "Haste effect condition lineage contradicts the target's immunities"
     group = grant_group(parent)

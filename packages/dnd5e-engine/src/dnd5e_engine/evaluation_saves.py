@@ -45,9 +45,7 @@ from dnd5e_engine.evaluation_roll_bonus import (
     is_bound_roll_bonus_effect,
     select_save_bonus_dice,
 )
-from dnd5e_engine.evaluation_roll_bonus import (
-    project_legacy_save_bonus_dice as project_save_bonus_dice,
-)
+from dnd5e_engine.evaluation_roll_bonus import project_save_bonus_dice as project_save_bonus_dice
 from dnd5e_engine.evaluation_ruleset import verify_ruleset
 from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot
 from dnd5e_engine.evaluation_timed_spells import is_healing_neutral_elapsed_spell

@@ -121,7 +121,7 @@ def _bound_roll_bonus(
             }
         )
     ):
-        raise ValueError(f"{slug} roll modifier differs from its reviewed application")
+        raise ValueError(f"{slug} save modifier differs from its reviewed application")
     return slug, sign, rule_id, uses
 
 
@@ -226,7 +226,7 @@ def select_save_bonus_dice(fact: RollBonusFact, ability: str) -> tuple[SaveBonus
     )
 
 
-def project_legacy_save_bonus_dice(
+def project_save_bonus_dice(
     effects: Iterable[EffectState],
     loader: AssetLoader,
     *,

@@ -43,6 +43,7 @@ from dnd5e_engine.activities.d20 import AdvantageSources, D20Result, roll_d20_te
 from dnd5e_engine.events import (
     AdvantageMode,
     AdvantageSource,
+    EffectRollSource,
     RollD20Detail,
     RollDetail,
     RollDieModifier,
@@ -71,6 +72,7 @@ class SaveBonusDie:
     source: str
     sides: int
     sign: Literal[-1, 1]
+    effect_source: EffectRollSource | None = None
 
 
 @dataclass(frozen=True)
@@ -232,7 +234,13 @@ def roll_save(
         face = ctx.rng.randint(1, die.sides)
         value = die.sign * face
         contributions.append(
-            RollDieModifier(source=die.source, sides=die.sides, face=face, value=value)
+            RollDieModifier(
+                source=die.source,
+                sides=die.sides,
+                face=face,
+                value=value,
+                effect_source=die.effect_source,
+            )
         )
         bonus += value
     total = roll.total + bonus

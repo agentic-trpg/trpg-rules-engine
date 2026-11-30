@@ -49,6 +49,7 @@ from dnd5e_engine.evaluation_identify import (
 from dnd5e_engine.evaluation_identify import IDENTIFY_SPELL_ID
 from dnd5e_engine.evaluation_resources import HitDieSpend
 from dnd5e_engine.evaluation_rng import RNGContext, RNGTransition
+from dnd5e_engine.evaluation_roll_bonus import RollBonusFact
 from dnd5e_engine.evaluation_ruleset import RulesetBinding
 from dnd5e_engine.evaluation_spell_termination import (
     SPELL_TERMINATION_SCHEMA_VERSION,
@@ -74,6 +75,7 @@ from dnd5e_engine.types.checks import CheckRequest, GrantedDie
 
 SCHEMA_VERSION = "engine-evaluation/30"
 ATTACK_RESOLUTION_SCHEMA_VERSION = "engine-evaluation/49"
+SAVE_ROLL_BONUS_SCHEMA_VERSION = "engine-evaluation/50"
 ENVIRONMENTAL_SPELL_SCHEMA_VERSION = "engine-evaluation/31"
 FOG_CLOUD_SCHEMA_VERSION = "engine-evaluation/46"
 FAERIE_FIRE_SCHEMA_VERSION = "engine-evaluation/47"
@@ -109,6 +111,7 @@ EvaluationVersion = Literal[
     "engine-evaluation/47",
     "engine-evaluation/48",
     "engine-evaluation/49",
+    "engine-evaluation/50",
 ]
 
 
@@ -562,6 +565,23 @@ class RuleEvaluationRequest(EvaluationModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    save_roll_bonus: RollBonusFact | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def save_roll_bonus_scope(self) -> Self:
+        """Scope indexed bonus dice to an ordinary save, holder and request protocol."""
+        indexed = self.schema_version == SAVE_ROLL_BONUS_SCHEMA_VERSION
+        if indexed and (self.operation_kind != "rules.save" or self.mechanism_save_source):
+            raise ValueError("indexed roll bonus requires an ordinary save")
+        fact = self.save_roll_bonus
+        if fact is not None and (
+            not indexed or fact.holder_id != self.actor_id or fact.use != "save"
+        ):
+            raise ValueError("save bonus dice do not cover the requested holder and use")
+        return self
+
     @model_validator(mode="after")
     def configured_close_scope(self) -> Self:
         """Bind a host-verified close fact to this exact combat input."""
@@ -673,6 +693,7 @@ class RuleEvaluationRequest(EvaluationModel):
             "engine-evaluation/29": "engine-snapshot/20",
             "engine-evaluation/30": "engine-snapshot/20",
             ATTACK_RESOLUTION_SCHEMA_VERSION: "engine-snapshot/20",
+            SAVE_ROLL_BONUS_SCHEMA_VERSION: "engine-snapshot/20",
             ENVIRONMENTAL_SPELL_SCHEMA_VERSION: "engine-snapshot/20",
             FOG_CLOUD_SCHEMA_VERSION: "engine-snapshot/20",
             FAERIE_FIRE_SCHEMA_VERSION: "engine-snapshot/20",

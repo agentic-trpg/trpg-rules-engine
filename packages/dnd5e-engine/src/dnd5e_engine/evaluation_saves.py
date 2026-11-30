@@ -1,7 +1,7 @@
 """Bounded explicit saving throws over supplied actor facts and private RNG."""
 
 import random
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from functools import lru_cache
 from hashlib import sha256
 from json import dumps
@@ -10,7 +10,6 @@ from typing import Literal, NamedTuple, get_args
 from dnd5e_srd_data.loader import AssetLoader, BundledAssetLoader
 from dnd5e_srd_data.schema.item import Weapon
 from dnd5e_srd_data.schema.monster import MonsterTrait, MonsterTraitMechanic
-from dnd5e_srd_data.schema.spell import Spell
 
 from dnd5e_engine.activities.actor_stats import _SCORE_ATTR, save_modifier
 from dnd5e_engine.activities.context import ActivityResolutionContext
@@ -25,6 +24,7 @@ from dnd5e_engine.evaluation_bardic_check import (
 )
 from dnd5e_engine.evaluation_beacon import is_reviewed_beacon_effect
 from dnd5e_engine.evaluation_contracts import (
+    SAVE_ROLL_BONUS_SCHEMA_VERSION,
     DirectMechanismEffect,
     MechanismSaveNotApplicable,
     RadialMechanismPulse,
@@ -39,6 +39,15 @@ from dnd5e_engine.evaluation_region_effect import (
     validate_current_region_condition_source,
 )
 from dnd5e_engine.evaluation_rng import RNGContext, RNGTransition
+from dnd5e_engine.evaluation_roll_bonus import (
+    RollBonusFact,
+    RollBonusUse,
+    is_bound_roll_bonus_effect,
+    select_save_bonus_dice,
+)
+from dnd5e_engine.evaluation_roll_bonus import (
+    project_legacy_save_bonus_dice as project_save_bonus_dice,
+)
 from dnd5e_engine.evaluation_ruleset import verify_ruleset
 from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot
 from dnd5e_engine.evaluation_timed_spells import is_healing_neutral_elapsed_spell
@@ -56,10 +65,6 @@ from dnd5e_engine.rules.conditions import (
 from dnd5e_engine.spatial import GridTopology, canonical_cell_id, cover_ray_cells, strongest_cover
 from dnd5e_engine.specs import GridScene
 
-_SAVE_SPELL_DICE: dict[str, tuple[str, Literal[-1, 1]]] = {
-    "effect:blessed": ("bless", 1),
-    "effect:bane": ("bane", -1),
-}
 _MAGIC_RESISTANCE_SLUG = "magic-resistance"
 _INDEPENDENT_SAVE_CONDITIONS = frozenset(
     {
@@ -81,6 +86,23 @@ type _PreparedSave = tuple[
     tuple[tuple[str, int], ...],
     str,
 ]
+
+
+class SaveRollBonusNeed(NamedTuple):
+    """Identify the holder and use whose checked contribution field is missing."""
+
+    holder_id: str
+    use: RollBonusUse
+
+
+def save_roll_bonus_need(
+    request: RuleEvaluationRequest, loader: AssetLoader
+) -> SaveRollBonusNeed | None:
+    """Declare missing save-dice coverage for only the authoritative roller."""
+    verify_ruleset(request.ruleset_binding, loader)
+    if request.schema_version == SAVE_ROLL_BONUS_SCHEMA_VERSION and request.save_roll_bonus is None:
+        return SaveRollBonusNeed(request.actor_id, "save")
+    return None
 
 
 class SaveGeometryNeed(NamedTuple):
@@ -232,91 +254,6 @@ def _held_inspiration(effect: EffectState, loader: AssetLoader) -> bool:
         )
     )
     return effect == expected
-
-
-@lru_cache(maxsize=2)
-def _reviewed_save_spell(slug: str, sign: Literal[-1, 1]) -> tuple[Spell, EffectState]:
-    """Normalize the canonical application and verify its compiled signed d4."""
-    spell = BundledAssetLoader().get_spell(slug)
-    if spell is None or len(spell.passive_effects) != 1:
-        raise ValueError(f"{slug} has no unique reviewed save modifier")
-    application = passive_effect_to_active_effect(
-        spell.passive_effects[0],
-        target_id="reviewed-target",
-        caster_id="reviewed-source",
-        concentration=True,
-    )
-    save_changes = [
-        change for change in application.changes if change.key == "system.bonuses.abilities.save"
-    ]
-    expected = "1d4" if sign == 1 else "-1d4"
-    if len(save_changes) != 1 or (save_changes[0].mode, save_changes[0].value) != ("add", expected):
-        raise ValueError(f"{slug} has no reviewed signed d4 save modifier")
-    return spell, effect_state(application)
-
-
-def project_save_bonus_dice(
-    effects: Iterable[EffectState],
-    loader: AssetLoader,
-    *,
-    allow_lifecycle_marker: bool = False,
-) -> dict[str, tuple[SaveBonusDie, ...]]:
-    """Project reviewed applications per target in persisted application order.
-
-    Disabled sources contribute nothing. The latest equal-potency cast of a
-    spell wins, with the preceding cast available if it ends first. Unknown
-    active mechanics fail admission before any caller draws dice.
-    """
-    winners: dict[str, dict[str, tuple[int, SaveBonusDie]]] = {}
-    bound_spells: dict[str, Spell | None] = {}
-    for ordinal, effect in enumerate(effects):
-        if effect.disabled:
-            continue
-        rule = _SAVE_SPELL_DICE.get(effect.id)
-        if rule is None:
-            if allow_lifecycle_marker and (
-                not (
-                    effect.changes or effect.statuses or effect.action_policy or effect.end_effects
-                )
-                and effect.lifecycle is None
-                and (
-                    not effect.flags
-                    or (
-                        effect.flags.keys() == {"concentration"}
-                        and effect.flags["concentration"] is True
-                    )
-                )
-            ):
-                continue
-            raise ValueError("target has unsupported save effect modifiers")
-        slug, sign = rule
-        spell, reviewed = _reviewed_save_spell(slug, sign)
-        if slug not in bound_spells:
-            bound_spells[slug] = loader.get_spell(slug)
-        prefix = reviewed.origin.removesuffix("reviewed-source")
-        if (
-            not effect.origin.startswith(prefix)
-            or not effect.origin.removeprefix(prefix).strip()
-            or bound_spells[slug] != spell
-            or effect
-            != reviewed.model_copy(
-                update={
-                    "target_id": effect.target_id,
-                    "origin": effect.origin,
-                    "effect_instance_id": effect.effect_instance_id,
-                }
-            )
-            or effect.flags.get("concentration") is not True
-        ):
-            raise ValueError(f"{slug} save modifier differs from its reviewed application")
-        winners.setdefault(effect.target_id, {})[slug] = (
-            ordinal,
-            SaveBonusDie(source=f"{effect.id}@{effect.origin}", sides=4, sign=sign),
-        )
-    return {
-        target_id: tuple(die for _, die in sorted(ranked.values()))
-        for target_id, ranked in winners.items()
-    }
 
 
 @lru_cache(maxsize=1)
@@ -553,6 +490,23 @@ def _save_condition_effects(
     return regional
 
 
+def _fixed_save_bonus_dice(
+    fact: RollBonusFact | None,
+    indexed: bool,
+    payload: SavePayload,
+    other_effects: list[EffectState],
+    loader: AssetLoader,
+) -> tuple[SaveBonusDie, ...]:
+    """Resolve bonus dice once; preserve rejection of unsupported remaining mechanics."""
+    if not indexed:
+        return project_save_bonus_dice(other_effects, loader).get(payload.target_id, ())
+    if other_effects:
+        raise ValueError("target has unsupported save effect modifiers")
+    if fact is None:
+        raise ValueError("save roll bonus fact is missing")
+    return select_save_bonus_dice(fact, payload.ability)
+
+
 def _prepare_save(
     request: RuleEvaluationRequest, loader: AssetLoader
 ) -> TurnEvaluation | _PreparedSave:
@@ -607,6 +561,7 @@ def _prepare_save(
         )
     if cover == "total":
         return _refuse("unsupported", "save.cover", "total cover needs effect applicability")
+    indexed_bonus = request.schema_version == SAVE_ROLL_BONUS_SCHEMA_VERSION
     active_effects = [
         effect
         for effect in snapshot.effect_states
@@ -616,7 +571,7 @@ def _prepare_save(
     def irrelevant_elapsed(effect: EffectState) -> bool:
         """Admit reviewed non-save elapsed fields without consuming save dice identity."""
         if (
-            effect.id in _SAVE_SPELL_DICE
+            is_bound_roll_bonus_effect(effect.id)
             or effect.duration.seconds is None
             or effect.duration.rounds is not None
         ):
@@ -634,6 +589,7 @@ def _prepare_save(
             effect
             for effect in active_effects
             if (effect.id, effect.origin) not in condition_effects
+            and not (indexed_bonus and is_bound_roll_bonus_effect(effect.id))
             and not is_reviewed_beacon_effect(effect, loader)
             and not _held_inspiration(effect, loader)
             and not irrelevant_elapsed(effect)
@@ -641,7 +597,9 @@ def _prepare_save(
     except ValueError as exc:
         return _refuse("unsupported", "save.effects", str(exc))
     try:
-        bonus_dice = project_save_bonus_dice(other_effects, loader).get(target.entity_id, ())
+        bonus_dice = _fixed_save_bonus_dice(
+            request.save_roll_bonus, indexed_bonus, payload, other_effects, loader
+        )
     except ValueError as exc:
         return _refuse("unsupported", "save.effects", str(exc))
     if set(payload.advantage + payload.disadvantage) - {"flag"}:
@@ -806,7 +764,15 @@ def save_bardic_fingerprint(request: RuleEvaluationRequest, loader: AssetLoader)
             for effect in effects
             if payload.ability == "wis" and is_reviewed_beacon_effect(effect, loader)
         ],
-        "bonus_dice": [(die.source, die.sides, die.sign) for die in bonus_dice],
+        "bonus_dice": [
+            (
+                die.source,
+                die.sides,
+                die.sign,
+                die.effect_source.model_dump(mode="json") if die.effect_source else None,
+            )
+            for die in bonus_dice
+        ],
         "equipment_bonus": equipment_bonus,
         "cover": cover if request.save_geometry is not None else None,
         "save_geometry": (

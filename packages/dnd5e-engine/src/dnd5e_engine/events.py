@@ -439,6 +439,15 @@ class RollFixedModifier(BaseModel):
     value: int
 
 
+class EffectRollSource(BaseModel):
+    """Identify the exact application and bound rule entry which added a die."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    effect_instance_id: str = Field(min_length=1)
+    rule_entry_id: str = Field(min_length=1)
+
+
 class RollDieModifier(BaseModel):
     """Record a bonus die's positive face and signed contribution separately."""
 
@@ -447,6 +456,9 @@ class RollDieModifier(BaseModel):
     sides: int
     face: int
     value: int
+    effect_source: EffectRollSource | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class RollDetail(BaseModel):

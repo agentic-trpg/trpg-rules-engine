@@ -210,7 +210,8 @@ def parity(request, handle, live, loader, result):
     assert after == expected
     assert events == with_round_ends(live.event_log[offset:])
     assert rng == RNGState.capture(live.rng)
-    assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
+    encoded = RuleEvaluationResult.model_validate_json(result.model_dump_json())
+    assert encoded == result.model_copy(update={"candidate_state": None})
     return after
 
 
@@ -359,6 +360,7 @@ def test_completed_prefix_stops_on_actual_npc_death(monkeypatch):
         result = execute(request, loader)
     assert result.status == "accepted", result.error
     after = parity(request, handle, live, loader, result)
+    assert result.candidate_state == after
     assert MOVER in after.combat_state.dead_ids
     assert after.combat_state.actor_zone[MOVER] == "2,0"
     assert after.combat_state.movement_ledgers[MOVER].spent_ft == 10

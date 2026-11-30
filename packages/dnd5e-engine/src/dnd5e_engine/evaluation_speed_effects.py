@@ -3,7 +3,7 @@
 import random
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_srd_data.schema.common import AppliedEffectRef, AttackActivity, PassiveEffect
@@ -509,7 +509,28 @@ class SpeedEffectComputation(CombatComputation):
                 )
                 self._expire_speed_effect(identity)
 
-    def _expire_speed_effect(self, identity: EffectIdentity) -> None:
+    def end_death_anchored_effects(self, actor_id: str) -> None:
+        """Expire speed effects whose native or converted Turn anchor just died."""
+        native = {
+            record.identity
+            for record in self.state.effect_lifecycles
+            if record.state.expires_at_anchor_death(actor_id)
+        }
+        for identity in tuple(self.effects):
+            clock = self.duration_clocks.get(identity)
+            if clock is not None and clock.anchor_actor_id == actor_id:
+                del self.duration_clocks[identity]
+            elif identity in native:
+                self.state = self.state.model_copy(
+                    update={"effect_lifecycles": (), "conditions_by_effect": ()}
+                )
+            else:
+                continue
+            self._expire_speed_effect(identity, reason="source_dead")
+
+    def _expire_speed_effect(
+        self, identity: EffectIdentity, *, reason: Literal["duration", "source_dead"] = "duration"
+    ) -> None:
         """Remove an exact application and refresh movement before later consequences."""
         effect = self.effects.pop(identity)
         target_id, effect_id, origin = identity[:3]
@@ -523,7 +544,7 @@ class SpeedEffectComputation(CombatComputation):
                 target_id=target_id,
                 effect_id=effect_id,
                 origin=origin,
-                reason="duration",
+                reason=reason,
                 effect_instance_id=effect.effect_instance_id,
             )
         )

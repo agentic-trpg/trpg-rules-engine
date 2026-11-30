@@ -9,15 +9,26 @@ from typing import Literal
 from dnd5e_engine.outcome import CombatOutcome, DeathRecord
 from dnd5e_engine.types.combat import Combatant
 
+MechanicalOutcome = Literal["victory", "defeat_tpk"]
+
+
+def mechanical_outcome(
+    party_ids: Set[str], encounter_ids: Set[str], dead_ids: Set[str]
+) -> MechanicalOutcome | None:
+    """Classify a mechanical victory or party defeat by recorded deaths."""
+    if encounter_ids and encounter_ids <= dead_ids:
+        return "victory"
+    if party_ids and party_ids <= dead_ids:
+        return "defeat_tpk"
+    return None
+
 
 def derive_ended_reason(
     actors: Sequence[Combatant], party_ids: Set[str], encounter_ids: Set[str], dead_ids: Set[str]
 ) -> Literal["victory", "defeat_tpk", "flee", "forced"]:
     """Classify encounter termination from living sides and recorded deaths."""
-    if encounter_ids and all(eid in dead_ids for eid in encounter_ids):
-        return "victory"
-    if party_ids and all(eid in dead_ids for eid in party_ids):
-        return "defeat_tpk"
+    if (terminal := mechanical_outcome(party_ids, encounter_ids, dead_ids)) is not None:
+        return terminal
     living_foes = [
         a for a in actors if a.entity_id in encounter_ids and a.entity_id not in dead_ids
     ]

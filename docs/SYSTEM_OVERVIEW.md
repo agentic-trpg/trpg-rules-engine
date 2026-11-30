@@ -23,8 +23,11 @@ RE 声明所需空间事实，并按已提供的效果到达方式裁定掩护�
 见[独立豁免的来源和到达方式](dev/stateless-evaluation.md#standalone-saving-throw-source-and-reach-in-evaluator-70)。
 
 RE `/71` 的普通无状态武器攻击只提议行动支出、攻击结果和直接后果，保留当前 Turn。
-显式 Pass 计算下一位、换轮及规则时点，SM 采用结果并推进共享世界时钟。
-`FrozenRuleset.round_duration_seconds` 提供 D&D Round 的规则时长。
+`evaluation_turn.py::evaluate_turn_phase` 接受宿主选定的实际 TurnStart 或 TurnEnd，
+返回阶段关联、规则资格、机械终局、类型化变更、有序事件及 RNG。宿主采用候选后推进
+先攻与共享时钟。`evaluate_combat_outcome` 也可直接读取动作后的固定候选。
+历史显式 Pass 接口继续计算整段交棒。`FrozenRuleset.round_duration_seconds` 提供 D&D
+Round 的规则时长。
 
 Stateless 转换仍是受限能力集。Legacy 和 Demo 中可运行的能力，不自动表示新的
 Stateless 接口或 SM pin／采用白名单支持它；完整迁移与跨仓库 ABI 批准单独跟踪。

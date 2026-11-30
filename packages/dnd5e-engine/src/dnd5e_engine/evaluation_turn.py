@@ -4,7 +4,7 @@ import copy
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Literal, NotRequired, TypedDict
+from typing import Literal, NotRequired, TypedDict, get_args
 
 from dnd5e_srd_data.loader import AssetLoader
 
@@ -29,6 +29,7 @@ from dnd5e_engine.evaluation_contracts import (
     RuleEvaluationRequest,
     SpellWillingnessChoice,
 )
+from dnd5e_engine.evaluation_death import death_consistency
 from dnd5e_engine.evaluation_delta import StateDelta
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_preflight import template_support_failure
@@ -44,7 +45,25 @@ from dnd5e_engine.evaluation_speed_effects import (
 )
 from dnd5e_engine.evaluation_stages import EventStageFacts
 from dnd5e_engine.evaluation_state import CombatSnapshot
-from dnd5e_engine.events import IntentSubmitted
+from dnd5e_engine.events import EffectExpired, IntentSubmitted
+from dnd5e_engine.outcome_rules import MechanicalOutcome, mechanical_outcome
+
+_EVALUATION_VERSIONS = get_args(EvaluationVersion)
+
+
+@dataclass(frozen=True)
+class ActualTurnBoundary:
+    """Identify the host-selected cursor and the fixed input of one phase proposal."""
+
+    combat_id: str
+    actor_id: str
+    current_turn_index: int
+    round_number: int
+    turn_serial: int
+    phase: Literal["turn_start", "turn_end"]
+    world_version: int
+    ruleset_binding: RulesetBinding
+    schema_version: EvaluationVersion
 
 
 class TurnEvaluation(TypedDict):
@@ -66,6 +85,121 @@ class TurnPhaseEvaluation:
 
     evaluation: TurnEvaluation
     candidate_state: CombatSnapshot | None
+    boundary: ActualTurnBoundary | None = None
+    actor_can_act: bool | None = None
+    mechanical_outcome: MechanicalOutcome | None = None
+    actor_is_alive: bool | None = None
+    progress: tuple[object, ...] | None = None
+
+
+def evaluate_combat_outcome(
+    snapshot: CombatSnapshot, *, ruleset_binding: RulesetBinding, loader: AssetLoader
+) -> MechanicalOutcome | None:
+    """Evaluate victory or total party defeat from fixed post-mechanics facts.
+
+    Use the accepted candidate after the action or phase. Session policy, elapsed
+    time, and closure effects remain with their separate entry points.
+    """
+    snapshot = CombatSnapshot.model_validate(copy.deepcopy(snapshot))
+    verify_ruleset(ruleset_binding, loader)
+    if failure := death_consistency(snapshot, allow_dying=True):
+        raise EvaluationInvariantError(failure)
+    return _snapshot_outcome(snapshot)
+
+
+def _snapshot_outcome(snapshot: CombatSnapshot) -> MechanicalOutcome | None:
+    """Classify a validated encounter snapshot with the shared terminal rule."""
+    state = snapshot.combat_state
+    return mechanical_outcome(
+        state.party_ids,
+        state.encounter_ids,
+        state.dead_ids,
+    )
+
+
+def evaluate_turn_phase(
+    snapshot: CombatSnapshot,
+    *,
+    actor_id: str,
+    phase: Literal["turn_start", "turn_end"],
+    started_turn_serial: int | None,
+    schema_version: EvaluationVersion,
+    ruleset_binding: RulesetBinding,
+    rng_context: RNGContext,
+    loader: AssetLoader,
+    opening: bool = False,
+) -> TurnPhaseEvaluation:
+    """Resolve one host-selected actual boundary and return its detached proposal.
+
+    The host supplies the cursor and the serial of its most recently started
+    Turn. A start requires a new serial; an end requires the matching entered
+    serial even when the actor died during or after entry. Opening also emits
+    the first Round's existing start events for the supplied initial cursor.
+    """
+    snapshot = CombatSnapshot.model_validate(copy.deepcopy(snapshot))
+    verify_ruleset(ruleset_binding, loader)
+    state = snapshot.combat_state
+    boundary = ActualTurnBoundary(
+        combat_id=state.combat_id,
+        actor_id=actor_id,
+        current_turn_index=state.current_turn_index,
+        round_number=state.round_number,
+        turn_serial=state.turn_serial,
+        phase=phase,
+        world_version=snapshot.world_version,
+        ruleset_binding=ruleset_binding,
+        schema_version=schema_version,
+    )
+    if state.ended:
+        refusal = _refuse("rejected", "combat_ended", "combat has ended")
+    elif schema_version not in _EVALUATION_VERSIONS:
+        refusal = _refuse("unsupported", "turn.schema_version", "unknown evaluation version")
+    elif actor_id != state.initiative_ids[state.current_turn_index]:
+        refusal = _refuse("rejected", "not_actor_turn", "actor does not own this turn")
+    elif state.last_ended_turn == (state.round_number, actor_id):
+        refusal = _refuse("rejected", "turn.already_ended", "current turn has already ended")
+    elif phase == "turn_start":
+        actor = next(actor for actor in snapshot.character_states if actor.entity_id == actor_id)
+        if not actor.is_alive or actor_id in state.dead_ids or actor_id == state.departed_actor_id:
+            refusal = _refuse(
+                "rejected", "turn.entry_actor", "turn entry requires a living participant"
+            )
+        elif opening and (
+            state.round_number != 1
+            or state.turn_serial != 1
+            or started_turn_serial is not None
+            or state.last_ended_turn is not None
+        ):
+            refusal = _refuse(
+                "rejected", "turn.opening_state", "opening requires the first boundary"
+            )
+        elif not opening and (
+            started_turn_serial != state.turn_serial - 1 or state.last_ended_turn is None
+        ):
+            refusal = _refuse("rejected", "turn.start_serial", "turn start requires a new boundary")
+        else:
+            refusal = None
+    elif phase != "turn_end" or opening or started_turn_serial != state.turn_serial:
+        refusal = _refuse("rejected", "turn.end_serial", "turn end requires the entered boundary")
+    else:
+        refusal = None
+    if refusal is not None:
+        return TurnPhaseEvaluation(refusal, None, boundary=boundary)
+    result = _evaluate_turn_phases(
+        snapshot,
+        actor_id,
+        schema_version,
+        rng_context,
+        loader,
+        phase="start_only" if phase == "turn_start" else "end_only",
+        boundary=boundary,
+        opening=opening,
+    )
+    return (
+        result
+        if isinstance(result, TurnPhaseEvaluation)
+        else TurnPhaseEvaluation(result, None, boundary=boundary)
+    )
 
 
 def _refuse(status: Literal["rejected", "unsupported"], code: str, reason: str) -> TurnEvaluation:
@@ -214,14 +348,18 @@ def _evaluate_turn(
 def _run_phases(
     computation: CombatComputation,
     actor_id: str,
-    phase: Literal["opening", "pass", "ending"],
+    phase: Literal["opening", "pass", "ending", "start_only", "end_only"],
     start_effect: Callable[[CombatComputation, str], None] | None,
     *,
     complete_profile: bool = True,
+    opening: bool = False,
 ) -> None:
     """Execute the selected boundary and record complete stages for supported profiles."""
-    if phase == "ending":
+    if phase in {"ending", "end_only"}:
         computation.end_current_turn(actor_id)
+        return
+    if phase == "start_only":
+        computation.start_current_turn(actor_id, start_effect=start_effect, opening=opening)
         return
     if complete_profile:
         computation.enable_stages()
@@ -241,7 +379,9 @@ def _evaluate_turn_phases(
     rng_context: RNGContext,
     loader: AssetLoader,
     *,
-    phase: Literal["opening", "pass", "ending"] = "pass",
+    phase: Literal["opening", "pass", "ending", "start_only", "end_only"] = "pass",
+    boundary: ActualTurnBoundary | None = None,
+    opening: bool = False,
 ) -> TurnEvaluation | TurnPhaseEvaluation:
     """Select the supported effect graph and fold actual phases into its candidate."""
     # Lazy import keeps the shared R15 Save core independent of turn dispatch.
@@ -327,6 +467,15 @@ def _evaluate_turn_phases(
                 stage_facts=result.stage_facts,
             ),
             candidate,
+            boundary=boundary,
+            actor_can_act=(computation.actor_can_act(actor_id) if phase == "start_only" else None),
+            mechanical_outcome=_snapshot_outcome(candidate) if boundary is not None else None,
+            actor_is_alive=(
+                computation.actors[actor_id].is_alive if boundary is not None else None
+            ),
+            progress=(
+                computation.turn_boundary_progress(candidate) if boundary is not None else None
+            ),
         )
 
     haste_effect = has_haste_effects(snapshot)
@@ -338,12 +487,20 @@ def _evaluate_turn_phases(
             return _refuse("unsupported", "turn.haste", failure)
         rng = rng_context.state.restore()
         haste = HasteComputation(snapshot, rng)
-        _run_phases(haste, actor_id, phase, start_effect)
+        _run_phases(haste, actor_id, phase, start_effect, opening=opening)
         computed = haste.result()
-        # RUO-45-F2: closure cannot yet adopt a surviving Lethargy graph.
+        # Preserve the combined-call scope of RUO-45-F2 for compatibility.
+        # The actual-phase API leaves the closure capability check to its caller.
         if (
-            burning
-            and computed.candidate_state.effect_states
+            boundary is None
+            and burning
+            and (
+                computed.candidate_state.effect_states
+                or any(
+                    isinstance(event, EffectExpired) and event.reason == "source_dead"
+                    for event in computed.proposed_events
+                )
+            )
             and haste.state.dead_ids != state.dead_ids
             and haste.has_terminal_outcome()
         ):
@@ -359,14 +516,14 @@ def _evaluate_turn_phases(
         )
 
     if shield_effect:
-        failure = shield_support_failure(snapshot, loader, turn=True) or template_support_failure(
-            snapshot, loader
-        )
+        failure = shield_support_failure(
+            snapshot, loader, turn=True, current_turn_start=phase == "start_only"
+        ) or template_support_failure(snapshot, loader)
         if failure:
             return _refuse("unsupported", "turn.shield", failure)
         rng = rng_context.state.restore()
         shield = ShieldComputation(source_snapshot, rng, loader, burning_sources=burning)
-        _run_phases(shield, actor_id, phase, None)
+        _run_phases(shield, actor_id, phase, None, opening=opening)
         computed = shield.result()
         without_burning, _ = burning_turn_input(computed.candidate_state, loader)
         return accepted(shield, shield_delta(snapshot, without_burning), result=computed)
@@ -449,7 +606,9 @@ def _evaluate_turn_phases(
         if computation_type is SpeedEffectComputation and burning
         else computation_type(snapshot, rng)
     )
-    _run_phases(computation, actor_id, phase, start_effect, complete_profile=not burning)
+    _run_phases(
+        computation, actor_id, phase, start_effect, complete_profile=not burning, opening=opening
+    )
     computed = computation.result()
     after = computed.candidate_state
     return accepted(

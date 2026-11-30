@@ -360,8 +360,21 @@ class EffectTurnComputation(CombatComputation):
         """Process the effect lifecycle boundary in the isolated candidate."""
         run_snapshot_effect_boundary(self, actor_id, self.expire_effect)
 
+    def end_death_anchored_effects(self, actor_id: str) -> None:
+        """End exact Turn deadlines immediately in the admitted graph's effect order."""
+        anchored = {
+            record.identity
+            for record in self.state.effect_lifecycles
+            if record.state.expires_at_anchor_death(actor_id)
+        }
+        for effect in tuple(self.effects):
+            if (identity := effect_identity(effect)) in anchored:
+                self.expire_effect(identity, "source_dead")
+
     def expire_effect(
-        self, identity: EffectIdentity, reason: Literal["duration", "save_succeeded"]
+        self,
+        identity: EffectIdentity,
+        reason: Literal["duration", "save_succeeded", "source_dead"],
     ) -> None:
         """Remove one complete identity while retaining later candidate sources."""
         effect = next(e for e in self.effects if effect_identity(e) == identity)

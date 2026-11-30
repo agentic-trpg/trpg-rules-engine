@@ -300,6 +300,7 @@ def evaluate_movement(request: RuleEvaluationRequest, loader: AssetLoader) -> Tu
         choice=None,
         error=None,
         stage_facts=computed.stage_facts,
+        candidate_state=after if after.combat_state.dead_ids != state.dead_ids else None,
     )
 
 

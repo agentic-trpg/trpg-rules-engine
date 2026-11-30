@@ -73,7 +73,6 @@ from dnd5e_engine.evaluation_turn import TurnEvaluation, _refuse
 from dnd5e_engine.events import CastFailed, IntentSubmitted, SpellCast
 from dnd5e_engine.feature_runtime import DrawFreeRandom, FeatureInvocation, preflight_feature
 from dnd5e_engine.lib_loader import scoped_lib_loader
-from dnd5e_engine.outcome_rules import derive_ended_reason
 from dnd5e_engine.rules.conditions import (
     active_condition_names,
     conditions_block_actions,
@@ -948,12 +947,5 @@ def _resolve_invocation(
         error=None,
         candidate_state=after
         if after.combat_state.dead_ids != snapshot.combat_state.dead_ids
-        and derive_ended_reason(
-            (),
-            after.combat_state.party_ids,
-            after.combat_state.encounter_ids,
-            after.combat_state.dead_ids,
-        )
-        in {"victory", "defeat_tpk"}
         else None,
     )

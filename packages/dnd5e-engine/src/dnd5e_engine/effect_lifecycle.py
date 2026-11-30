@@ -184,3 +184,9 @@ class OngoingEffectLifecycle:
             and self.expires_round is not None
             and round_number >= self.expires_round
         )
+
+    def expires_at_anchor_death(self, actor_id: str) -> bool:
+        """End deadlines that require the dead actor's specified actual Turn."""
+        return (
+            self.application.spec.expiry_boundary is not None and self.expiry_actor_id == actor_id
+        ) or (self.expires_round is not None and self.identity[0] == actor_id)

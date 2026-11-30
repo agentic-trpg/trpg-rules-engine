@@ -2,6 +2,7 @@
 
 import random
 from collections import Counter
+from typing import Literal
 
 from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_srd_data.schema.common import ReactionTriggerKind, UtilityActivity
@@ -33,7 +34,6 @@ from dnd5e_engine.evaluation_shield_delta import (
 from dnd5e_engine.evaluation_state import CombatSnapshot, ConditionLink
 from dnd5e_engine.events import (
     CombatEvent,
-    Death,
     EffectApplied,
     EffectExpired,
     ReactionTriggered,
@@ -168,7 +168,12 @@ def shield_source_id(snapshot: CombatSnapshot, owner_id: str) -> str | None:
 
 
 def shield_support_failure(
-    snapshot: CombatSnapshot, loader: AssetLoader, *, turn: bool = False, movement: bool = False
+    snapshot: CombatSnapshot,
+    loader: AssetLoader,
+    *,
+    turn: bool = False,
+    movement: bool = False,
+    current_turn_start: bool = False,
 ) -> str | None:
     """Return a reason for unsupported Shield dependencies."""
     spell = loader.get_spell("shield")
@@ -205,7 +210,11 @@ def shield_support_failure(
     elif graph:
         owner = graph.expiry_owner_id
         source = shield_source_id(snapshot, owner)
-        if owner == snapshot.combat_state.initiative_ids[snapshot.combat_state.current_turn_index]:
+        if (
+            not current_turn_start
+            and owner
+            == snapshot.combat_state.initiative_ids[snapshot.combat_state.current_turn_index]
+        ):
             return "active Shield cannot survive its reviewed owner's turn-start boundary"
     else:
         return "Shield admission requires a declaration or complete existing graph"
@@ -287,52 +296,48 @@ class ShieldComputation(CombatComputation):
                 continue
             if identity not in pending:
                 continue
-            self.state = self.state.model_copy(
-                update={
-                    "reaction_effects_pending_expiry": {
-                        k: v
-                        for k, v in self.state.reaction_effects_pending_expiry.items()
-                        if k != actor_id
-                    }
-                }
-            )
-            self.effects = [e for e in self.effects if (e.target_id, e.id, e.origin) != identity]
+            self._expire_shield(identity, reason="duration")
             active_ids.discard(reference)
-            self.state = self.state.model_copy(
-                update={
-                    "conditions_by_effect": tuple(
-                        link
-                        for link in self.state.conditions_by_effect
-                        if link.identity != identity
-                    ),
-                    "active_reaction_responses": [
-                        r
-                        for r in self.state.active_reaction_responses
-                        if r.effect_identity != identity
-                    ],
-                }
-            )
-            super().emit(
-                EffectExpired(
-                    target_id=identity[0],
-                    effect_id=identity[1],
-                    origin=identity[2],
-                    reason="duration",
-                )
-            )
 
-    def record_death(self, event: Death, killer: str | None) -> None:
-        """Record candidate death and remove the dead owner's pending reactions and
-        responses.
-        """
-        super().record_death(event, killer)
+    def _expire_shield(
+        self, identity: tuple[str, str, str], *, reason: Literal["duration", "source_dead"]
+    ) -> None:
+        """Remove the exact Shield application, expiry entry, response and lineage."""
+        self.effects = [e for e in self.effects if (e.target_id, e.id, e.origin) != identity]
+        self.state = self.state.model_copy(
+            update={
+                "reaction_effects_pending_expiry": {
+                    owner: [entry for entry in entries if entry != identity]
+                    for owner, entries in self.state.reaction_effects_pending_expiry.items()
+                    if any(entry != identity for entry in entries)
+                },
+                "conditions_by_effect": tuple(
+                    link for link in self.state.conditions_by_effect if link.identity != identity
+                ),
+                "active_reaction_responses": [
+                    response
+                    for response in self.state.active_reaction_responses
+                    if response.effect_identity != identity
+                ],
+            }
+        )
+        super().emit(
+            EffectExpired(
+                target_id=identity[0],
+                effect_id=identity[1],
+                origin=identity[2],
+                reason=reason,
+            )
+        )
+
+    def end_death_anchored_effects(self, actor_id: str) -> None:
+        """End the dead owner's exact next-start Shield and pending reactions."""
+        for identity in self.state.reaction_effects_pending_expiry.get(actor_id, ()):
+            self._expire_shield(identity, reason="source_dead")
         self.state = self.state.model_copy(
             update={
                 "pending_reactions": [
-                    p for p in self.state.pending_reactions if p.owner_id != event.target_id
-                ],
-                "active_reaction_responses": [
-                    r for r in self.state.active_reaction_responses if r.owner_id != event.target_id
+                    p for p in self.state.pending_reactions if p.owner_id != actor_id
                 ],
             }
         )

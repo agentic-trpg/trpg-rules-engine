@@ -876,13 +876,6 @@ async def _evaluate(  # noqa: C901 - attack sight adds one admission branch to t
             error=None,
             candidate_state=after
             if after.combat_state.dead_ids != snapshot.combat_state.dead_ids
-            and derive_ended_reason(
-                (),
-                after.combat_state.party_ids,
-                after.combat_state.encounter_ids,
-                after.combat_state.dead_ids,
-            )
-            in {"victory", "defeat_tpk"}
             else None,
         )
         result.verify_request(request)

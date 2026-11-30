@@ -486,6 +486,20 @@ class ConcentrationComputation(CombatComputation):
             self.drop(event.target_id)
         super().record_death(event, killer)
 
+    def end_death_anchored_effects(self, actor_id: str) -> None:
+        """Use the existing graph end rules for death and Turn-anchored expiry."""
+        if actor_id in self.state.concentration_chain:
+            self.drop(actor_id)
+        anchored = {
+            record.identity
+            for record in self.state.effect_lifecycles
+            if record.state.expires_at_anchor_death(actor_id)
+        }
+        for target, effect, origin in ((e.target_id, e.id, e.origin) for e in tuple(self.effects)):
+            identity = (target, effect, origin)
+            if identity in anchored:
+                self.expire_linked_effect(identity, "source_dead")
+
     def damage_completed(self, damage: DamageInstanceContext) -> None:
         # Typed completed facts include all post-defense types, even damage
         # absorbed by temporary HP. Zero damage does not trigger a save.

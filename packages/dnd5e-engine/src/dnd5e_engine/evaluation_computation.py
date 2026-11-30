@@ -20,6 +20,7 @@ from dnd5e_engine.damage_rules import (
     zero_hp_damage,
 )
 from dnd5e_engine.death_saves import roll_death_save
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.evaluation_actor import actor_state, combatant
 from dnd5e_engine.evaluation_reaction_state import (
     OpportunityAttackState,
@@ -45,7 +46,7 @@ from dnd5e_engine.events import (
     TurnStarted,
 )
 from dnd5e_engine.movement import MovementMode, project_speeds, speed_for_mode
-from dnd5e_engine.outcome_rules import derive_ended_reason
+from dnd5e_engine.outcome_rules import mechanical_outcome
 from dnd5e_engine.rules.conditions import (
     active_condition_names,
     conditions_block_actions,
@@ -218,7 +219,12 @@ class CombatComputation:
                 update={"hp_current": healing_balance(actor.hp_current, actor.hp_max, event.amount)}
             )
         elif isinstance(event, Death):
+            died = event.target_id not in self.state.dead_ids
             self.fold_death(event, None)
+            self.sample_event(event, index)
+            if died:
+                self.end_death_anchored_effects(event.target_id)
+            return
         elif isinstance(event, ConditionApplied):
             actor = self.actors[event.target_id]
             actor = with_event_condition(
@@ -309,10 +315,16 @@ class CombatComputation:
 
     def record_death(self, event: Death, killer: str | None) -> None:
         """Fold a candidate death and append its event-stage evidence."""
+        died = event.target_id not in self.state.dead_ids
         self.fold_death(event, killer)
         index = len(self.events)
         self.events.append(event)
         self.sample_event(event, index)
+        if died:
+            self.end_death_anchored_effects(event.target_id)
+
+    def end_death_anchored_effects(self, actor_id: str) -> None:
+        """End the active graph's applicable Turn deadlines after recording death."""
 
     def next_damage_id(
         self, target_id: str, source_id: str | None, *, actor_id: str | None = None
@@ -385,7 +397,13 @@ class CombatComputation:
         result = roll_death_save(actor, self.rng)
         for event in result.events:
             self.emit(event)
-        self.actors[actor_id] = result.combatant
+        if result.outcome == "dead":
+            # Keep life, conditions and other consequences folded at the Death event.
+            self.actors[actor_id] = self.actors[actor_id].model_copy(
+                update={"death_saves": result.combatant.death_saves}
+            )
+        else:
+            self.actors[actor_id] = result.combatant
         if result.outcome == "critical_success":
             self.emit(ConditionRemoved(target_id=actor_id, condition="unconscious"))
             self.emit(ConditionApplied(target_id=actor_id, condition="prone"))
@@ -420,23 +438,45 @@ class CombatComputation:
         start_effect: Callable[["CombatComputation", str], None] | None = None,
     ) -> None:
         """Enter Round 1 and resolve the first real Turn on the initialized serial."""
-        self.emit(RoundStarted(round_number=self.state.round_number))
-        self.emit(
-            TurnPhase(actor_id=None, phase="round_start", round_number=self.state.round_number)
-        )
-        self._start_turn(actor_id, start_effect, initial=True)
+        self.start_current_turn(actor_id, start_effect=start_effect, opening=True)
         if self._requires_automatic_handoff(actor_id):
             self.finish_turn(actor_id, start_effect=start_effect)
 
+    def start_current_turn(
+        self,
+        actor_id: str,
+        *,
+        start_effect: Callable[["CombatComputation", str], None] | None = None,
+        opening: bool = False,
+    ) -> None:
+        """Settle one entered Turn using the serial already assigned by its caller."""
+        if opening:
+            self.emit(RoundStarted(round_number=self.state.round_number))
+            self.emit(
+                TurnPhase(actor_id=None, phase="round_start", round_number=self.state.round_number)
+            )
+        self._start_turn(actor_id, start_effect, initial=True)
+
     def _requires_automatic_handoff(self, actor_id: str) -> bool:
         """Determine whether entry left an actor who must advance without acting."""
-        actor = self.actors[actor_id]
         if actor_id in self.state.dead_ids and self.has_terminal_outcome():
             return False
+        return not self.actor_can_act(actor_id)
+
+    def actor_can_act(self, actor_id: str) -> bool:
+        """Report whether candidate life and conditions permit active participation."""
+        actor = self.actors[actor_id]
         return (
-            not actor.is_alive
-            or actor.hp_current <= 0
-            or conditions_block_actions(active_condition_names(actor.conditions))
+            actor.is_alive
+            and actor.hp_current > 0
+            and not conditions_block_actions(active_condition_names(actor.conditions))
+        )
+
+    def turn_boundary_progress(self, candidate: CombatSnapshot) -> tuple[object, ...]:
+        """Compare auto-advance cycle checkpoints without counting cursor movement."""
+        return (
+            *self._handoff_progress(),
+            tuple(effect_identity(effect) for effect in candidate.effect_states),
         )
 
     def _handoff_progress(self) -> tuple[object, ...]:
@@ -472,9 +512,7 @@ class CombatComputation:
     def has_terminal_outcome(self) -> bool:
         """Check whether recorded deaths settle victory or party defeat in the candidate."""
         state = self.state
-        return derive_ended_reason(
-            list(self.actors.values()), state.party_ids, state.encounter_ids, state.dead_ids
-        ) in {"victory", "defeat_tpk"}
+        return mechanical_outcome(state.party_ids, state.encounter_ids, state.dead_ids) is not None
 
     def _settle_turn_end(self, actor_id: str) -> None:
         """Fold the actual TurnEnd phase and project its movement consequences."""

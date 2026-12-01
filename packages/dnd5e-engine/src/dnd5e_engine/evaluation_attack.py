@@ -445,7 +445,10 @@ def _attack_context(
     next_damage_id: Callable[..., str] | None = None,
     damage_completed: Callable[[DamageInstanceContext], None] | None = None,
 ) -> ActivityResolutionContext:
-    """Build the same ordinary attack roll inputs for execution and preview."""
+    """Build ordinary attack roll inputs for execution and preview.
+
+    Visual effect claims require the explicit loader used for the attack.
+    """
     state = snapshot.combat_state
     sight = attack_sight_values(snapshot, plan, sight_facts, directional=directional)
     if sight is None:
@@ -453,8 +456,11 @@ def _attack_context(
     fear_visible = sight.fear_source_visible
     ranged_in_melee = sight.adjacent_enemy_sees_attacker
     pack_tactics, in_sunlight = attack_monster_trait_facts(snapshot, actor, plan.target)
-    if visual_facts and (failure := faerie_fire_binding_failure(visual_facts, loader)):
-        raise ValueError(failure)
+    if visual_facts:
+        if loader is None:
+            raise ValueError("visual attack facts require a verified loader")
+        if failure := faerie_fire_binding_failure(visual_facts, loader):
+            raise ValueError(failure)
     visual = faerie_fire_attack_sources(
         visual_facts if directional else (),
         target_id=plan.target.entity_id,

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import heapq
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from dnd5e_engine.activities.passive_stats import CombatantSenses
@@ -197,7 +197,7 @@ class SpatialTopology(Protocol):
         """Check visibility geometry between the supplied cells."""
         ...
 
-    def cover_between(self, a: str, b: str, occupied_cells: Collection[str] = ()) -> CoverDegree:
+    def cover_between(self, a: str, b: str, occupied_cells: Iterable[str] = ()) -> CoverDegree:
         """Resolve cover supplied by geometry between origin and target."""
         ...
 
@@ -360,7 +360,7 @@ class GridTopology:
                 return False
         return True
 
-    def cover_between(self, a: str, b: str, occupied_cells: Collection[str] = ()) -> CoverDegree:
+    def cover_between(self, a: str, b: str, occupied_cells: Iterable[str] = ()) -> CoverDegree:
         """SRD 5.2 §Cover — the highest cover degree an obstruction on the
         straight line between ``a`` and ``b`` grants (``none < half <
         three_quarters < total``). Three sources, one Bresenham walk over the

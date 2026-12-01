@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     from dnd5e_srd_data.schema.item import Weapon
 
     from dnd5e_engine.activities.context import ActivityResolutionContext
-    from dnd5e_engine.evaluation_preflight import AttackPlan
+    from dnd5e_engine.evaluation_preflight import AttackPlan, EmptyAttackPlan
     from dnd5e_engine.evaluation_state import CombatSnapshot
     from dnd5e_engine.types.combat import Combatant
 
@@ -149,7 +149,7 @@ def attack_advantage_fact_needs(
 
 
 def _sight_groups(
-    snapshot: CombatSnapshot, plan: AttackPlan
+    snapshot: CombatSnapshot, plan: AttackPlan | EmptyAttackPlan
 ) -> tuple[
     CreatureSightNeed | None,
     CreatureSightNeed | None,
@@ -264,7 +264,7 @@ def attack_advantage_sight_values(
 
 def empty_position_advantage_fact_needs(
     snapshot: CombatSnapshot,
-    plan: AttackPlan,
+    plan: EmptyAttackPlan,
     facts: tuple[CreatureSightFact, ...] = (),
 ) -> tuple[CreatureSightNeed, ...]:
     """Request only fear-source and adjacent-enemy sight for an empty cell."""
@@ -275,7 +275,7 @@ def empty_position_advantage_fact_needs(
 
 def empty_position_advantage_sight_values(
     snapshot: CombatSnapshot,
-    plan: AttackPlan,
+    plan: EmptyAttackPlan,
     facts: tuple[CreatureSightFact, ...],
 ) -> EmptyPositionSightValues | None:
     """Resolve attacker-only sight without inferring absent facts as false."""

@@ -129,16 +129,20 @@ async def evaluate_for_shield(
             return await ordinary_evaluator(request)
         return await evaluate(request, loader=loader)
 
+    # The eligibility helper validated these types on the original request.
+    snapshot, payload = request.state_snapshot, request.payload
+    assert isinstance(snapshot, CombatSnapshot)
+    assert isinstance(payload, CombatIntentPayload)
     with scoped_lib_loader(loader):
         admission = prepare_attack(
-            request.state_snapshot,
+            snapshot,
             request.actor_id,
-            request.payload,
+            payload,
             loader,
             common_weapons=True,
         )
         if admission.status == "accepted" and isinstance(admission.plan, AttackPlan):
-            if prepare_pre_attack(request.state_snapshot, admission.plan, loader) is not None:
+            if prepare_pre_attack(snapshot, admission.plan, loader) is not None:
                 raise ValueError("Shield prehit path cannot bypass a pre-attack gate")
             if after_gate is not None:
                 try:

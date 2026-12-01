@@ -178,6 +178,28 @@ def test_passive_weapon_damage_bonus_reshaped_into_typed_field():
     assert ctx.passive_weapon_damage_bonus[c.entity_id] == "+3"
 
 
+def test_build_activity_context_retains_ordered_attack_bonus_sources():
+    caster = _caster()
+    attack_sources = (("bless-instance", "1d4"), ("bane-instance", "-1d4"))
+    weapon_sources = [("weapon-instance", "+1")]
+    ctx = _build(
+        caster,
+        [caster],
+        passive_damage_modifiers={
+            caster.entity_id: {
+                "passive_to_hit_bonus": "1d4 + -1d4",
+                "passive_to_hit_bonus_sources": attack_sources,
+                "passive_weapon_to_hit_bonus": "+1",
+                "passive_weapon_to_hit_bonus_sources": weapon_sources,
+                "resistances": ["fire"],
+            }
+        },
+    )
+    assert ctx.passive_attack_bonus_sources[caster.entity_id] == attack_sources
+    assert ctx.passive_weapon_attack_bonus_sources[caster.entity_id] == tuple(weapon_sources)
+    assert ctx.passive_damage_modifiers == {caster.entity_id: {"resistances": ["fire"]}}
+
+
 def test_save_sidecar_reshaped_into_typed_fields():
     target = _monster()
     save_modifiers = {

@@ -25,7 +25,11 @@ from dnd5e_engine.evaluation_availability import (
     availability_attack_request_fact_needs,
     query_action_availability,
 )
-from dnd5e_engine.evaluation_check_facts import CreatureSightFact, CreatureSightNeed
+from dnd5e_engine.evaluation_check_facts import (
+    AttackVisualEffectFact,
+    CreatureSightFact,
+    CreatureSightNeed,
+)
 from dnd5e_engine.evaluation_contracts import RuleEvaluationRequest
 from dnd5e_engine.evaluation_pre_attack import sanctuary_application
 from dnd5e_engine.evaluation_preflight import EmptyAttackPlan, prepare_attack
@@ -619,6 +623,35 @@ def test_ruo102_directional_view_fact_is_consumed_without_recomputing_visibility
     )
     assert resolved.status == "known"
     assert resolved.mode == "disadvantage"
+
+
+def test_attack_dice_stage_requires_bound_loader_for_visual_sources() -> None:
+    request, _query, loader = _ordinary()
+    snapshot = request.state_snapshot
+    admission = prepare_attack(snapshot, HERO, request.payload, loader, common_weapons=True)
+    assert admission.status == "accepted", admission.error
+    sight = tuple(
+        CreatureSightFact(need=need, visible=True) for need in attack_fact_needs(request, loader)
+    )
+    visual = AttackVisualEffectFact(
+        source_id="visual:one",
+        effect_id="outlined",
+        spell_id="faerie-fire",
+        target_id=FOE,
+        active=True,
+        visible_attack_advantage=True,
+        suppresses_invisible=True,
+    )
+    assert (
+        prepare_attack_dice_stage(
+            snapshot, request.payload, admission, sight, visual_facts=()
+        ).status
+        == "known"
+    )
+    with pytest.raises(ValueError, match="visual attack facts require a verified loader"):
+        prepare_attack_dice_stage(
+            snapshot, request.payload, admission, sight, visual_facts=(visual,)
+        )
 
 
 @pytest.mark.parametrize(("cover", "bonus"), [("none", 0), ("half", 2), ("three_quarters", 5)])

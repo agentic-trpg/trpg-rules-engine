@@ -13,13 +13,13 @@ from dnd5e_engine import attack_rules
 from dnd5e_engine.action_policy import grant_payment_for_effect
 from dnd5e_engine.activities.context import AttackHitContext
 from dnd5e_engine.attack_advantage import (
+    empty_position_advantage_sight_values,
     faerie_fire_attack_sources,
     faerie_fire_binding_failure,
 )
 from dnd5e_engine.evaluation_attack import (
     HasteAttackResult,
     attack_sight_values,
-    empty_position_advantage_sight_values,
     execute_attack,
     execute_empty_attack,
 )
@@ -518,6 +518,8 @@ async def resume_attack_after_gate(
     assets = loader if loader is not None else get_default_ruleset()
     original = pending.original_request
     verify_ruleset(original.ruleset_binding, assets)
+    payload = pending.current_request.payload
+    assert isinstance(payload, CombatIntentPayload)
     if target_id is None:
         snapshot = original.state_snapshot
         assert isinstance(snapshot, CombatSnapshot)
@@ -527,7 +529,7 @@ async def resume_attack_after_gate(
             IntentSubmitted(
                 actor_id=original.actor_id,
                 intent_type="attack",
-                target_id=pending.current_request.payload.target_id,
+                target_id=payload.target_id,
             )
         )
         if pending.action_grant is None:
@@ -561,8 +563,6 @@ async def resume_attack_after_gate(
         original_snapshot, state_snapshot
     ):
         raise ValueError("retarget snapshot changed already resolved save dependencies")
-    payload = pending.current_request.payload
-    assert isinstance(payload, CombatIntentPayload)
     current = pending.current_request.model_copy(
         update={
             "payload": payload.model_copy(update={"target_id": target_id, "target_cell": None}),

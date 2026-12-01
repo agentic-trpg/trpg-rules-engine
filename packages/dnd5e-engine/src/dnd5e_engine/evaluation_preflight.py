@@ -729,11 +729,11 @@ def _attack_dependencies(
             update={"effect_states": tuple(e for e in snapshot.effect_states if e not in wards)}
         )
         if has_haste_effects(without_wards) or state.concentration_chain:
-            profile, walk_bonus, ac_floor, failure = _attack_dependencies(
+            unwarded_profile, walk_bonus, ac_floor, failure = _attack_dependencies(
                 without_wards, intent, loader
             )
-            if failure is None and profile in {"haste", "concentration", "held_target"}:
-                return profile, walk_bonus, ac_floor, None
+            if failure is None and unwarded_profile in {"haste", "concentration", "held_target"}:
+                return unwarded_profile, walk_bonus, ac_floor, None
         # RUO101-T01: specialized graphs that fail their own projected owner
         # admission (notably Shield's one-effect response graph) remain blocked.
         other_effects = [

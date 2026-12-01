@@ -311,7 +311,7 @@ def _admit_spell_turn_clocks(
         # COMBAT-CLOCK-T1: the adopted combat boundary currently handles elapsed speed effects.
         if spell_id != "longstrider":
             raise RulesetBindingError(f"turn clock has no combat boundary adapter for {spell_id}")
-    return MappingProxyType(dict(clocks))
+    return MappingProxyType(dict(clocks.items()))
 
 
 def freeze_ruleset(

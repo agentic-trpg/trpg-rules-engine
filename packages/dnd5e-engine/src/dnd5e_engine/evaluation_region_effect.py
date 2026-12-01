@@ -21,7 +21,6 @@ from dnd5e_engine.activities.effects import (
     applicable_condition_statuses,
     passive_effect_to_active_effect,
 )
-from dnd5e_engine.effect_lifecycle import EffectIdentity
 from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_ruleset import RulesetBinding, get_default_ruleset, verify_ruleset
 from dnd5e_engine.rules.conditions import (
@@ -77,7 +76,7 @@ def _region_effect_id(origin: str, status: str) -> str:
 
 def _region_identity(
     scene_id: str, source_id: str, target_id: str, profile: str, statuses: tuple[str, ...] = ()
-) -> EffectIdentity:
+) -> tuple[str, str, str]:
     """Return an exact target/source identity for a validated region profile."""
     if not isinstance(target_id, str) or not target_id.strip():
         raise ValueError("Region effect requires a target identity")
@@ -91,14 +90,14 @@ def region_condition_identity(
     target_id: str,
     *,
     rule_ref: str = LEGACY_REGION_CONDITION_RULE,
-) -> EffectIdentity:
+) -> tuple[str, str, str]:
     """Return the source-scoped identity, retaining the existing Poisoned encoding."""
     return _region_identity(scene_id, source_id, target_id, _rule_status(rule_ref))
 
 
 def region_effect_identity(
     scene_id: str, source_id: str, target_id: str, rule: str | PassiveEffect
-) -> EffectIdentity:
+) -> tuple[str, str, str]:
     """Resolve the identity independently of target immunity or current presence."""
     if isinstance(rule, PassiveEffect):
         statuses = tuple(sorted(set(rule.statuses)))
@@ -350,7 +349,7 @@ class RegionEffectTransition:
     """Carry the uncommitted operation and the effect payload for an addition."""
 
     operation: Literal["none", "add", "remove"]
-    identity: EffectIdentity
+    identity: tuple[str, str, str]
     effect: EffectState | None = None
 
 

@@ -13,7 +13,7 @@ arrives on the context, which is what keeps them pure and testable.
 from __future__ import annotations
 
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from dnd5e_engine.activities.actor_stats import ability_modifier_of, proficiency_bonus_of
@@ -38,6 +38,9 @@ if TYPE_CHECKING:
 
     from dnd5e_engine.activities.conjuration import ConjurationCarrier, StatBlockMagnitudes
     from dnd5e_engine.types.effects import ActiveEffect
+
+DamageHydrationValue = str | Sequence[str | tuple[str, str]]
+DamageHydration = Mapping[str, Mapping[str, DamageHydrationValue]]
 
 _ABILITIES = ("str", "dex", "con", "int", "wis", "cha")
 
@@ -150,7 +153,7 @@ def spell_attack_magnitudes(caster: Combatant, spellcasting_ability: str | None)
 
 def _spell_dc_bonus(
     caster: Combatant,
-    passive_damage_modifiers: dict[str, dict[str, Any]],
+    passive_damage_modifiers: DamageHydration,
     rng: random.Random,
 ) -> int:
     """Fold the Foundry ``system.bonuses.spell.dc`` active-effect bucket (a
@@ -167,6 +170,34 @@ def _spell_dc_bonus(
     if isinstance(bonus_expr, str) and bonus_expr:
         return roll_expr(bonus_expr, rng)
     return 0
+
+
+def _attack_bonus_sources(
+    value: DamageHydrationValue | None,
+) -> tuple[tuple[str, str], ...]:
+    """Read ordered source and expression pairs supplied alongside an attack bonus."""
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        raise TypeError("attack bonus sources require source and expression pairs")
+    sources = []
+    for entry in value:
+        if not isinstance(entry, tuple):
+            raise TypeError("attack bonus sources require source and expression pairs")
+        sources.append(entry)
+    return tuple(sources)
+
+
+def _damage_defenses(hydration: DamageHydration) -> dict[str, dict[str, list[str]]]:
+    """Project the damage defense buckets consumed by damage application."""
+    return {
+        entity_id: {
+            key: [entry for entry in entries if isinstance(entry, str)]
+            for key in ("immunities", "resistances", "vulnerabilities")
+            if (entries := modifiers.get(key)) is not None and not isinstance(entries, str)
+        }
+        for entity_id, modifiers in hydration.items()
+    }
 
 
 def _check_modifier_sidecar(
@@ -210,7 +241,7 @@ def build_activity_context(
     concentration: bool,
     source_passive_effects: list[PassiveEffect],
     spell_book: dict[str, Spell],
-    passive_damage_modifiers: dict[str, dict[str, list[str]]],
+    passive_damage_modifiers: DamageHydration,
     save_modifiers: dict[str, dict[str, Any]],
     check_modifiers: dict[str, dict[str, Any]] | None = None,
     check_states: dict[str, CheckActorState] | None = None,
@@ -279,7 +310,8 @@ def build_activity_context(
     passed IN so this builder stays pure (no orchestrator import, no I/O, no
     double-compute). The wide per-target ``save_modifiers[id]`` entry is reshaped
     into the four typed save-sidecar fields; absent fields default empty, leaving
-    the golden corpus identical.
+    the golden corpus identical. Damage hydration separates defense lists from
+    signed bonus expressions and their ordered source pairs.
 
     ``scale_values`` / ``class_levels`` are the PRE-RESOLVED ``@scale.*`` /
     ``@classes.<class>.levels`` carriers. They are resolved by the orchestrator /
@@ -400,19 +432,15 @@ def build_activity_context(
         to_hit: object = dmg_entry.get("passive_to_hit_bonus")
         if isinstance(to_hit, str) and to_hit:
             passive_attack_bonus[entity_id] = to_hit
-            sourced = dmg_entry.get("passive_to_hit_bonus_sources")
+            sourced = _attack_bonus_sources(dmg_entry.get("passive_to_hit_bonus_sources"))
             if sourced:
-                passive_attack_bonus_sources[entity_id] = tuple(
-                    (str(source), str(expression)) for source, expression in sourced
-                )
+                passive_attack_bonus_sources[entity_id] = sourced
         weapon_to_hit: object = dmg_entry.get("passive_weapon_to_hit_bonus")
         if isinstance(weapon_to_hit, str) and weapon_to_hit:
             passive_weapon_attack_bonus[entity_id] = weapon_to_hit
-            sourced = dmg_entry.get("passive_weapon_to_hit_bonus_sources")
+            sourced = _attack_bonus_sources(dmg_entry.get("passive_weapon_to_hit_bonus_sources"))
             if sourced:
-                passive_weapon_attack_bonus_sources[entity_id] = tuple(
-                    (str(source), str(expression)) for source, expression in sourced
-                )
+                passive_weapon_attack_bonus_sources[entity_id] = sourced
         melee_dmg: object = dmg_entry.get("passive_melee_damage_bonus")
         if isinstance(melee_dmg, str) and melee_dmg:
             passive_melee_damage_bonus[entity_id] = melee_dmg
@@ -524,7 +552,7 @@ def build_activity_context(
         # stat-block carrier, a summon's flat to-hit is its summoner's spell
         # attack (C21); a transform's ``None`` computes the form's own.
         attack_bonus_override=attack_override,
-        passive_damage_modifiers=passive_damage_modifiers,
+        passive_damage_modifiers=_damage_defenses(passive_damage_modifiers),
         passive_save_modifiers=passive_save_modifiers,
         passive_save_bonus=passive_save_bonus,
         passive_attack_bonus=passive_attack_bonus,

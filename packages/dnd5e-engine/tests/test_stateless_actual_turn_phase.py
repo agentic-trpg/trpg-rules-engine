@@ -1,6 +1,7 @@
 """Validate fixed actual Turn proposals and guarded sequential adoption."""
 
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 from dnd5e_srd_data import MemoryAssetLoader
@@ -9,10 +10,11 @@ from dnd5e_srd_data.schema.common import PassiveEffect, SaveActivity
 from dnd5e_engine import evaluation_turn
 from dnd5e_engine.activities.effects import bind_effect_lifecycle, passive_effect_to_active_effect
 from dnd5e_engine.effect_lifecycle import conditions_after_effect_application, effect_identity
+from dnd5e_engine.evaluation_actual_phase import ActualPhaseComputation
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import RuleEvaluationResult
 from dnd5e_engine.evaluation_delta import CombatDurationClockUpdate, EffectLifecycleUpdate
-from dnd5e_engine.evaluation_effects import effect_state
+from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_haste_delta import application_clock
 from dnd5e_engine.evaluation_region_effect import plan_region_effect_transition
 from dnd5e_engine.evaluation_rng import RNGState
@@ -21,7 +23,12 @@ from dnd5e_engine.evaluation_ruleset import (
     get_default_ruleset,
     ruleset_binding,
 )
-from dnd5e_engine.evaluation_state import ConditionLink, ConditionRecord, DeathSaveRecord
+from dnd5e_engine.evaluation_state import (
+    ConditionLink,
+    ConditionRecord,
+    DeathSaveRecord,
+    LifecycleRecord,
+)
 from dnd5e_engine.evaluation_turn import evaluate_combat_outcome, evaluate_turn_phase
 from dnd5e_engine.events import (
     DamageApplied,
@@ -36,6 +43,7 @@ from dnd5e_engine.events import (
 )
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_stateless_attack import apply_delta
+from tests.test_stateless_effect_lifecycle import effect_case
 from tests.test_stateless_elapsed_duration_clock import (
     _duration_ruleset,
     adopt_duration,
@@ -608,7 +616,7 @@ def test_sm_phase_expires_cross_target_clock_with_active_haste():
     assert snapshot == original
 
 
-def test_sm_phase_resolves_a_bound_native_deadline_without_a_legacy_profile():
+def bound_sunbeam_case():
     request, _, _ = turn_case()
     loader = get_default_ruleset()
     spell = loader.get_spell("sunbeam")
@@ -663,6 +671,13 @@ def test_sm_phase_resolves_a_bound_native_deadline_without_a_legacy_profile():
     request = request.model_copy(
         update={"state_snapshot": snapshot, "ruleset_binding": loader.binding}
     )
+    return request, loader, effect, clock
+
+
+def test_sm_phase_resolves_a_bound_native_deadline_without_a_legacy_profile():
+    request, loader, effect, clock = bound_sunbeam_case()
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
     outgoing = snapshot.model_copy(
         update={
             "combat_state": state.model_copy(
@@ -777,3 +792,271 @@ def test_sm_start_projects_movement_from_effect_with_armor_class_floor():
     hero = next(a for a in after.character_states if a.entity_id == HERO)
     assert hero.movement_remaining == hero.base_speed + 10
     assert after.effect_states == snapshot.effect_states
+
+
+def test_sm_idle_boundary_uses_linear_identity_and_lifecycle_reads(monkeypatch, record_property):
+    request, loader, effect, _ = bound_sunbeam_case()
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    compares = clock_reads = target_reads = 0
+    original_eq = EffectState.__eq__
+    original_getattribute = LifecycleRecord.__getattribute__
+    original_effect_getattribute = EffectState.__getattribute__
+
+    def compare(left, right):
+        nonlocal compares
+        compares += 1
+        return original_eq(left, right)
+
+    def read(record, name):
+        nonlocal clock_reads
+        if name == "identity":
+            clock_reads += 1
+        return original_getattribute(record, name)
+
+    def read_effect(entry, name):
+        nonlocal target_reads
+        if name == "target_id":
+            target_reads += 1
+        return original_effect_getattribute(entry, name)
+
+    monkeypatch.setattr(EffectState, "__eq__", compare)
+    monkeypatch.setattr(EffectState, "__getattribute__", read_effect)
+    monkeypatch.setattr(LifecycleRecord, "__getattribute__", read)
+
+    def measure(count):
+        nonlocal compares, clock_reads, target_reads
+        effects = tuple(
+            effect.model_copy(update={"effect_instance_id": f"test:idle-sunbeam-{i}"})
+            for i in range(count)
+        )
+        clocks = tuple(application_clock(entry, 1, 1) for entry in effects)
+        links = tuple(
+            ConditionLink(identity=clock.identity, statuses=["blinded"]) for clock in clocks
+        )
+        spare_ids = tuple(f"character.unrelated_{i}" for i in range(count))
+        spare = next(actor for actor in snapshot.character_states if actor.entity_id == HERO)
+        outgoing = snapshot.model_copy(
+            update={
+                "effect_states": effects,
+                "character_states": (
+                    *snapshot.character_states,
+                    *(spare.model_copy(update={"entity_id": identity}) for identity in spare_ids),
+                ),
+                "scene_state": snapshot.scene_state.model_copy(
+                    update={
+                        "grid": snapshot.scene_state.grid.model_copy(update={"width": count + 10}),
+                    }
+                ),
+                "combat_state": state.model_copy(
+                    update={
+                        "current_turn_index": state.initiative_ids.index(FOE),
+                        "turn_serial": 1,
+                        "last_ended_turn": None,
+                        "effect_lifecycles": clocks,
+                        "conditions_by_effect": links,
+                        "initiative_ids": (*state.initiative_ids, *spare_ids),
+                        "party_ids": state.party_ids.union(spare_ids),
+                        "actor_zone": {
+                            **state.actor_zone,
+                            **{identity: f"{i + 3},0" for i, identity in enumerate(spare_ids)},
+                        },
+                        "movement_ledgers": {
+                            **state.movement_ledgers,
+                            **{identity: state.movement_ledgers[HERO] for identity in spare_ids},
+                        },
+                    }
+                ),
+            }
+        )
+        compares = clock_reads = target_reads = 0
+        result = phase(request, loader, FOE, "turn_end", 1, snapshot=outgoing, flow_owner="sm")
+        evidence = compares, clock_reads, target_reads
+        assert result.evaluation["status"] == "accepted", result.evaluation["error"]
+        assert not any(
+            isinstance(op, EffectLifecycleUpdate)
+            for op in result.evaluation["state_delta"].operations
+        )
+        assert result.candidate_state.effect_states == effects
+        return evidence
+
+    small = measure(4)
+    large = measure(32)
+    record_property("effect_comparisons_lifecycle_reads_target_reads_at_4", small)
+    record_property("effect_comparisons_lifecycle_reads_target_reads_at_32", large)
+    assert all(after <= 8 * before + 8 for before, after in zip(small, large, strict=True)), (
+        small,
+        large,
+    )
+
+
+def test_sm_checks_converted_clock_only_on_its_bound_unconsumed_phase(monkeypatch):
+    loader = _duration_ruleset("source", "turn_end")
+    request = cast_request()
+    snapshot, clock = with_longstrider(request.state_snapshot, loader, source=HERO, seconds=12)
+    request = request.model_copy(
+        update={"state_snapshot": snapshot, "ruleset_binding": loader.binding}
+    )
+    validations = []
+    original = ActualPhaseComputation._validate_converted
+
+    def validate(computation, effect, identity):
+        validations.append(identity)
+        return original(computation, effect, identity)
+
+    monkeypatch.setattr(ActualPhaseComputation, "_validate_converted", validate)
+    start = phase(request, loader, HERO, "turn_start", None, opening=True, flow_owner="sm")
+    started = adopt(snapshot, start)
+    assert not validations
+    assert started.duration_clocks == (clock,)
+
+    end = phase(request, loader, HERO, "turn_end", 1, snapshot=started, flow_owner="sm")
+    ended = adopt(started, end)
+    assert validations == [clock.identity]
+    [remaining] = ended.duration_clocks
+    assert remaining.remaining_rounds == 1
+    assert remaining.last_consumed_turn_serial == 1
+
+    repeat_input = started.model_copy(update={"duration_clocks": (remaining,)})
+    duplicate = phase(request, loader, HERO, "turn_end", 1, snapshot=repeat_input, flow_owner="sm")
+    assert adopt(repeat_input, duplicate).duration_clocks == (remaining,)
+    assert validations == [clock.identity]
+
+    forged = started.model_copy(
+        update={
+            "duration_clocks": (
+                clock.model_copy(update={"anchor_actor_id": FOE, "phase": "turn_start"}),
+            )
+        }
+    )
+    result = phase(request, loader, HERO, "turn_end", 1, snapshot=forged, flow_owner="sm")
+    assert result.evaluation["status"] == "unsupported"
+    assert "bound elapsed duration or boundary" in result.evaluation["error"].reason
+    assert result.evaluation["state_delta"] is result.evaluation["rng_transition"] is None
+    assert result.evaluation["proposed_events"] == ()
+
+
+def test_sm_idle_phase_carries_consumed_one_use_grant_and_rejects_forged_clock():
+    request, _, _ = turn_case()
+    loader = get_default_ruleset()
+    feature = loader.get_feature("improved-brutal-strike")
+    option = feature.attack_rider_options["staggering-blow"]
+    [binding] = option.effects
+    template = next(item for item in feature.passive_effects if item.id == binding.effect_id)
+    active = passive_effect_to_active_effect(template, target_id=FOE, caster_id=HERO)
+    active = active.model_copy(
+        update={
+            "id": f"effect:rider:{feature.slug}:{binding.effect_id}",
+            "origin": f"rider:{feature.slug}:{option.activity_id}:{HERO}",
+            "changes": [
+                change for change in active.changes if change.key != "flags.save.next_disadvantage"
+            ],
+        }
+    )
+    effect = effect_state(
+        bind_effect_lifecycle(
+            active,
+            binding.lifecycle,
+            source_id=HERO,
+            source_kind="feature",
+            source_slug=feature.slug,
+            activity_id=option.activity_id,
+        )
+    )
+    registered = application_clock(effect, 1, 1)
+    consumed = registered.model_copy(
+        update={
+            "state": replace(registered.state, remaining_one_use_modifiers=()),
+        }
+    )
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state.model_copy(
+        update={
+            "current_turn_index": snapshot.combat_state.initiative_ids.index(FOE),
+            "effect_lifecycles": (consumed,),
+            "conditions_by_effect": (ConditionLink(identity=consumed.identity, statuses=[]),),
+        }
+    )
+    snapshot = snapshot.model_copy(update={"effect_states": (effect,), "combat_state": state})
+    request = request.model_copy(
+        update={"state_snapshot": snapshot, "ruleset_binding": loader.binding}
+    )
+
+    result = phase(request, loader, FOE, "turn_end", 1, flow_owner="sm")
+    assert result.evaluation["status"] == "accepted", result.evaluation["error"]
+    assert result.candidate_state.effect_states == (effect,)
+    assert result.candidate_state.combat_state.effect_lifecycles == (consumed,)
+    assert not result.evaluation["rng_transition"].state_changed
+
+    for mutations in (
+        {"remaining_one_use_modifiers": ("next_attack_bonus_other_creature",)},
+        {"remaining_one_use_modifiers": ("next_save_disadvantage", "next_save_disadvantage")},
+        {"expiry_actor_id": FOE},
+    ):
+        forged = consumed.model_copy(update={"state": replace(consumed.state, **mutations)})
+        fixed = snapshot.model_copy(
+            update={
+                "combat_state": state.model_copy(update={"effect_lifecycles": (forged,)}),
+            }
+        )
+        refusal = phase(request, loader, FOE, "turn_end", 1, snapshot=fixed, flow_owner="sm")
+        assert refusal.evaluation["status"] == "unsupported"
+        assert "contradicts its application" in refusal.evaluation["error"].reason
+        assert refusal.evaluation["state_delta"] is refusal.evaluation["rng_transition"] is None
+        assert refusal.evaluation["proposed_events"] == ()
+
+
+def test_sm_target_repeat_save_uses_application_facts_after_source_leaves():
+    request, _, _, loader = effect_case(seed=5, dc=30)
+    snapshot = request.state_snapshot
+    [original_effect] = snapshot.effect_states
+    [original_clock] = snapshot.combat_state.effect_lifecycles
+    app = original_effect.lifecycle
+    absent_source = "character.departed_rogue"
+    assert absent_source not in snapshot.combat_state.initiative_ids
+    assert original_effect.origin.endswith(app.source_id)
+    effect = original_effect.model_copy(
+        update={
+            "origin": original_effect.origin.removesuffix(app.source_id) + absent_source,
+            "lifecycle": app.model_copy(update={"source_id": absent_source}),
+        }
+    )
+    clock = application_clock(
+        effect, original_clock.state.applied_turn_serial, original_clock.state.applied_round
+    )
+    state = snapshot.combat_state.model_copy(
+        update={
+            "effect_lifecycles": (clock,),
+            "conditions_by_effect": (
+                ConditionLink(identity=clock.identity, statuses=["poisoned"]),
+            ),
+        }
+    )
+    detached = snapshot.model_copy(update={"effect_states": (effect,), "combat_state": state})
+    target = request.actor_id
+
+    reference = phase(request, loader, target, "turn_end", state.turn_serial, flow_owner="sm")
+    assert reference.evaluation["status"] == "accepted", reference.evaluation["error"]
+    result = phase(
+        request,
+        loader,
+        target,
+        "turn_end",
+        state.turn_serial,
+        snapshot=detached,
+        flow_owner="sm",
+    )
+    assert result.evaluation["status"] == "accepted", result.evaluation["error"]
+    [save] = [e for e in result.evaluation["proposed_events"] if isinstance(e, SaveRolled)]
+    assert save == next(
+        e for e in reference.evaluation["proposed_events"] if isinstance(e, SaveRolled)
+    )
+    assert result.evaluation["rng_transition"] == reference.evaluation["rng_transition"]
+    [update] = [
+        op
+        for op in result.evaluation["state_delta"].operations
+        if isinstance(op, EffectLifecycleUpdate)
+    ]
+    assert update.expected_lifecycle == clock
+    assert update.lifecycle.state.last_repeat_turn_serial == state.turn_serial
+    assert update.effect == effect

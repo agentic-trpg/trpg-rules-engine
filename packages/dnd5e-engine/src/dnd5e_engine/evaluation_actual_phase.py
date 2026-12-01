@@ -44,7 +44,7 @@ from dnd5e_engine.evaluation_delta import (
     EffectLifecycleUpdate,
     StateDelta,
 )
-from dnd5e_engine.evaluation_duration_clock import convert_elapsed_duration
+from dnd5e_engine.evaluation_duration_clock import CombatDurationClock, convert_elapsed_duration
 from dnd5e_engine.evaluation_effect_turn import EffectTurnComputation, _definition_failure
 from dnd5e_engine.evaluation_effects import EffectState, effect_state, explicit_effect_fields
 from dnd5e_engine.evaluation_field_movement import current_speeds
@@ -190,6 +190,11 @@ class ActualPhaseComputation(EffectTurnComputation):
         """Retain exact effect, clock and owner references in an isolated candidate."""
         super().__init__(snapshot, rng)
         self.loader = loader
+        self._effects_by_identity = {effect_identity(effect): effect for effect in self.effects}
+        self._effects_by_target: dict[str, dict[EffectIdentity, EffectState]] = {}
+        for identity, effect in self._effects_by_identity.items():
+            self._effects_by_target.setdefault(effect.target_id, {})[identity] = effect
+        self._native_by_identity = {r.identity: r for r in self.state.effect_lifecycles}
         self.clocks = {clock.identity: clock for clock in snapshot.duration_clocks}
         self.original_actors = {a.entity_id: a for a in snapshot.character_states}
         self.follow_ups: list[EffectFollowUpCreate] = []
@@ -199,8 +204,8 @@ class ActualPhaseComputation(EffectTurnComputation):
     def _check_references(self) -> None:
         """Verify scheduling and condition references independently of the due rule."""
         state = self.state
-        effects = {effect_identity(effect): effect for effect in self.effects}
-        clocks = {r.identity: r for r in state.effect_lifecycles}
+        effects = self._effects_by_identity
+        clocks = self._native_by_identity
         lineage = {r.identity: r for r in state.conditions_by_effect}
         concentration = [key for chain in state.concentration_chain.values() for key in chain]
         if (
@@ -228,15 +233,22 @@ class ActualPhaseComputation(EffectTurnComputation):
         for key, record in clocks.items():
             effect, clock = effects[key], record.state
             serial, round_number = clock.applied_turn_serial, clock.applied_round
+            application_clock_state = application_clock(effect, serial, round_number).state
+            declared_modifiers = iter(application_clock_state.remaining_one_use_modifiers)
             if (
-                clock
+                # Consumption may only remove the bound grants, preserving their order.
+                not all(
+                    modifier in declared_modifiers for modifier in clock.remaining_one_use_modifiers
+                )
+                or clock
                 != replace(
-                    application_clock(effect, serial, round_number).state,
+                    application_clock_state,
                     last_repeat_turn_serial=clock.last_repeat_turn_serial,
+                    remaining_one_use_modifiers=clock.remaining_one_use_modifiers,
                 )
                 or not 0 <= serial <= state.turn_serial
                 or not 1 <= round_number <= state.round_number
-                or clock.application.source_id not in self.actors
+                or (clock.expiry_actor_id is not None and clock.expiry_actor_id not in self.actors)
                 or (
                     clock.last_repeat_turn_serial is not None
                     and (
@@ -267,7 +279,7 @@ class ActualPhaseComputation(EffectTurnComputation):
                     raise ValueError("condition lacks its exact active effect lineage")
 
     def _check_other_clocks(self, effects: dict[EffectIdentity, EffectState]) -> None:
-        """Verify exact reaction and converted anchors against their bound rules."""
+        """Check reaction references and converted clock owners and serials."""
         state = self.state
         refs = state.reaction_effects_pending_expiry
         shield_ids = {(e.target_id, e.id, e.origin) for e in effects.values() if e.id == _SHIELD_ID}
@@ -294,6 +306,33 @@ class ActualPhaseComputation(EffectTurnComputation):
             raise ValueError(
                 "converted clock lacks its actor or contradicts the actual Turn history"
             )
+
+    def _converted_due(
+        self,
+        effect: EffectState,
+        clock: CombatDurationClock,
+        actor_id: str,
+        phase: TurnClockPhase,
+    ) -> bool:
+        """Find the actual unconsumed boundary, even when a supplied anchor differs."""
+        last = clock.last_consumed_turn_serial
+        if last is not None and last >= self.state.turn_serial:
+            return False
+        return self._converted_boundary(effect, clock) == (actor_id, phase)
+
+    def _converted_boundary(
+        self, effect: EffectState, clock: CombatDurationClock
+    ) -> tuple[str, TurnClockPhase]:
+        """Locate the bound anchor, falling back to a supplied clock that needs validation."""
+        origin_kind, _, provenance = effect.origin.partition(":")
+        slug, _, source = provenance.partition(":")
+        if origin_kind == "cast" and isinstance(self.loader, FrozenRuleset):
+            declaration = self.loader.spell_turn_clock(slug)
+            if declaration is not None:
+                anchor = source if declaration.anchor == "source" else effect.target_id
+                return anchor, declaration.phase
+        # A due supplied clock without a bound declaration still needs adjudication.
+        return clock.anchor_actor_id, clock.phase
 
     def _validate_converted(self, effect: EffectState, key: EffectIdentity) -> None:
         """Match the due clock to the bound elapsed spell application."""
@@ -329,7 +368,11 @@ class ActualPhaseComputation(EffectTurnComputation):
     def speed(self, actor: Combatant, mode: MovementMode = "walk") -> int:
         """Compose current movement contributions against the existing ledger."""
         effects = selected_field_effects(
-            tuple(e for e in self.effects if e.target_id == actor.entity_id and not e.disabled)
+            tuple(
+                e
+                for e in self._effects_by_target.get(actor.entity_id, {}).values()
+                if not e.disabled
+            )
         )
         additive = tuple(
             effect.model_copy(update={"changes": changes})
@@ -378,30 +421,32 @@ class ActualPhaseComputation(EffectTurnComputation):
         if phase == "turn_start":
             eligible = tuple(
                 e
-                for e in self.effects
-                if e.target_id == actor_id
-                and (e.id == BURNING_EFFECT_ID or e.origin.startswith(_BURNING_ORIGIN))
+                for e in self._effects_by_target.get(actor_id, {}).values()
+                if e.id == BURNING_EFFECT_ID or e.origin.startswith(_BURNING_ORIGIN)
             )
             _, burning = burning_turn_input(
                 self.snapshot.model_copy(update={"effect_states": eligible}), self.loader
             )
-        for effect in tuple(self.effects):
-            key = effect_identity(effect)
-            if effect not in self.effects or actor_id in self.state.dead_ids:
+        selected = burning.get(actor_id)
+        burning_key = effect_identity(selected.effect) if selected is not None else None
+        for key, effect in tuple(self._effects_by_identity.items()):
+            if actor_id in self.state.dead_ids:
+                break
+            if self._effects_by_identity.get(key) is not effect:
                 continue
-            selected = burning.get(actor_id)
-            if selected is not None and effect == selected.effect:
+            if key == burning_key:
                 apply_burning_turn_start(burning, self.loader, self, actor_id)
             elif key in self.clocks:
                 clock = self.clocks[key]
-                if clock.anchor_actor_id == actor_id:
-                    self._validate_converted(effect, key)
+                if not self._converted_due(effect, clock, actor_id, phase):
+                    continue
                 following = clock.consume(
                     actor_id=actor_id, phase=phase, turn_serial=self.state.turn_serial
                 )
                 if following is None:
                     self._expire(key, "duration")
-                elif following is not clock:
+                else:
+                    self._validate_converted(effect, key)
                     self.clocks[key] = following
             elif phase == "turn_start" and key in self.state.reaction_effects_pending_expiry.get(
                 actor_id, ()
@@ -430,7 +475,7 @@ class ActualPhaseComputation(EffectTurnComputation):
         self, effect: EffectState, key: EffectIdentity, actor_id: str, phase: TurnClockPhase
     ) -> None:
         """Resolve a due repeat first, then that instance's still-applicable expiry."""
-        record = next(r for r in self.state.effect_lifecycles if r.identity == key)
+        record = self._native_by_identity[key]
         clock = record.state
         serial = self.state.turn_serial
         repeated = phase == "turn_end" and clock.repeats_at(actor_id, serial)
@@ -445,13 +490,12 @@ class ActualPhaseComputation(EffectTurnComputation):
             assert app.save_ability is not None
             assert app.save_dc is not None
             event = self._save(actor_id, app.save_ability, app.save_dc, app.is_magical)
+            updated = record.model_copy(update={"state": clock.repeated(serial)})
+            self._native_by_identity[key] = updated
             self.state = self.state.model_copy(
                 update={
                     "effect_lifecycles": tuple(
-                        r.model_copy(update={"state": clock.repeated(serial)})
-                        if r.identity == key
-                        else r
-                        for r in self.state.effect_lifecycles
+                        updated if r.identity == key else r for r in self.state.effect_lifecycles
                     )
                 }
             )
@@ -464,7 +508,7 @@ class ActualPhaseComputation(EffectTurnComputation):
 
     def _validate_native(self, effect: EffectState, key: EffectIdentity) -> None:
         """Check one due application with the rule-specific bound fact validator."""
-        clock = next(r.state for r in self.state.effect_lifecycles if r.identity == key)
+        clock = self._native_by_identity[key].state
         app = clock.application
         if app.source_slug == "haste":
             expected = canonical_haste_effect(app.source_id, effect.target_id)
@@ -501,7 +545,7 @@ class ActualPhaseComputation(EffectTurnComputation):
     def _validate_concentration(self, source: str) -> None:
         """Check the source's attached legacy records and bound Turn cap."""
         chain = self.state.concentration_chain[source]
-        effects = tuple(e for e in self.effects if effect_identity(e) in chain)
+        effects = tuple(self._effects_by_identity[key] for key in chain)
         spell = self.loader.get_spell("hold-person")
         limit: int | None
         if self.actors[source].concentration_effect_id == HASTE_EFFECT_ID:
@@ -539,11 +583,14 @@ class ActualPhaseComputation(EffectTurnComputation):
             r.identity
             for r in self.state.effect_lifecycles
             if r.state.expires_at_anchor_death(actor_id)
-        } | {key for key, clock in self.clocks.items() if clock.anchor_actor_id == actor_id}
+        } | {
+            key
+            for key, clock in self.clocks.items()
+            if self._converted_boundary(self._effects_by_identity[key], clock)[0] == actor_id
+        }
         anchored.update(self.state.reaction_effects_pending_expiry.get(actor_id, ()))
-        for effect in tuple(self.effects):
-            key = effect_identity(effect)
-            if key in anchored and effect in self.effects:
+        for key in tuple(self._effects_by_identity):
+            if key in anchored and key in self._effects_by_identity:
                 self._expire(key, "source_dead")
         self.state = self.state.model_copy(
             update={
@@ -565,14 +612,20 @@ class ActualPhaseComputation(EffectTurnComputation):
 
     def _expire(self, key: EffectIdentity, reason: EffectExpiryReason) -> None:
         """End one application, update its owners, then apply bound follow-ups."""
-        effect = next(e for e in self.effects if effect_identity(e) == key)
+        effect = self._effects_by_identity[key]
         if effect.lifecycle is not None:
             self._validate_native(effect, key)
         if key in self.state.reaction_effects_pending_expiry.get(effect.target_id, ()):
             self._remove_shield(effect, key)
-        if key in self.clocks:
+        converted = key in self.clocks
+        if converted:
             self._validate_converted(effect, key)
             del self.clocks[key]
+        # Shared expiry may emit a condition change and reproject movement immediately.
+        del self._effects_by_identity[key]
+        del self._effects_by_target[effect.target_id][key]
+        self._native_by_identity.pop(key, None)
+        if converted:
             self.effects.remove(effect)
             self.events.append(
                 EffectExpired(
@@ -617,7 +670,7 @@ class ActualPhaseComputation(EffectTurnComputation):
     def _add_follow_up(self, parent: EffectIdentity, effect: EffectState) -> None:
         """Install and record a captured end effect in the latest candidate."""
         key = effect_identity(effect)
-        if any(effect_identity(e) == key for e in self.effects):
+        if key in self._effects_by_identity:
             raise ValueError("follow-up effect identity is already active")
         target = self.actors[effect.target_id]
         statuses = applicable_effect_statuses(target, effect.statuses)
@@ -625,8 +678,11 @@ class ActualPhaseComputation(EffectTurnComputation):
             target.conditions, effect.id, statuses
         )
         self.effects.append(effect)
+        self._effects_by_identity[key] = effect
+        self._effects_by_target.setdefault(effect.target_id, {})[key] = effect
         self.actors[target.entity_id] = target.model_copy(update={"conditions": conditions})
         clock = application_clock(effect, self.state.turn_serial, self.state.round_number)
+        self._native_by_identity[key] = clock
         link = ConditionLink(identity=key, statuses=statuses)
         self.state = self.state.model_copy(
             update={
@@ -704,7 +760,9 @@ class ActualPhaseComputation(EffectTurnComputation):
     def _save(self, actor_id: str, ability: Ability, dc: int, is_magical: bool) -> SaveRolled:
         """Roll against the candidate's current conditions, equipment and passives."""
         actor = actor_state(self.actors[actor_id], self.original_actors[actor_id])
-        effects = tuple(e for e in self.effects if e.target_id == actor_id and not e.disabled)
+        effects = tuple(
+            e for e in self._effects_by_target.get(actor_id, {}).values() if not e.disabled
+        )
         equipment, allowed = _save_equipment(actor, self.snapshot, self.loader)
         if failure := save_actor_failure(
             actor,

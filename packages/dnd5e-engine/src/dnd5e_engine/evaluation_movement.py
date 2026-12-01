@@ -141,8 +141,9 @@ def evaluate_movement(request: RuleEvaluationRequest, loader: AssetLoader) -> Tu
     """Admit movement and compute its route, costs and candidate consequences.
 
     Validate actor/turn, explicit geometry and supported effect/reaction dependencies
-    before resolution. Walking and bound actors require the supported monster movement
-    profile. Dash and Disengage by an unbound actor do not use other monsters' reach.
+    before resolution. Walking admits valid authored cover independently of route
+    collision. Walking and bound actors require the supported monster movement profile.
+    Dash and Disengage by an unbound actor do not use other monsters' reach.
     Execute in isolated working state and project positions, expenditure, events and RNG
     transition into an uncommitted result. Invalid or unsupported input returns a refusal.
     """
@@ -206,6 +207,7 @@ def evaluate_movement(request: RuleEvaluationRequest, loader: AssetLoader) -> Tu
                 dependencies,
                 loader,
                 movement=True,
+                allow_authored_cover=intent.intent_type == "move",
                 attack=bool(state.pending_reactions),
                 reviewed_reactions=bool(state.pending_reactions),
                 reviewed_world_effects=bool(timed),

@@ -31,7 +31,9 @@ from tests.test_stateless_npc_initialization import NPC as BANDIT
 from tests.test_stateless_npc_initialization import real_case
 
 
-def move_case(*, npc=False, destination="2,0", kind="move", blocked=(), terrain=(), walls=()):
+def move_case(
+    *, npc=False, destination="2,0", kind="move", blocked=(), terrain=(), walls=(), cover=None
+):
     request, handle, live = request_and_live()
     scene = GridScene(
         width=12,
@@ -39,6 +41,7 @@ def move_case(*, npc=False, destination="2,0", kind="move", blocked=(), terrain=
         blocked_cells=list(blocked),
         difficult_terrain_cells=list(terrain),
         wall_segments=list(walls),
+        cover_cells=cover or {},
     )
     live.topology = GridTopology(scene)
     live.actor_zone = {HERO: "0,0", FOE: "10,3"}
@@ -108,6 +111,49 @@ def test_position_cost_budget_event_rng_parity_and_isolation(
     stale = request.state_snapshot.model_copy(update={"world_version": 8})
     with pytest.raises(AssertionError):
         apply_delta(stale, result)
+
+
+@pytest.mark.parametrize(
+    "cover,terrain,cost",
+    [
+        pytest.param({"8,3": "half"}, (), 5, id="off-route-half-cover"),
+        pytest.param(
+            {"1,0": "total", "5,3": "three_quarters"},
+            ("1,0",),
+            10,
+            id="total-cover-on-difficult-destination",
+        ),
+    ],
+)
+def test_ordinary_walk_coexists_with_authored_cover(cover, terrain, cost):
+    """Cover can coexist with a legal step and its independently authored cost."""
+    request, handle, live = move_case(destination="1,0", terrain=terrain, cover=cover)
+    result = execute(request)
+    assert result.status == "accepted", result.error
+    (movement,) = result.proposed_events
+    assert movement.type == "actor_moved"
+    assert movement.path == ("0,0", "1,0")
+    assert movement.movement_cost_ft == cost
+    assert not result.rng_transition.state_changed
+    after = parity(request, handle, live, result)
+    assert after.combat_state.movement_ledgers[HERO].spent_ft == cost
+    assert after.scene_state.grid.cover_cells == cover
+
+
+@pytest.mark.parametrize("cell", ["12,0", "01,0", "not-a-cell"])
+def test_ordinary_walk_requires_valid_cover_coordinates(cell, monkeypatch):
+    """The typed request retains cover geometry validation before restoring RNG."""
+    request, _, _ = move_case(destination="1,0")
+    raw = request.model_dump(mode="json")
+    raw["state_snapshot"]["scene_state"]["grid"]["cover_cells"] = {cell: "half"}
+    request = RuleEvaluationRequest.model_validate_json(to_json(raw))
+    monkeypatch.setattr(RNGState, "restore", lambda _: pytest.fail("refusal restored RNG"))
+    result = execute(request)
+    assert result.status == "unsupported"
+    assert result.error.code == "movement.capability"
+    assert result.error.reason == "cover cells must be canonical cells within the supplied grid"
+    assert result.state_delta is result.rng_transition is None
+    assert not result.proposed_events
 
 
 @pytest.mark.parametrize("kind", ["dash", "disengage"])
@@ -249,8 +295,9 @@ def test_stationary_action_change_keeps_required_template_guards(bandit_turns, o
         ("2,0", ("1,0", "1,1", "1,2", "1,3"), "movement.unreachable"),
     ],
 )
-def test_invalid_routes_refuse_before_rng(monkeypatch, destination, blocked, code):
-    request, _, _ = move_case(destination=destination, blocked=blocked)
+@pytest.mark.parametrize("cover", [None, {"8,3": "half"}], ids=["clear", "with-cover"])
+def test_invalid_routes_refuse_before_rng(monkeypatch, destination, blocked, code, cover):
+    request, _, _ = move_case(destination=destination, blocked=blocked, cover=cover)
     before = deepcopy(request)
     monkeypatch.setattr(RNGState, "restore", lambda _: pytest.fail("RNG restored after refusal"))
     result = execute(request)
@@ -390,11 +437,12 @@ def test_dash_then_long_move_preserves_paid_budget_and_turn(monkeypatch):
     assert after.combat_state.current_turn_index == 0
 
 
-def test_wall_blocked_adjacent_step_refuses_before_rng(monkeypatch):
+@pytest.mark.parametrize("cover", [None, {"1,0": "total"}], ids=["clear", "with-cover"])
+def test_wall_blocked_adjacent_step_refuses_before_rng(monkeypatch, cover):
     from dnd5e_engine.specs import WallSegment
 
     request, _, _ = move_case(
-        destination="1,0", walls=(WallSegment(x1=1.0, y1=0.0, x2=1.0, y2=1.0),)
+        destination="1,0", walls=(WallSegment(x1=1.0, y1=0.0, x2=1.0, y2=1.0),), cover=cover
     )
     monkeypatch.setattr(RNGState, "restore", lambda _: pytest.fail("wall refusal restored RNG"))
     result = execute(request)

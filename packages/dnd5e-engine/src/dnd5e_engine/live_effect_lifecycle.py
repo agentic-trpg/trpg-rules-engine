@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal, cast, get_args
 
 from dnd5e_engine.activities.build_context import build_activity_context
 from dnd5e_engine.activities.save_primitive import SaveRoll, roll_save
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.effect_lifecycle import (
     EffectIdentity,
     OngoingEffectLifecycle,
@@ -31,7 +32,7 @@ if TYPE_CHECKING:
 def register_effect(live: _LiveCombat, effect: ActiveEffect) -> None:
     """Register explicit metadata only after actual attachment, without RNG."""
     app = effect.lifecycle
-    identity = (effect.target_id, effect.id, effect.origin)
+    identity = effect_identity(effect)
     if app is None or effect.disabled or effect.target_id in live.dead_ids:
         return
     if (
@@ -64,18 +65,28 @@ def replace_stacking_effects(live: _LiveCombat, effect: ActiveEffect) -> None:
                     target_id=effect.target_id,
                     effect_id=previous.id,
                     origin=previous.origin,
+                    effect_instance_id=previous.effect_instance_id,
                     reason="remove_ieffect",
                 ),
             )
 
 
-def forget_effect(live: _LiveCombat, identity: EffectIdentity) -> bool:
-    """Idempotent full-identity cleanup, including concentration target links."""
+def forget_effect(live: _LiveCombat, identity: EffectIdentity, ended: ActiveEffect | None) -> bool:
+    """Forget the exact clock and clear a legacy concentration link when it loses its owner."""
     managed = live.effect_lifecycles.pop(identity, None) is not None
+    target_id, effect_id, origin = identity[:3]
+    link = (target_id, effect_id, origin)
+    if len(identity) == 4 and (ended is None or not ended.flags.get("concentration")):
+        return managed
+    if any(
+        effect.id == effect_id and effect.origin == origin and effect.flags.get("concentration")
+        for effect in live.active_effects.get(target_id, ())
+    ):
+        return managed
     for source_id, chain in list(live.concentration_chain.items()):
-        if identity not in chain:
+        if link not in chain:
             continue
-        remaining = list(concentration_chain_after_expiry(chain, identity))
+        remaining = list(concentration_chain_after_expiry(chain, link))
         if remaining:
             live.concentration_chain[source_id] = remaining
         else:
@@ -117,7 +128,7 @@ def observe_modifier_consumption(live: _LiveCombat, event: CombatEvent) -> None:
     """Record consumed one-use modifiers in the matching effect lifecycle."""
     if not isinstance(event, EffectModifiersConsumed):
         return
-    identity = (event.target_id, event.effect_id, event.origin)
+    identity = event.identity
     state = live.effect_lifecycles.get(identity)
     if state is not None:
         consumed = set()
@@ -136,14 +147,24 @@ def observe_modifier_consumption(live: _LiveCombat, event: CombatEvent) -> None:
 
 
 def expire_effect(live: _LiveCombat, identity: EffectIdentity, reason: EffectExpiryReason) -> None:
-    """Remove an expired working effect and its linked lifecycle state."""
+    """End a registered effect via its exact typed expiry event."""
+    if identity in live.effect_lifecycles:
+        emit_expiry(live, identity, reason)
+
+
+def emit_expiry(live: _LiveCombat, identity: EffectIdentity, reason: EffectExpiryReason) -> None:
+    """Emit a working effect removal with all recorded identity fields."""
     from dnd5e_engine import orchestrator as orch
 
-    if identity not in live.effect_lifecycles:
-        return
-    target_id, effect_id, origin = identity
     orch._emit(
-        live, EffectExpired(target_id=target_id, effect_id=effect_id, origin=origin, reason=reason)
+        live,
+        EffectExpired(
+            target_id=identity[0],
+            effect_id=identity[1],
+            origin=identity[2],
+            effect_instance_id=identity[3] if len(identity) == 4 else None,
+            reason=reason,
+        ),
     )
 
 

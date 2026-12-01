@@ -36,6 +36,7 @@ from dnd5e_engine.attack_riders import (
     matches_rider,
     plan_attack_riders,
 )
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.events import (
     AttackFailed,
     AttackRiderTriggered,
@@ -304,7 +305,7 @@ def observe_rider_event(live: _LiveCombat, event: CombatEvent) -> None:
         return
     effects = live.active_effects.get(event.target_id, [])
     for index, effect in enumerate(effects):
-        if effect.id == event.effect_id and effect.origin == event.origin:
+        if effect_identity(effect) == event.identity:
             effects[index] = effect.model_copy(
                 update={
                     "changes": [change for change in effect.changes if change.key not in event.keys]
@@ -333,6 +334,7 @@ def expire_rider_effects(
                         target_id=target_id,
                         effect_id=effect.id,
                         origin=effect.origin,
+                        effect_instance_id=effect.effect_instance_id,
                         reason="duration",
                     ),
                 )
@@ -382,7 +384,11 @@ def _roll_modifier(live: _LiveCombat, attacker_id: str, target_id: str) -> Attac
             orch._emit(
                 live,
                 EffectModifiersConsumed(
-                    target_id=target_id, effect_id=effect.id, origin=effect.origin, keys=tuple(keys)
+                    target_id=target_id,
+                    effect_id=effect.id,
+                    origin=effect.origin,
+                    effect_instance_id=effect.effect_instance_id,
+                    keys=tuple(keys),
                 ),
             )
     return AttackRollModifier(
@@ -497,6 +503,7 @@ def _resolve(
                         target_id=target.entity_id,
                         effect_id=existing.id,
                         origin=existing.origin,
+                        effect_instance_id=existing.effect_instance_id,
                         reason="remove_ieffect",
                     ),
                 )

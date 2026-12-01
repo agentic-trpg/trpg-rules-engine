@@ -12,6 +12,7 @@ from dnd5e_engine import evaluation_concentration as concentration
 from dnd5e_engine import orchestrator as orch
 from dnd5e_engine.activities.context import DamageInstanceContext
 from dnd5e_engine.activities.effects import bind_effect_lifecycle, passive_effect_to_active_effect
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.evaluation_concentration import (
     ConcentrationDamageCheckRequest,
     ConcentrationDamagePayload,
@@ -25,7 +26,7 @@ from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_evaluation_snapshot
 from dnd5e_engine.evaluation_state import ConditionRecord
-from dnd5e_engine.events import DamageApplied, EffectApplied
+from dnd5e_engine.events import DamageApplied, EffectApplied, EffectExpired
 from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.specs import GridScene
 from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
@@ -109,6 +110,42 @@ def concentration_case(*, seed=0, amount=24, instances=1, npc=False, hp=40, temp
         rng_context=request.rng_context,
     )
     return candidate, handle, live, loader
+
+
+def test_expiry_preserves_an_independent_effect_with_the_same_legacy_reference():
+    request, _, _, _ = concentration_case()
+    snapshot = request.state_snapshot
+    original = snapshot.effect_states[0]
+    duplicate = original.model_copy(update={"effect_instance_id": "independent-instance"})
+    key = effect_identity(duplicate)
+    state = snapshot.combat_state
+    link = state.conditions_by_effect[0].model_copy(update={"identity": key})
+    computation = concentration.ConcentrationComputation(
+        snapshot.model_copy(
+            update={
+                "effect_states": (original, duplicate),
+                "combat_state": state.model_copy(
+                    update={"conditions_by_effect": (*state.conditions_by_effect, link)}
+                ),
+            }
+        ),
+        request.rng_context.state.restore(),
+    )
+
+    computation.expire_linked_effect(key, "save_succeeded")
+
+    after = computation.candidate_state()
+    target = next(
+        actor for actor in after.character_states if actor.entity_id == original.target_id
+    )
+    assert any(condition.condition == "paralyzed" for condition in target.conditions)
+    assert after.effect_states == (original,)
+    assert after.combat_state.concentration_chain == state.concentration_chain
+    assert after.combat_state.conditions_by_effect == state.conditions_by_effect
+    assert [event.type for event in computation.events] == ["effect_expired"]
+    expired = computation.events[0]
+    assert isinstance(expired, EffectExpired)
+    assert expired.identity == key
 
 
 @pytest.mark.parametrize("seed,outcome", [(0, "retained"), (1, "broken")])

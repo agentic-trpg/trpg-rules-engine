@@ -26,6 +26,7 @@ from dnd5e_engine.effect_lifecycle import (
     OngoingEffectLifecycle,
     concentration_chain_after_expiry,
     conditions_after_effect_expiry,
+    effect_identity,
 )
 from dnd5e_engine.evaluation_actor import actor_state
 from dnd5e_engine.evaluation_base import EvaluationModel
@@ -495,9 +496,8 @@ class ConcentrationComputation(CombatComputation):
             for record in self.state.effect_lifecycles
             if record.state.expires_at_anchor_death(actor_id)
         }
-        for target, effect, origin in ((e.target_id, e.id, e.origin) for e in tuple(self.effects)):
-            identity = (target, effect, origin)
-            if identity in anchored:
+        for effect in tuple(self.effects):
+            if (identity := effect_identity(effect)) in anchored:
                 self.expire_linked_effect(identity, "source_dead")
 
     def damage_completed(self, damage: DamageInstanceContext) -> None:
@@ -527,31 +527,41 @@ class ConcentrationComputation(CombatComputation):
             self.expire_linked_effect(identity, reason)
 
     def expire_linked_effect(self, identity: EffectIdentity, reason: EffectExpiryReason) -> None:
-        """Expire a linked effect within the current candidate computation."""
-        target, effect_id, origin = identity
-        effect = next(e for e in self.effects if (e.target_id, e.id, e.origin) == identity)
+        """End the exact linked instance and retain any other status providers."""
+        effect = next(e for e in self.effects if effect_identity(e) == identity)
+        target = effect.target_id
         source_id = effect.lifecycle.source_id if effect.lifecycle else effect.target_id
         link = next(r for r in self.state.conditions_by_effect if r.identity == identity)
         self.events.append(
-            EffectExpired(target_id=target, effect_id=effect_id, origin=origin, reason=reason)
+            EffectExpired(
+                target_id=target,
+                effect_id=effect.id,
+                origin=effect.origin,
+                effect_instance_id=effect.effect_instance_id,
+                reason=reason,
+            )
         )
-        self.effects = [e for e in self.effects if (e.target_id, e.id, e.origin) != identity]
+        self.effects.remove(effect)
+        shared = {
+            status
+            for other in self.state.conditions_by_effect
+            if other.identity != identity and other.identity[:2] == identity[:2]
+            for status in other.statuses
+        }
         actor = self.actors[target]
-        actor = actor.model_copy(
-            update={
-                "conditions": conditions_after_effect_expiry(
-                    actor.conditions, effect_id, link.statuses, []
-                )
-            }
+        conditions = conditions_after_effect_expiry(
+            actor.conditions, effect.id, link.statuses, shared
         )
+        actor = actor.model_copy(update={"conditions": conditions})
         ledger = self.state.movement_ledgers[target]
         self.actors[target] = actor.model_copy(
             update={"movement_remaining": ledger.remaining(self.speed(actor, ledger.active_mode))}
         )
         for status in link.statuses:
-            self.events.append(
-                ConditionRemoved(target_id=target, condition=cast(ConditionType, status))
-            )
+            if not any(condition.condition == status for condition in conditions):
+                self.events.append(
+                    ConditionRemoved(target_id=target, condition=cast(ConditionType, status))
+                )
         chains = dict(self.state.concentration_chain)
         rounds = dict(self.state.concentration_rounds_remaining)
         if identity in chains.get(source_id, ()):

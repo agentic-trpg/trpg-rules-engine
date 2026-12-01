@@ -8,7 +8,11 @@ from dnd5e_srd_data.loader import AssetLoader
 
 from dnd5e_engine.action_policy import grant_group
 from dnd5e_engine.activities.effects import applicable_effect_statuses
-from dnd5e_engine.effect_lifecycle import EffectIdentity, conditions_after_effect_application
+from dnd5e_engine.effect_lifecycle import (
+    EffectIdentity,
+    conditions_after_effect_application,
+    effect_identity,
+)
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
 from dnd5e_engine.evaluation_concentration import concentration_delta
@@ -251,7 +255,7 @@ class HasteComputation(HoldCastComputation):
 
     def expire_linked_effect(self, identity: EffectIdentity, reason: EffectExpiryReason) -> None:
         """Return the captured end effect only after removing the parent application."""
-        parent = next(e for e in self.effects if (e.target_id, e.id, e.origin) == identity)
+        parent = next(e for e in self.effects if effect_identity(e) == identity)
         super().expire_linked_effect(identity, reason)
         if parent.disabled or parent.target_id in self.state.dead_ids:
             return

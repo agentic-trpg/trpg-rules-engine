@@ -251,6 +251,7 @@ def observe_check(live: _LiveCombat, event: CheckRolled) -> None:
                     target_id=event.actor_id,
                     effect_id=effect.id,
                     origin=effect.origin,
+                    effect_instance_id=effect.effect_instance_id,
                     reason="expended",
                 ),
             )

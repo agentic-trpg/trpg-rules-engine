@@ -417,10 +417,20 @@ class EffectModifiersConsumed(BaseModel):
     target_id: str
     effect_id: str
     origin: str
+    effect_instance_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
     keys: tuple[
         Literal["flags.attack.next_advantage", "attack.next_bonus", "flags.save.next_disadvantage"],
         ...,
     ]
+
+    @property
+    def identity(self) -> EffectIdentity:
+        """Identify the effect whose one-use clauses were spent."""
+        return effect_reference(
+            self.target_id, self.effect_id, self.origin, self.effect_instance_id
+        )
 
 
 class RollD20Detail(BaseModel):

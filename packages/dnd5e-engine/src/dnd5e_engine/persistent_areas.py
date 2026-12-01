@@ -198,11 +198,7 @@ class PersistentAreaState:
             if isinstance(event, CombatEnded) and area.spec.environment is not None:
                 self.expire(live, area, "combat_end")
                 continue
-            if isinstance(event, EffectExpired) and area.concentration_identity == (
-                event.target_id,
-                event.effect_id,
-                event.origin,
-            ):
+            if isinstance(event, EffectExpired) and area.concentration_identity == event.identity:
                 self.expire(
                     live, area, "duration" if event.reason == "duration" else "concentration_drop"
                 )
@@ -224,7 +220,9 @@ class PersistentAreaState:
             ):
                 self.expire(live, area, "source_removed")
         if isinstance(event, EffectExpired):
-            self.next_turn_start_effects.pop((event.target_id, event.effect_id, event.origin), None)
+            identity = event.identity
+            if len(identity) == 3:
+                self.next_turn_start_effects.pop(identity, None)
         elif isinstance(event, (Death, CombatantLeft)):
             entity_id = event.target_id if isinstance(event, Death) else event.entity_id
             for identity in tuple(self.next_turn_start_effects):

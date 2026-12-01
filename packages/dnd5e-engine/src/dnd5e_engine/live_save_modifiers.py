@@ -38,6 +38,7 @@ def consume_next_save_modifier(live: _LiveCombat, target_id: str) -> bool:
                     target_id=target_id,
                     effect_id=effect.id,
                     origin=effect.origin,
+                    effect_instance_id=effect.effect_instance_id,
                     keys=("flags.save.next_disadvantage",),
                 ),
             )

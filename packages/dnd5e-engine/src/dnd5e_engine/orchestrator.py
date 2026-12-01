@@ -164,6 +164,7 @@ from dnd5e_engine.concentration_rules import (
     roll_damage_concentration,
 )
 from dnd5e_engine.death_saves import roll_death_save
+from dnd5e_engine.effect_identity import effect_identity
 from dnd5e_engine.effect_lifecycle import (
     EffectIdentity,
     OngoingEffectLifecycle,
@@ -2856,7 +2857,7 @@ class _LiveCombat:
     # runtime/seed attachment fold. Suppressed statuses never enter this index.
     # It is the ownership authority for expiry, including same-id effects with
     # distinct origins (ActiveCondition.source_effect_id carries only the id).
-    conditions_by_effect: dict[tuple[str, str, str], list[str]] = field(default_factory=dict)
+    conditions_by_effect: dict[EffectIdentity, list[str]] = field(default_factory=dict)
     # Explicit canonical metadata; full identity owns every registration.
     effect_lifecycles: dict[EffectIdentity, OngoingEffectLifecycle] = field(default_factory=dict)
     lifecycle_damage: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -3527,8 +3528,8 @@ def _drop_concentration(
     if not entries:
         return
     live.persistent_areas.concentration_ended(live, caster_id, duration=reason == "duration")
-    for target_id, effect_id, origin in entries:
-        identity = (target_id, effect_id, origin)
+    for identity in _live_concentration_members(live, entries):
+        target_id, effect_id, _ = identity[:3]
         lifecycle_managed = identity in live.effect_lifecycles
         conditions = list(live.conditions_by_effect.get(identity, []))
         # ``ConcentrationDropped.effect_name`` carries the effect *id*
@@ -3543,15 +3544,7 @@ def _drop_concentration(
             live,
             ConcentrationDropped(target_id=caster_id, effect_name=effect_id),
         )
-        _emit(
-            live,
-            EffectExpired(
-                target_id=target_id,
-                effect_id=effect_id,
-                origin=origin,
-                reason=reason,
-            ),
-        )
+        live_effect_lifecycle.emit_expiry(live, identity, reason)
         for cond in conditions:
             if lifecycle_managed:
                 continue
@@ -3579,6 +3572,24 @@ def _drop_concentration(
         if c.entity_id == caster_id and c.concentration_effect_id is not None:
             live.initiative[idx] = c.model_copy(update={"concentration_effect_id": None})
             break
+
+
+def _live_concentration_members(
+    live: _LiveCombat, links: Sequence[tuple[str, str, str]]
+) -> list[EffectIdentity]:
+    """Resolve attached concentration members while retaining departed legacy links."""
+    members: list[EffectIdentity] = []
+    for link in links:
+        target_id, effect_id, origin = link
+        matches = [
+            effect_identity(effect)
+            for effect in live.active_effects.get(target_id, ())
+            if effect.id == effect_id
+            and effect.origin == origin
+            and effect.flags.get("concentration")
+        ]
+        members.extend(dict.fromkeys(matches or [link]))
+    return members
 
 
 # SRD 5.2 armor categories a creature can wear; a Shield is tracked
@@ -3685,7 +3696,7 @@ def _release_one_grapple_effect(live: _LiveCombat, victim_id: str, effect_id: st
         live.active_effects[victim_id] = remaining
         for effect in effects:
             if effect.id == effect_id:
-                live.conditions_by_effect.pop((victim_id, effect.id, effect.origin), None)
+                live.conditions_by_effect.pop(effect_identity(effect), None)
 
 
 def _release_grapple_victims_of(live: _LiveCombat, grappler_id: str) -> None:
@@ -4409,16 +4420,8 @@ async def _handle_move_mark(live: _LiveCombat, caster: Combatant, intent: Player
     # discipline: state mutations flow through EffectExpired /
     # EffectApplied via _emit (the ws_projection picks these up and
     # forwards through effect_lifecycle to the host effect store).
-    for old_target_id, old_effect_id, old_origin in old_mark_entries:
-        _emit(
-            live,
-            EffectExpired(
-                target_id=old_target_id,
-                effect_id=old_effect_id,
-                origin=old_origin,
-                reason="moved",
-            ),
-        )
+    for identity in _live_concentration_members(live, old_mark_entries):
+        live_effect_lifecycle.emit_expiry(live, identity, "moved")
 
     # Re-target the persistent concentration chain so the rider-damage
     # projection finds the new marked target. Hunters-mark is the only
@@ -4486,6 +4489,15 @@ def _emit(live: _LiveCombat, event: CombatEvent) -> None:
                 event.target_id,
             )
             return
+    if (
+        isinstance(event, EffectExpired)
+        and event.effect_instance_id is not None
+        and not any(
+            effect_identity(effect) == event.identity
+            for effect in live.active_effects.get(event.target_id, ())
+        )
+    ):
+        return
     observe_reaction_lifecycle(live, event)
     observe_rider_event(live, event)
     live_effect_lifecycle.observe_modifier_consumption(live, event)
@@ -4627,21 +4639,11 @@ def _hook_expire_reaction_effects(live: _LiveCombat, actor_id: str | None) -> No
     pending_expiry = live.reaction_effects_pending_expiry.pop(actor_id, None)
     if not pending_expiry:
         return
-    for target_id, effect_id, origin in pending_expiry:
-        still_present = any(
-            eff.id == effect_id and eff.origin == origin
-            for eff in live.active_effects.get(target_id, [])
-        )
-        if still_present:
-            _emit(
-                live,
-                EffectExpired(
-                    effect_id=effect_id,
-                    target_id=target_id,
-                    origin=origin,
-                    reason="duration",
-                ),
-            )
+    for identity in pending_expiry:
+        if any(
+            effect_identity(eff) == identity for eff in live.active_effects.get(identity[0], ())
+        ):
+            live_effect_lifecycle.emit_expiry(live, identity, "duration")
 
 
 def _emit_apply_damage(live: _LiveCombat, event: DamageApplied) -> None:
@@ -4868,14 +4870,14 @@ def _attach_effect_statuses(live: _LiveCombat, applied: ActiveEffect) -> list[st
     """Write accepted statuses to both stores and their actual effect lineage.
 
     Keep one typed entry per (condition, effect id), while the full identity
-    index distinguishes origins. A new effect can share a condition with a
+    index distinguishes instances and origins. A new effect can share a condition with a
     direct or another effect's source; immunity is checked before ownership
     is recorded, even when the condition was already present.
     Return only newly present condition names for incapacitation side effects.
     """
     target_combatant = _find_combatant(live, applied.target_id)
     statuses = applicable_effect_statuses(target_combatant, applied.statuses)
-    identity = (applied.target_id, applied.id, applied.origin)
+    identity = effect_identity(applied)
     lineage = live.conditions_by_effect.setdefault(identity, [])
     for status in statuses:
         if status not in lineage:
@@ -4913,7 +4915,7 @@ def _remove_condition_sources(live: _LiveCombat, target_id: str, condition: str)
             (
                 effect
                 for effect in live.active_effects.get(target_id, [])
-                if (target_id, effect.id, effect.origin) == identity
+                if effect_identity(effect) == identity
             ),
             None,
         )
@@ -4932,10 +4934,9 @@ def _emit_apply_effect_applied(live: _LiveCombat, event: EffectApplied) -> None:
         )
     target_effects = live.active_effects.setdefault(applied.target_id, [])
     if applied.lifecycle is not None:
+        identity = effect_identity(applied)
         target_effects[:] = [
-            effect
-            for effect in target_effects
-            if (effect.id, effect.origin) != (applied.id, applied.origin)
+            effect for effect in target_effects if effect_identity(effect) != identity
         ]
     target_effects.append(applied)
     added = _attach_effect_statuses(live, applied)
@@ -4960,34 +4961,36 @@ def _emit_apply_effect_expired(live: _LiveCombat, event: EffectExpired) -> None:
     """Expire only conditions this exact effect successfully attached.
 
     Raw statuses describe the observable effect, not condition ownership.
-    Preserve direct entries and other effects' actual sources, including
-    distinct origins sharing an effect id.
+    Preserve direct entries and surviving instances sharing the same effect id.
+    Legacy events apply to legacy records and their legacy-only dependents.
     """
     target_effects = live.active_effects.get(event.target_id, [])
+    identity = event.identity
+    index = next(
+        (i for i, eff in enumerate(target_effects) if effect_identity(eff) == identity), None
+    )
+    if index is None and event.effect_instance_id is not None:
+        return
+
     moving_actor = _find_combatant(live, event.target_id)
     if moving_actor is not None:
         live.movement_ledgers.setdefault(
             event.target_id, live_movement.ledger_for(live, moving_actor)
         )
-    identity = (event.target_id, event.effect_id, event.origin)
-    ended = None
-    for i, eff in enumerate(target_effects):
-        if eff.id == event.effect_id and eff.origin == event.origin:
-            ended = target_effects.pop(i)
-            break
-    identity_still_active = any(
-        eff.id == event.effect_id and eff.origin == event.origin for eff in target_effects
-    )
+    ended = target_effects.pop(index) if index is not None else None
+    identity_still_active = any(effect_identity(eff) == identity for eff in target_effects)
     managed = (
-        False if identity_still_active else live_effect_lifecycle.forget_effect(live, identity)
+        False
+        if identity_still_active
+        else live_effect_lifecycle.forget_effect(live, identity, ended)
     )
     statuses = [] if identity_still_active else live.conditions_by_effect.pop(identity, [])
     if statuses:
         combatant = _find_combatant(live, event.target_id)
         shared_id_statuses = {
             status
-            for (target_id, effect_id, _origin), conditions in live.conditions_by_effect.items()
-            if target_id == event.target_id and effect_id == event.effect_id
+            for key, conditions in live.conditions_by_effect.items()
+            if key[0] == event.target_id and key[1] == event.effect_id
             for status in conditions
         }
         if combatant is not None:
@@ -5006,8 +5009,8 @@ def _emit_apply_effect_expired(live: _LiveCombat, event: EffectExpired) -> None:
         )
         remaining_names.update(
             status
-            for (target_id, _effect_id, _origin), conditions in live.conditions_by_effect.items()
-            if target_id == event.target_id
+            for key, conditions in live.conditions_by_effect.items()
+            if key[0] == event.target_id
             for status in conditions
         )
         active_cond_set = live.active_conditions.get(event.target_id, set())
@@ -6287,12 +6290,7 @@ def _end_rage(live: _LiveCombat, entity_id: str, reason: EffectExpiryReason) -> 
     """End ``entity_id``'s Rage, if it has one."""
     rage = _rage_effect(live, entity_id)
     if rage is not None:
-        _emit(
-            live,
-            EffectExpired(
-                effect_id=rage.id, target_id=entity_id, origin=rage.origin, reason=reason
-            ),
-        )
+        live_effect_lifecycle.emit_expiry(live, effect_identity(rage), reason)
 
 
 def _reconcile_rage_state(live: _LiveCombat, entity_id: str) -> None:
@@ -6453,14 +6451,15 @@ def _tick_durations_at_turn_end(live: _LiveCombat, actor_id: str) -> None:
     registry. We snapshot identities first so in-loop emissions don't
     invalidate the iteration.
     """
-    to_expire: list[tuple[str, str, str]] = []
+    to_expire: list[EffectIdentity] = []
     # Walk every (target_id, effect) pair. Tick when the caster (parsed
     # from origin) matches the actor whose turn ended; for orphan
     # origins (no "cast:" prefix), tick at the target's turn-end as the
     # fallback.
     for target_id, target_effects in list(live.active_effects.items()):
         for idx, eff in enumerate(list(target_effects)):
-            if (target_id, eff.id, eff.origin) in live.effect_lifecycles:
+            identity = effect_identity(eff)
+            if identity in live.effect_lifecycles:
                 continue
             if eff.duration.rounds is None:
                 continue
@@ -6494,18 +6493,10 @@ def _tick_durations_at_turn_end(live: _LiveCombat, actor_id: str) -> None:
                 new_eff = eff.model_copy(update={"duration": new_duration})
                 target_effects[idx] = new_eff
                 continue
-            to_expire.append((target_id, eff.id, eff.origin))
+            to_expire.append(identity)
 
-    for target_id, effect_id, origin in to_expire:
-        _emit(
-            live,
-            EffectExpired(
-                effect_id=effect_id,
-                target_id=target_id,
-                origin=origin,
-                reason="duration",
-            ),
-        )
+    for identity in to_expire:
+        live_effect_lifecycle.emit_expiry(live, identity, "duration")
 
 
 def _concentration_max_rounds(spell: Spell | None) -> int | None:
@@ -6544,7 +6535,7 @@ def _current_turn_events(live: _LiveCombat, actor_id: str) -> list[CombatEvent]:
 
 
 def _effect_applied_during_current_turn(
-    live: _LiveCombat, actor_id: str, identity: tuple[str, str, str]
+    live: _LiveCombat, actor_id: str, identity: EffectIdentity
 ) -> bool:
     """Was ``identity`` applied during the turn of ``actor_id`` that is ending?
 
@@ -6557,12 +6548,8 @@ def _effect_applied_during_current_turn(
     one. Effects seeded into ``start_combat`` emit no ``EffectApplied`` and so
     read as "not applied this turn", which is the right answer for them.
     """
-    target_id, effect_id, origin = identity
     return any(
-        isinstance(ev, EffectApplied)
-        and ev.effect.target_id == target_id
-        and ev.effect.id == effect_id
-        and ev.effect.origin == origin
+        isinstance(ev, EffectApplied) and effect_identity(ev.effect) == identity
         for ev in _current_turn_events(live, actor_id)
     )
 
@@ -6602,21 +6589,19 @@ def _expire_timed_effects_at_turn_end(live: _LiveCombat, actor_id: str) -> None:
     per-turn repeat save own their lifetime, and the Foundry packs ship
     display-only counters on them (Hunter's Mark's ``seconds=600``).
     """
-    to_expire: list[tuple[str, str, str]] = []
+    to_expire: list[EffectIdentity] = []
     for target_id, target_effects in list(live.active_effects.items()):
         for idx, eff in enumerate(list(target_effects)):
-            if (
-                eff.flags.get("concentration")
-                or (target_id, eff.id, eff.origin) in live.effect_lifecycles
-            ):
+            identity = effect_identity(eff)
+            if eff.flags.get("concentration") or identity in live.effect_lifecycles:
                 continue
             duration = eff.duration
             expired = False
 
             # (1) turns — the TARGET's own turn end.
             if duration.turns is not None and target_id == actor_id:
-                if live.timed_activities.waiting_for_next_turn(
-                    (target_id, eff.id, eff.origin), live.turn_serial
+                if len(identity) == 3 and live.timed_activities.waiting_for_next_turn(
+                    identity, live.turn_serial
                 ):
                     continue
                 turns_left = duration.turns - 1
@@ -6646,30 +6631,20 @@ def _expire_timed_effects_at_turn_end(live: _LiveCombat, actor_id: str) -> None:
             if (
                 not expired
                 and eff.flags.get("until_end_of_next_turn_of") == actor_id
-                and not _effect_applied_during_current_turn(
-                    live, actor_id, (target_id, eff.id, eff.origin)
-                )
+                and not _effect_applied_during_current_turn(live, actor_id, identity)
             ):
                 expired = True
 
             if expired:
-                to_expire.append((target_id, eff.id, eff.origin))
+                to_expire.append(identity)
             elif duration is not eff.duration:
                 # Immutable replacement — previously emitted EffectApplied
                 # events hold the same ActiveEffect instance (see the round
                 # tick's note), so never mutate the duration in place.
                 target_effects[idx] = eff.model_copy(update={"duration": duration})
 
-    for target_id, effect_id, origin in to_expire:
-        _emit(
-            live,
-            EffectExpired(
-                effect_id=effect_id,
-                target_id=target_id,
-                origin=origin,
-                reason="duration",
-            ),
-        )
+    for identity in to_expire:
+        live_effect_lifecycle.emit_expiry(live, identity, "duration")
 
 
 def _run_end_of_turn_saves(live: _LiveCombat, actor_id: str) -> None:
@@ -8094,15 +8069,7 @@ def _expend_granted_die(
     effect = _inspiration_effect(live, holder.entity_id)
     if not actx.granted_die_rolls or effect is None:
         return
-    _emit(
-        live,
-        EffectExpired(
-            effect_id=effect.id,
-            target_id=holder.entity_id,
-            origin=effect.origin,
-            reason="expended",
-        ),
-    )
+    live_effect_lifecycle.emit_expiry(live, effect_identity(effect), "expended")
 
 
 def _begin_turn(live: _LiveCombat, *, new_round: bool) -> None:
@@ -8332,7 +8299,7 @@ def _purge_entity_state(live: _LiveCombat, entity_id: str) -> None:
         state.pop(entity_id, None)
     live.hidden_entities.discard(entity_id)
     live.rage_bonus_extensions.discard(entity_id)
-    by_identity: tuple[dict[tuple[str, str, str], Any], ...] = (
+    by_identity: tuple[dict[EffectIdentity, Any], ...] = (
         live.conditions_by_effect,
         live.effect_lifecycles,
     )
@@ -8616,15 +8583,7 @@ def _end_superseded_enchantments(
         and id(effect) not in applied_now
     ]
     for effect in superseded:
-        _emit(
-            live,
-            EffectExpired(
-                effect_id=effect.id,
-                target_id=effect.target_id,
-                origin=effect.origin,
-                reason="remove_ieffect",
-            ),
-        )
+        live_effect_lifecycle.emit_expiry(live, effect_identity(effect), "remove_ieffect")
 
 
 def _enchanted_weapon(
@@ -8966,7 +8925,7 @@ def _end_anchor_dependents(live: _LiveCombat, event: EffectExpired) -> None:
     Incapacitated condition, and a recast all end them here. A summon leaves
     with ``spell_ended`` at the spell's maximum duration and with
     ``concentration_drop`` on every other path."""
-    identity = (event.target_id, event.effect_id, event.origin)
+    identity = event.identity
     for construct_id in [cid for cid, c in live.constructs.items() if c.anchor == identity]:
         del live.constructs[construct_id]
     reason: CombatantLeftReason = (
@@ -9454,9 +9413,10 @@ def _revert_transform_on_expiry(live: _LiveCombat, event: EffectExpired) -> None
     Temporary Hit Points vanish if any remain when the spell ends"). Wild
     Shape's Temporary Hit Points stay."""
     transform = live.transforms.get(event.target_id)
-    if transform is None or (transform.effect_id, transform.origin) != (
-        event.effect_id,
-        event.origin,
+    if transform is None or event.identity != (
+        event.target_id,
+        transform.effect_id,
+        transform.origin,
     ):
         return
     del live.transforms[event.target_id]

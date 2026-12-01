@@ -101,6 +101,46 @@ def test_explicit_cure_stops_condition_only_repeat_without_future_rng():
     assert not events(live, SaveRolled)
 
 
+def test_public_turn_end_expires_only_due_instance_with_shared_rule_identity():
+    early = _effect(spec=EffectLifecycleSpec(expiry_boundary="source_next_turn_end")).model_copy(
+        update={"effect_instance_id": "early"}
+    )
+    later = _effect(spec=EffectLifecycleSpec(expiry_boundary="target_next_turn_end")).model_copy(
+        update={"effect_instance_id": "later"}
+    )
+    handle, live = start([pc()], seed=4, active_effects=[later, early])
+    assert len(live.effect_lifecycles) == 2
+    act(handle, HERO, intent_type="pass")
+    assert [event.effect_instance_id for event in events(live, EffectExpired)] == ["early"]
+    assert orch.get_actor_active_effects(handle, TARGET) == (later,)
+    assert "poisoned" in live.active_conditions[TARGET]
+
+    for absent_id in (None, "unknown"):
+        orch._emit(
+            live,
+            EffectExpired(
+                target_id=TARGET,
+                effect_id=later.id,
+                origin=later.origin,
+                effect_instance_id=absent_id,
+                reason="dispelled",
+            ),
+        )
+        assert orch.get_actor_active_effects(handle, TARGET) == (later,)
+        assert "poisoned" in live.active_conditions[TARGET]
+
+
+def test_all_source_cure_expires_each_exact_condition_only_instance():
+    early = _effect().model_copy(update={"effect_instance_id": "early"})
+    later = _effect().model_copy(update={"effect_instance_id": "later"})
+    _, live = start([pc()], seed=4, active_effects=[early, later])
+    orch._emit(live, ConditionRemoved(target_id=TARGET, condition="poisoned", all_sources=True))
+    assert [event.effect_instance_id for event in events(live, EffectExpired)] == ["early", "later"]
+    assert live.active_effects[TARGET] == []
+    assert not live.effect_lifecycles
+    assert "poisoned" not in live.active_conditions[TARGET]
+
+
 def test_legacy_repeated_concentration_identity_keeps_owner_until_last_instance_expires():
     _, live = start([pc()], seed=4)
     effect = _effect(typed=False).model_copy(update={"flags": {"concentration": True}})
@@ -120,6 +160,22 @@ def test_legacy_repeated_concentration_identity_keeps_owner_until_last_instance_
     assert HERO not in live.concentration_chain
     assert combatant(live).concentration_effect_id is None
     assert "poisoned" not in live.active_conditions[TARGET]
+
+
+def test_public_concentration_drop_keeps_same_identity_unrelated_effect():
+    peer = _effect().model_copy(
+        update={"origin": f"cast:review:{HERO}", "effect_instance_id": "peer"}
+    )
+    member = peer.model_copy(
+        update={"flags": {"concentration": True}, "effect_instance_id": "concentrating"}
+    )
+    handle, live = start([pc()], seed=4, active_effects=[peer, member])
+    act(handle, HERO, intent_type="drop_concentration")
+    assert [event.effect_instance_id for event in events(live, EffectExpired)] == ["concentrating"]
+    assert orch.get_actor_active_effects(handle, TARGET) == (peer,)
+    assert "poisoned" in live.active_conditions[TARGET]
+    assert not live.concentration_chain
+    assert combatant(live).concentration_effect_id is None
 
 
 def test_multiple_repeats_do_not_restore_one_use_state_consumed_by_first_save():
@@ -142,6 +198,32 @@ def test_multiple_repeats_do_not_restore_one_use_state_consumed_by_first_save():
     assert len(events(live, EffectModifiersConsumed)) == 2
     assert len(live.effect_lifecycles) == 2
     assert all(not state.remaining_one_use_modifiers for state in live.effect_lifecycles.values())
+
+
+def test_one_use_save_consumes_exact_grant_and_keeps_same_identity_peer():
+    peer = _effect(spec=EffectLifecycleSpec(maximum_rounds=2)).model_copy(
+        update={"effect_instance_id": "peer"}
+    )
+    grant = _effect(spec=EffectLifecycleSpec(one_use_modifiers=("next_save_disadvantage",)))
+    grant = grant.model_copy(
+        update={
+            "effect_instance_id": "grant",
+            "changes": [
+                ActiveEffectChange(key="flags.save.next_disadvantage", mode="override", value=True)
+            ],
+        }
+    )
+    handle, live = start([pc()], seed=4, active_effects=[peer, grant])
+    target = combatant(live, TARGET)
+
+    assert lifecycle.roll_live_save(live, target, "con", 10).mode == "disadvantage"
+    [event] = events(live, EffectModifiersConsumed)
+    assert event.effect_instance_id == "grant"
+    assert not live.effect_lifecycles[event.identity].remaining_one_use_modifiers
+    remaining_peer, remaining_grant = orch.get_actor_active_effects(handle, TARGET)
+    assert remaining_peer == peer
+    assert not remaining_grant.changes
+    assert lifecycle.roll_live_save(live, target, "con", 10).mode == "normal"
 
 
 def test_expiring_concentration_targets_preserves_other_then_clears_last_caster_token():

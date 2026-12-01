@@ -557,7 +557,7 @@ def targeted_spell_opportunities(
 def observe_reaction_lifecycle(live: _LiveCombat, event: CombatEvent) -> None:
     """Update pending reaction lifecycle state from emitted mechanical evidence."""
     if isinstance(event, EffectExpired):
-        identity = (event.target_id, event.effect_id, event.origin)
+        identity = event.identity
         live.active_reaction_responses[:] = [
             response
             for response in live.active_reaction_responses

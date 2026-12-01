@@ -72,7 +72,7 @@ class TimedActivityState:
     def observe(self, event: CombatEvent) -> None:
         """Observe mechanical events relevant to the enclosing lifecycle state."""
         if isinstance(event, EffectExpired):
-            identity = (event.target_id, event.effect_id, event.origin)
+            identity = event.identity
             self.pending[:] = [
                 p
                 for p in self.pending

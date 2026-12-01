@@ -81,9 +81,9 @@ def concentration_rounds_after_turn_end(remaining: int) -> int | None:
     return remaining - 1 if remaining > 1 else None
 
 
-def concentration_chain_after_expiry(
-    chain: Sequence[EffectIdentity], identity: EffectIdentity
-) -> tuple[EffectIdentity, ...]:
+def concentration_chain_after_expiry[Identity: EffectIdentity](
+    chain: Sequence[Identity], identity: EffectIdentity
+) -> tuple[Identity, ...]:
     """Original full-identity lineage filter; only the final removal ends the source."""
     return tuple(entry for entry in chain if entry != identity)
 

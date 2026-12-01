@@ -2,7 +2,7 @@
 
 import copy
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Literal, NotRequired, TypedDict, get_args
 
@@ -47,7 +47,7 @@ from dnd5e_engine.evaluation_stages import EventStageFacts
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd5e_engine.events import EffectExpired, IntentSubmitted
 from dnd5e_engine.outcome_rules import MechanicalOutcome, mechanical_outcome
-from dnd5e_engine.rules.conditions import active_condition_names, conditions_block_actions
+from dnd5e_engine.rules.conditions import active_condition_names, bound_action_blocking_conditions
 
 _EVALUATION_VERSIONS = get_args(EvaluationVersion)
 
@@ -197,6 +197,16 @@ def evaluate_turn_phase(
         refusal = None
     if refusal is not None:
         return TurnPhaseEvaluation(refusal, None, boundary=boundary)
+    start_names: tuple[str, ...] = ()
+    start_blockers = None
+    if flow_owner == "sm" and phase == "turn_start":
+        entrant = next(actor for actor in snapshot.character_states if actor.entity_id == actor_id)
+        start_names = tuple(active_condition_names(entrant.conditions))
+        try:
+            start_blockers = bound_action_blocking_conditions(start_names, loader)
+        except ValueError as exc:
+            refusal = _refuse("unsupported", "turn.condition_binding", str(exc))
+            return TurnPhaseEvaluation(refusal, None, boundary=boundary)
     result = _evaluate_turn_phases(
         snapshot,
         actor_id,
@@ -208,11 +218,24 @@ def evaluate_turn_phase(
         opening=opening and flow_owner == "legacy",
         flow_owner=flow_owner,
     )
-    return (
-        result
-        if isinstance(result, TurnPhaseEvaluation)
-        else TurnPhaseEvaluation(result, None, boundary=boundary)
+    if not isinstance(result, TurnPhaseEvaluation):
+        return TurnPhaseEvaluation(result, None, boundary=boundary)
+    if start_blockers is None or result.candidate_state is None:
+        return result
+    actor = next(
+        actor for actor in result.candidate_state.character_states if actor.entity_id == actor_id
     )
+    names = tuple(active_condition_names(actor.conditions))
+    try:
+        blockers = (
+            start_blockers
+            if names == start_names
+            else bound_action_blocking_conditions(names, loader)
+        )
+    except ValueError as exc:
+        refusal = _refuse("unsupported", "turn.condition_binding", str(exc))
+        return TurnPhaseEvaluation(refusal, None, boundary=boundary)
+    return replace(result, action_blocking_conditions=blockers)
 
 
 def _refuse(status: Literal["rejected", "unsupported"], code: str, reason: str) -> TurnEvaluation:
@@ -470,14 +493,6 @@ def _evaluate_turn_phases(
                 restored.append(effect)
             restored.extend(positions[-1])
             candidate = candidate.model_copy(update={"effect_states": tuple(restored)})
-        action_blocking_conditions = None
-        if flow_owner == "sm" and phase == "start_only":
-            actor = computation.actors[actor_id]
-            action_blocking_conditions = tuple(
-                name
-                for name in dict.fromkeys(active_condition_names(actor.conditions))
-                if conditions_block_actions([name])
-            )
         return TurnPhaseEvaluation(
             TurnEvaluation(
                 status="accepted",
@@ -506,7 +521,6 @@ def _evaluate_turn_phases(
             progress=(
                 computation.turn_boundary_progress(candidate) if boundary is not None else None
             ),
-            action_blocking_conditions=action_blocking_conditions,
         )
 
     haste_effect = has_haste_effects(snapshot)
@@ -514,7 +528,12 @@ def _evaluate_turn_phases(
     if haste_effect:
         if schema_version != "engine-evaluation/30":
             return _refuse("unsupported", "turn.haste", "Haste turns require evaluation/30")
-        if failure := haste_support_failure(snapshot, loader, actual_boundary=boundary is not None):
+        if failure := haste_support_failure(
+            snapshot,
+            loader,
+            actual_boundary=boundary is not None,
+            reviewed_bound_turn_conditions=flow_owner == "sm",
+        ):
             return _refuse("unsupported", "turn.haste", failure)
         rng = rng_context.state.restore()
         haste = HasteComputation(snapshot, rng)
@@ -548,7 +567,11 @@ def _evaluate_turn_phases(
 
     if shield_effect:
         failure = shield_support_failure(
-            snapshot, loader, turn=True, current_turn_start=phase == "start_only"
+            snapshot,
+            loader,
+            turn=True,
+            current_turn_start=phase == "start_only",
+            reviewed_bound_turn_conditions=flow_owner == "sm",
         ) or template_support_failure(snapshot, loader)
         if failure:
             return _refuse("unsupported", "turn.shield", failure)
@@ -601,6 +624,7 @@ def _evaluate_turn_phases(
             reviewed_sap=not bool(state.pending_reactions),
             reviewed_fear_presence=True,
             reviewed_turn_incapacity=True,
+            reviewed_bound_turn_conditions=flow_owner == "sm",
             allow_stowed_healing_potions=not (state.pending_reactions or state.sap_marks),
             reviewed_class_lifecycle=not (state.pending_reactions or state.sap_marks),
             reviewed_region_conditions=reviewed_regions,

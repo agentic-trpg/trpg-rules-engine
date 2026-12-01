@@ -21,6 +21,7 @@ from dnd5e_engine.types.effects import ActiveEffectChange
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from dnd5e_srd_data.loader import AssetLoader
     from dnd5e_srd_data.schema.condition import Condition as ConditionDefinition
 
     from dnd5e_engine.types.conditions import ActiveCondition, ConditionScope
@@ -185,6 +186,49 @@ def condition_matches_compiled(definition: ConditionDefinition) -> bool:
 def standalone_condition_matches_compiled(definition: ConditionDefinition) -> bool:
     """Check that a condition with no implications matches the compiled mechanics."""
     return not definition.implies and condition_matches_compiled(definition)
+
+
+def bound_condition_definitions(
+    names: Sequence[str], loader: AssetLoader, *, optional_statuses: Sequence[str] = ()
+) -> dict[str, ConditionDefinition]:
+    """Read the fixed condition definitions and their complete implication closure.
+
+    The effect status vocabulary also allows non-condition tags. Such tags are
+    optional unless they name a canonical condition or a bound implication.
+    """
+    required = set(names)
+    required.update(name for name in optional_statuses if name in Condition)
+    pending = list(dict.fromkeys((*names, *optional_statuses)))
+    seen = set(pending)
+    definitions = {}
+    for name in pending:
+        definition = loader.get_condition(name)
+        if definition is None:
+            continue
+        if definition.slug != name:
+            raise ValueError(f"condition {name} has a mismatched identity")
+        definitions[name] = definition
+        required.update(definition.implies)
+        for implied in definition.implies:
+            if implied not in seen:
+                pending.append(implied)
+                seen.add(implied)
+    if missing := required - definitions.keys():
+        raise ValueError(f"condition {min(missing)} is unavailable")
+    return definitions
+
+
+def bound_action_blocking_conditions(names: Sequence[str], loader: AssetLoader) -> tuple[str, ...]:
+    """Report active names whose bound condition clauses prevent taking actions."""
+    blockers = []
+    for name in dict.fromkeys(names):
+        definitions = bound_condition_definitions((name.lower(),), loader)
+        changes = project_condition_effects(
+            effect for definition in definitions.values() for effect in definition.effects
+        )
+        if projected_boolean_flag(changes, "condition.cannot_take_actions"):
+            blockers.append(name)
+    return tuple(blockers)
 
 
 def _expanded_condition_names(
@@ -679,16 +723,24 @@ def exhaustion_level_of(conditions: Sequence[_ConditionFacts]) -> int:
     )
 
 
-def d20_test_penalty(conditions: list[ActiveCondition]) -> int:
+def d20_test_penalty(
+    conditions: Sequence[_ConditionFacts],
+    *,
+    exhaustion_changes: Sequence[ActiveEffectChange] | None = None,
+) -> int:
     """The signed flat modifier SRD 5.2 Exhaustion applies to EVERY D20 Test
     (attack rolls, saving throws — death saves included — and ability checks).
 
     The canonical per-level multiplier is applied to the highest runtime
-    Exhaustion level; absent clauses or no Exhaustion contribute zero.
+    Exhaustion level. A caller with bound clauses can supply their projection;
+    absent clauses or no Exhaustion contribute zero.
     """
-    multiplier = projected_scalar_value(
-        _project_condition_changes([Condition.EXHAUSTION.value]), "d20_test.penalty_per_level"
+    changes = (
+        _project_condition_changes([Condition.EXHAUSTION.value])
+        if exhaustion_changes is None
+        else exhaustion_changes
     )
+    multiplier = projected_scalar_value(changes, "d20_test.penalty_per_level")
     return -(multiplier or 0) * exhaustion_level_of(conditions)
 
 

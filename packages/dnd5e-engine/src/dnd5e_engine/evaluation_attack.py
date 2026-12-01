@@ -88,6 +88,7 @@ from dnd5e_engine.movement import project_speeds
 from dnd5e_engine.rules.conditions import (
     active_condition_names,
     conditions_auto_crit_within_5ft,
+    d20_test_penalty,
     exhaustion_level_of,
 )
 from dnd5e_engine.sap_rules import apply_sap, consume_sap
@@ -511,6 +512,7 @@ def _attack_context(
         attacker_sapped=actor.entity_id in state.sap_marks,
         pack_tactics_ally_adjacent=pack_tactics,
         attacker_in_sunlight=in_sunlight,
+        d20_test_penalty={actor.entity_id: d20_test_penalty(actor.conditions)},
         use_versatile_damage=intent.two_handed
         and attack_rules.versatile_grip_applies(plan.weapon, plan.distance_ft),
         is_proficient_attack=attack_rules.is_proficient_with_weapon(actor, plan.weapon),
@@ -767,6 +769,7 @@ def execute_empty_attack(
         attacker_sapped=actor.entity_id in snapshot.combat_state.sap_marks,
         pack_tactics_ally_adjacent=pack_tactics,
         attacker_in_sunlight=in_sunlight,
+        d20_test_penalty={actor.entity_id: d20_test_penalty(actor.conditions)},
         is_proficient_attack=attack_rules.is_proficient_with_weapon(actor, plan.weapon),
         stat_block_magnitudes=attack_rules.stat_block_magnitudes(actor)
         if intent.stat_block_action_id

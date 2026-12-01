@@ -702,3 +702,34 @@ def test_omission_guard_rejects_unrepresented_actor_combat_and_effect_changes():
     )
     with pytest.raises(EvaluationInvariantError, match="snapshot dependency"):
         attack_delta(before, after)
+
+
+def test_ordinary_attack_reads_durable_canonical_exhaustion_without_extra_draw():
+    request, _, _ = request_and_live(ac=1, seed=0)
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_weapon(WEAPON)],
+        conditions=[BundledAssetLoader().get_condition("exhaustion")],
+    )
+    request = request.model_copy(update={"ruleset_binding": ruleset_binding(loader)})
+    control = execute(request, loader)
+    assert control.status == "accepted", control.error
+    actor = next(a for a in request.state_snapshot.character_states if a.entity_id == HERO)
+    actor.conditions.append(
+        ConditionRecord(
+            condition="exhaustion",
+            source_entity_id="npc:123456abcdef",
+            scope="session",
+            duration_rounds=None,
+            save_dc=None,
+            applied_round=0,
+            exhaustion_level=2,
+            source_effect_id=None,
+        )
+    )
+    tired = execute(request, loader)
+    assert tired.status == "accepted", tired.error
+    [plain_roll] = [event for event in control.proposed_events if isinstance(event, AttackRolled)]
+    [tired_roll] = [event for event in tired.proposed_events if isinstance(event, AttackRolled)]
+    assert plain_roll.natural == tired_roll.natural
+    assert tired_roll.roll_total == plain_roll.roll_total - 4
+    assert tired.rng_transition.next_state == control.rng_transition.next_state

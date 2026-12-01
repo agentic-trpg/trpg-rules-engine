@@ -131,6 +131,8 @@ def snapshot_support_failure(
     reviewed_linked_hold_conditions: bool = False,
     reviewed_turn_incapacity: bool = False,
     reviewed_fear_presence: bool = False,
+    reviewed_exhaustion: bool = False,
+    durable_conditions_loader: AssetLoader | None = None,
 ) -> str | None:
     """Return a reason when snapshot mechanics exceed the supported operation profile.
 
@@ -154,6 +156,8 @@ def snapshot_support_failure(
             reviewed_region_conditions=reviewed_region_conditions,
             reviewed_fear_presence=reviewed_fear_presence,
             reviewed_turn_incapacity=reviewed_turn_incapacity,
+            reviewed_exhaustion=reviewed_exhaustion,
+            durable_conditions_loader=durable_conditions_loader,
         )
     if failure:
         return failure
@@ -228,13 +232,21 @@ def snapshot_support_failure(
             return "trained weapon mastery execution is not migrated"
         if (
             (
-                actor.conditions
+                any(
+                    not (reviewed_exhaustion and condition.condition == "exhaustion")
+                    for condition in actor.conditions
+                )
                 and not turn_lifecycle
                 and not reviewed_effects
                 and not reviewed_conditions
                 and not reviewed_region_conditions
                 and not (reviewed_dying and actor.entity_id not in state.dead_ids)
-                and not (reviewed_closure and reviewed_terminal_unconscious(actor, state.dead_ids))
+                and not (
+                    reviewed_closure
+                    and reviewed_terminal_unconscious(
+                        actor, state.dead_ids, reviewed_exhaustion=reviewed_exhaustion
+                    )
+                )
             )
             or (actor.concentration_effect_id and not reviewed_effects)
             or (

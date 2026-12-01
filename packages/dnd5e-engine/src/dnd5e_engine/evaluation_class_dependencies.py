@@ -315,6 +315,7 @@ def operation_dependencies(
     reviewed_life_cleric: bool = False,
     reviewed_closure: bool = False,
     reviewed_dying: bool = False,
+    reviewed_bound_turn_conditions: bool = False,
 ) -> str | None:
     """Pass/reset, walking, initialization and closure do not activate these grants.
 
@@ -334,9 +335,13 @@ def operation_dependencies(
     Ordinary attacks also retain a permanent implied Incapacitated condition
     on a neighboring enemy so ranged-close-combat eligibility can be checked.
     """
+    from dnd5e_engine.evaluation_death import durable_exhaustion_failure
     from dnd5e_engine.evaluation_preflight import snapshot_support_failure
 
     canonical = get_default_ruleset()
+    reviewed_exhaustion = reviewed_bound_turn_conditions or (
+        not turn_lifecycle and (movement or attack or reviewed_closure)
+    )
     potion_owners = (
         reviewed_healing_potion_owners(snapshot, loader, canonical)
         if allow_stowed_healing_potions
@@ -345,6 +350,14 @@ def operation_dependencies(
 
     def dependencies(actor: CharacterStateV2) -> str | None:
         """Check the complete rules dependency set for the enclosing operation."""
+        if reviewed_exhaustion:
+            exhaustion = [c for c in actor.conditions if c.condition == "exhaustion"]
+            if exhaustion and (
+                failure := durable_exhaustion_failure(
+                    exhaustion, loader.get_condition("exhaustion"), is_alive=actor.is_alive
+                )
+            ):
+                return failure
         if actor.trait_mechanics:
             if not (attack or turn_lifecycle):
                 return "unreviewed operation trait"
@@ -406,6 +419,7 @@ def operation_dependencies(
                 )
                 and not (reviewed_fear_presence and c.condition == "frightened")
                 and not (reviewed_turn_incapacity and c.condition == "incapacitated")
+                and not (reviewed_exhaustion and c.condition == "exhaustion")
                 for a in snapshot.character_states
                 for c in a.conditions
             ):
@@ -441,6 +455,7 @@ def operation_dependencies(
                 reviewed_region_conditions=reviewed_region_conditions,
                 reviewed_fear_presence=reviewed_fear_presence,
                 reviewed_turn_incapacity=reviewed_turn_incapacity,
+                reviewed_exhaustion=reviewed_exhaustion,
             ):
                 return failure
         actors = {a.entity_id: a for a in snapshot.character_states}
@@ -470,4 +485,6 @@ def operation_dependencies(
         reviewed_dying=reviewed_dying,
         reviewed_fear_presence=reviewed_fear_presence,
         reviewed_turn_incapacity=reviewed_turn_incapacity,
+        reviewed_exhaustion=reviewed_exhaustion,
+        durable_conditions_loader=loader if reviewed_bound_turn_conditions else None,
     )

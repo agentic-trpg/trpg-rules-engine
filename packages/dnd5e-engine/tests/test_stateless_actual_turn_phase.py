@@ -3,14 +3,19 @@
 from copy import deepcopy
 
 import pytest
+from dnd5e_srd_data import MemoryAssetLoader
 
 from dnd5e_engine import evaluation_turn
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import RuleEvaluationResult
 from dnd5e_engine.evaluation_delta import CombatDurationClockUpdate
 from dnd5e_engine.evaluation_rng import RNGState
-from dnd5e_engine.evaluation_ruleset import RulesetBindingError, get_default_ruleset
-from dnd5e_engine.evaluation_state import DeathSaveRecord
+from dnd5e_engine.evaluation_ruleset import (
+    RulesetBindingError,
+    get_default_ruleset,
+    ruleset_binding,
+)
+from dnd5e_engine.evaluation_state import ConditionRecord, DeathSaveRecord
 from dnd5e_engine.evaluation_turn import evaluate_combat_outcome, evaluate_turn_phase
 from dnd5e_engine.events import (
     DamageApplied,
@@ -23,7 +28,7 @@ from dnd5e_engine.events import (
     TurnEnded,
     TurnStarted,
 )
-from tests.evaluation_support import FOE, HERO, synthetic_loader
+from tests.evaluation_support import FOE, HERO, WEAPON, synthetic_loader
 from tests.test_stateless_attack import apply_delta
 from tests.test_stateless_elapsed_duration_clock import (
     _duration_ruleset,
@@ -148,6 +153,15 @@ def test_wrong_or_unentered_boundary_does_not_propose_changes(
 @pytest.mark.parametrize("stable", [False, True])
 def test_zero_hp_start_rolls_only_an_eligible_death_save_before_burning(stable, flow_owner):
     request, loader = burning_case(dying=True, hp=0, seed=0)
+    if flow_owner == "sm":
+        canonical = get_default_ruleset()
+        loader = MemoryAssetLoader(
+            items=[loader.get_item(WEAPON), loader.get_item("alchemists-fire")],
+            conditions=[
+                canonical.get_condition(name) for name in ("unconscious", "incapacitated", "prone")
+            ],
+        )
+        request = request.model_copy(update={"ruleset_binding": ruleset_binding(loader)})
     snapshot = request.state_snapshot
     snapshot = snapshot.model_copy(
         update={
@@ -360,3 +374,150 @@ def test_sm_owns_flow_even_when_first_actual_turn_skips_a_cursor_or_follows_time
     assert successor.boundary.world_version == after_time.world_version
     assert (successor.boundary.round_number, successor.boundary.turn_serial) == (2, 2)
     assert successor.actor_can_act is successor.mechanical_outcome is None
+
+
+@pytest.mark.parametrize(
+    ("definition_mode", "blocking"),
+    [
+        ("canonical", ("incapacitated",)),
+        ("modified", ()),
+        ("absent", None),
+    ],
+)
+def test_sm_blockers_read_the_bound_condition_and_legacy_still_uses_compiled_rules(
+    monkeypatch, definition_mode, blocking
+):
+    request, _, _ = turn_case()
+    original = get_default_ruleset().get_condition("incapacitated")
+    loaded = [] if definition_mode == "absent" else [original]
+    if definition_mode == "modified":
+        loaded = [original.model_copy(update={"effects": []})]
+    loader = MemoryAssetLoader(items=[synthetic_loader().get_item(WEAPON)], conditions=loaded)
+    condition = ConditionRecord(
+        condition="incapacitated",
+        source_entity_id="implied:event",
+        scope="combat",
+        duration_rounds=None,
+        save_dc=None,
+        applied_round=1,
+        exhaustion_level=1,
+        source_effect_id=None,
+    )
+    snapshot = request.state_snapshot
+    snapshot = snapshot.model_copy(
+        update={
+            "character_states": tuple(
+                actor.model_copy(update={"conditions": [condition]})
+                if actor.entity_id == HERO
+                else actor
+                for actor in snapshot.character_states
+            )
+        }
+    )
+    request = request.model_copy(update={"ruleset_binding": ruleset_binding(loader)})
+    legacy = phase(request, loader, HERO, "turn_start", None, opening=True, snapshot=snapshot)
+    assert legacy.evaluation["status"] == "accepted"
+    assert legacy.actor_can_act is False
+    if blocking is None:
+        monkeypatch.setattr(
+            RNGState, "restore", lambda _: pytest.fail("missing bound condition restored RNG")
+        )
+    result = phase(
+        request, loader, HERO, "turn_start", None, opening=True, flow_owner="sm", snapshot=snapshot
+    )
+    assert result.action_blocking_conditions == blocking
+    if blocking is None:
+        assert result.evaluation["status"] == "unsupported"
+        assert result.evaluation["error"].code == "turn.condition_binding"
+        assert result.evaluation["state_delta"] is result.evaluation["rng_transition"] is None
+        assert result.evaluation["proposed_events"] == ()
+    else:
+        adopt(snapshot, result)
+        assert result.actor_can_act is result.mechanical_outcome is None
+
+
+@pytest.mark.parametrize(
+    ("name", "level", "speed_loss"),
+    [
+        ("exhaustion", 1, 5),
+        ("exhaustion", 5, 25),
+        ("poisoned", 1, 0),
+    ],
+)
+def test_sm_phases_carry_durable_bound_conditions_without_lifecycle_changes(
+    name, level, speed_loss
+):
+    request, _, _ = turn_case()
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_item(WEAPON)],
+        conditions=[get_default_ruleset().get_condition(name)],
+    )
+    request = request.model_copy(update={"ruleset_binding": ruleset_binding(loader)})
+    snapshot = request.state_snapshot
+    actor = next(a for a in snapshot.character_states if a.entity_id == HERO)
+    record = ConditionRecord(
+        condition=name,
+        source_entity_id="npc:123456abcdef",
+        scope="session",
+        duration_rounds=None,
+        save_dc=None,
+        applied_round=0,
+        exhaustion_level=level,
+        source_effect_id=None,
+    )
+    actor.conditions.append(record)
+    start = phase(request, loader, HERO, "turn_start", None, opening=True, flow_owner="sm")
+    started = adopt(snapshot, start)
+    adopted = next(a for a in started.character_states if a.entity_id == HERO)
+    assert adopted.conditions == [record]
+    assert adopted.movement_remaining == max(0, actor.base_speed - speed_loss)
+    assert start.action_blocking_conditions == ()
+    assert not start.evaluation["rng_transition"].state_changed
+
+    end = phase(request, loader, HERO, "turn_end", 1, snapshot=started, flow_owner="sm")
+    ended = adopt(started, end)
+    assert next(a for a in ended.character_states if a.entity_id == HERO).conditions == [record]
+    assert not end.evaluation["rng_transition"].state_changed
+
+
+@pytest.mark.parametrize(
+    ("name", "updates", "error"),
+    [
+        ("poisoned", {"duration_rounds": 2}, "condition expiry, provenance or save hooks"),
+        ("poisoned", {"save_dc": 12}, "condition expiry, provenance or save hooks"),
+        (
+            "poisoned",
+            {"source_entity_id": "implied:effect"},
+            "condition expiry, provenance or save hooks",
+        ),
+        ("exhaustion", {"exhaustion_level": 6}, "Exhaustion level contradicts"),
+    ],
+)
+def test_sm_phase_refuses_unresolved_condition_lifecycle_or_life_facts(
+    monkeypatch, name, updates, error
+):
+    request, _, _ = turn_case()
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_item(WEAPON)],
+        conditions=[get_default_ruleset().get_condition(name)],
+    )
+    request = request.model_copy(update={"ruleset_binding": ruleset_binding(loader)})
+    actor = next(a for a in request.state_snapshot.character_states if a.entity_id == HERO)
+    record = ConditionRecord(
+        condition=name,
+        source_entity_id="npc:123456abcdef",
+        scope="session",
+        duration_rounds=None,
+        save_dc=None,
+        applied_round=0,
+        exhaustion_level=1,
+        source_effect_id=None,
+    )
+    actor.conditions.append(record.model_copy(update=updates))
+    monkeypatch.setattr(
+        RNGState, "restore", lambda _: pytest.fail("unsupported condition restored RNG")
+    )
+    result = phase(request, loader, HERO, "turn_start", None, opening=True, flow_owner="sm")
+    assert result.evaluation["status"] == "unsupported"
+    assert error in result.evaluation["error"].reason
+    assert result.evaluation["rng_transition"] is None

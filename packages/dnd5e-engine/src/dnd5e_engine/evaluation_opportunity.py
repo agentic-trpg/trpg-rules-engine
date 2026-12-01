@@ -25,6 +25,7 @@ from dnd5e_engine.evaluation_reaction_state import (
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd5e_engine.events import IntentSubmitted
 from dnd5e_engine.reactions import leaves_melee_reach
+from dnd5e_engine.rules.conditions import d20_test_penalty
 from dnd5e_engine.spatial import GridTopology
 from dnd5e_engine.specs import GridScene
 from dnd5e_engine.spell_delivery import activity_source_identity
@@ -264,6 +265,7 @@ def resolve_opportunity(
         source_passive_effects=[],
         spell_book={},
         save_modifiers={},
+        d20_test_penalty={owner_id: d20_test_penalty(owner.conditions)},
         passive_damage_modifiers=attack_rules.damage_modifiers(computation.actors.values()),
         target_distance_ft={mover_id: distance} if distance is not None else {},
         target_cover={

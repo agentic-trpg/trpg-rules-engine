@@ -8,17 +8,23 @@ from collections.abc import Sequence
 from typing import Annotated, Self
 
 from dnd5e_srd_data.loader import AssetLoader
+from dnd5e_srd_data.schema.condition import Condition, ConditionEffectKind
 from pydantic import Field, model_validator
 
 from dnd5e_engine.activities.d20 import AdvantageSources, resolve_mode, roll_d20_test
 from dnd5e_engine.evaluation_base import EvaluationModel
 from dnd5e_engine.evaluation_contracts import EvaluationVersion
+from dnd5e_engine.evaluation_death import durable_exhaustion_failure
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_rng import RNGContext, RNGTransition
 from dnd5e_engine.evaluation_ruleset import RulesetBinding, verify_ruleset
 from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot, NPCStatBlockBinding
 from dnd5e_engine.events import AdvantageMode, AdvantageSource
-from dnd5e_engine.rules.conditions import active_condition_names
+from dnd5e_engine.rules.conditions import (
+    active_condition_names,
+    bound_condition_definitions,
+    d20_test_penalty,
+)
 from dnd5e_engine.rules.dice import ability_modifier
 from dnd5e_engine.rules.effects import (
     effective_effects,
@@ -69,11 +75,16 @@ class CombatInitiativeRequest(EvaluationModel):
 
 
 class InitiativeRoll(EvaluationModel):
-    """Record one participant's modifier authority, raw dice and adopted result."""
+    """Record one participant's modifier authority, raw dice and adopted result.
+
+    The base modifier comes from Dexterity or a bound monster stat block.
+    The separate signed penalty is contributed by the bound Exhaustion condition.
+    """
 
     actor_id: Identity
     modifier: int
     modifier_source: Identity
+    exhaustion_penalty: Annotated[int, Field(le=0)] = 0
     total: int
     faces: Annotated[tuple[D20Face, ...], Field(min_length=1, max_length=2)]
     kept_index: Annotated[int, Field(ge=0, le=1)]
@@ -88,7 +99,10 @@ class InitiativeRoll(EvaluationModel):
         if self.mode != mode or len(self.faces) != (1 if mode == "normal" else 2):
             raise ValueError("initiative dice do not match the recorded mode")
         kept = min(self.faces) if mode == "disadvantage" else max(self.faces)
-        if self.kept_index != self.faces.index(kept) or self.total != kept + self.modifier:
+        if (
+            self.kept_index != self.faces.index(kept)
+            or self.total != kept + self.modifier + self.exhaustion_penalty
+        ):
             raise ValueError("initiative kept die or total differs from its evidence")
         return self
 
@@ -163,7 +177,7 @@ class CombatInitiativeResult(EvaluationModel):
         request = CombatInitiativeRequest.model_validate(request)
         self._verify_input(request)
         verify_ruleset(request.ruleset_binding, loader)
-        for roll, (actor_id, modifier, source, sources) in zip(
+        for roll, (actor_id, modifier, source, sources, exhaustion_penalty) in zip(
             self.rolls, _initiative_facts(request, loader), strict=True
         ):
             if (
@@ -172,7 +186,15 @@ class CombatInitiativeResult(EvaluationModel):
                 roll.modifier_source,
                 roll.advantage_sources,
                 roll.disadvantage_sources,
-            ) != (actor_id, modifier, source, sources.advantage, sources.disadvantage):
+                roll.exhaustion_penalty,
+            ) != (
+                actor_id,
+                modifier,
+                source,
+                sources.advantage,
+                sources.disadvantage,
+                exhaustion_penalty,
+            ):
                 raise ValueError("initiative modifier or sources differ from the fixed request")
 
     def _verify_input(self, request: CombatInitiativeRequest) -> None:
@@ -226,38 +248,27 @@ def _modifier(
 
 def _sources(
     actor: CharacterStateV2, effects: Sequence[EffectState], loader: AssetLoader
-) -> AdvantageSources:
-    """Collect Initiative flags from bound condition clauses and active effect changes."""
-    actor_conditions = {name.lower(): None for name in active_condition_names(actor.conditions)}
-    condition_names = list(actor_conditions)
-    condition_set = set(condition_names)
+) -> tuple[AdvantageSources, int]:
+    """Collect bound Initiative flags and Exhaustion's level-scaled numeric penalty."""
+    actor_conditions = tuple(name.lower() for name in active_condition_names(actor.conditions))
     immunities = {name.lower() for name in actor.condition_immunities}
-    for effect in effects:
-        for name in sorted(effect.statuses):
-            slug = name.lower()
-            if slug not in condition_set and slug not in immunities:
-                condition_names.append(slug)
-                condition_set.add(slug)
+    statuses = tuple(
+        name.lower()
+        for effect in effects
+        for name in sorted(effect.statuses)
+        if name.lower() not in immunities
+    )
+    try:
+        definitions = bound_condition_definitions(
+            actor_conditions, loader, optional_statuses=statuses
+        )
+    except ValueError as exc:
+        raise ValueError(f"initiative {exc}") from exc
 
-    changes = []
-    required_conditions = set(actor_conditions)
-    unavailable = set()
-    for name in condition_names:
-        definition = loader.get_condition(name)
-        if definition is None:
-            # Active effects may carry non-condition status tags.
-            unavailable.add(name)
-            continue
-        if definition.slug != name:
-            raise ValueError(f"initiative condition {name} has a mismatched identity")
-        changes.extend(project_condition_effects(definition.effects))
-        for implied in definition.implies:
-            required_conditions.add(implied)
-            if implied not in condition_set:
-                condition_names.append(implied)
-                condition_set.add(implied)
-    if missing := unavailable & required_conditions:
-        raise ValueError(f"initiative condition {min(missing)} is unavailable")
+    changes = project_condition_effects(
+        effect for definition in definitions.values() for effect in definition.effects
+    )
+    exhaustion_penalty = _exhaustion_penalty(actor, effects, definitions)
 
     def flags(key: str) -> tuple[AdvantageSource, ...]:
         """Report each applicable category in stable order for the shared d20 primitive."""
@@ -268,15 +279,47 @@ def _sources(
             sources.append("effect")
         return tuple(sources)
 
-    return AdvantageSources(
-        advantage=flags("flags.advantage.initiative"),
-        disadvantage=flags("flags.disadvantage.initiative"),
+    return (
+        AdvantageSources(
+            advantage=flags("flags.advantage.initiative"),
+            disadvantage=flags("flags.disadvantage.initiative"),
+        ),
+        exhaustion_penalty,
+    )
+
+
+def _exhaustion_penalty(
+    actor: CharacterStateV2, effects: Sequence[EffectState], definitions: dict[str, Condition]
+) -> int:
+    """Contribute the bound Exhaustion penalty only when its fixed level is known."""
+    penalty_kind = ConditionEffectKind.D20_TEST_PENALTY_PER_LEVEL
+    if any(
+        change.key == "d20_test.penalty_per_level"
+        for effect in effects
+        for change in effect.changes
+    ) or any(
+        clause.kind == penalty_kind
+        for name, definition in definitions.items()
+        if name != "exhaustion"
+        for clause in definition.effects
+    ):
+        raise ValueError("initiative has an unsupported numeric D20 penalty source")
+    exhaustion = definitions.get("exhaustion")
+    if exhaustion is None:
+        return 0
+    records = [c for c in actor.conditions if c.condition.lower() == "exhaustion"]
+    if not records:
+        raise ValueError("initiative Exhaustion requires a fixed positive level")
+    if failure := durable_exhaustion_failure(records, exhaustion, is_alive=actor.is_alive):
+        raise ValueError(f"initiative {failure}")
+    return d20_test_penalty(
+        actor.conditions, exhaustion_changes=project_condition_effects(exhaustion.effects)
     )
 
 
 def _initiative_facts(
     request: CombatInitiativeRequest, loader: AssetLoader
-) -> list[tuple[str, int, str, AdvantageSources]]:
+) -> list[tuple[str, int, str, AdvantageSources, int]]:
     """Prepare each participant's complete supported mechanical inputs in draw order."""
     snapshot = request.state_snapshot
     templates = {binding.actor_id: binding for binding in request.npc_stat_blocks}
@@ -289,9 +332,8 @@ def _initiative_facts(
         modifier, source = _modifier(
             actor, templates.get(actor.entity_id), request.ruleset_binding.data_revision, loader
         )
-        facts.append(
-            (actor.entity_id, modifier, source, _sources(actor, effects[actor.entity_id], loader))
-        )
+        sources, exhaustion_penalty = _sources(actor, effects[actor.entity_id], loader)
+        facts.append((actor.entity_id, modifier, source, sources, exhaustion_penalty))
     return facts
 
 
@@ -309,13 +351,14 @@ def evaluate_combat_initiative(
     facts = _initiative_facts(request, loader)
     rng = request.rng_context.state.restore()
     rolls = []
-    for actor_id, modifier, source, sources in facts:
-        roll = roll_d20_test(rng, modifier, sources)
+    for actor_id, modifier, source, sources, exhaustion_penalty in facts:
+        roll = roll_d20_test(rng, modifier + exhaustion_penalty, sources)
         rolls.append(
             InitiativeRoll(
                 actor_id=actor_id,
                 modifier=modifier,
                 modifier_source=source,
+                exhaustion_penalty=exhaustion_penalty,
                 total=roll.total,
                 faces=roll.faces,
                 kept_index=roll.kept_index,

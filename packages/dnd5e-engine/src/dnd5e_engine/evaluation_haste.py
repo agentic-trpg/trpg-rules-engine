@@ -193,6 +193,7 @@ def haste_support_failure(
     *,
     attack: bool = False,
     actual_boundary: bool = False,
+    reviewed_bound_turn_conditions: bool = False,
 ) -> str | None:
     """Check the exact Haste graph and supported remaining dependencies before evaluation."""
     reviewed = get_default_ruleset()
@@ -218,7 +219,13 @@ def haste_support_failure(
             return failure
     plain = _without_haste(snapshot, retain_life_conditions=retain_life_conditions)
     return operation_dependencies(
-        plain, loader, turn_lifecycle=True, movement=not attack, equipped=True, attack=attack
+        plain,
+        loader,
+        turn_lifecycle=True,
+        movement=not attack,
+        equipped=True,
+        attack=attack,
+        reviewed_bound_turn_conditions=reviewed_bound_turn_conditions,
     ) or template_support_failure(plain, loader)
 
 

@@ -257,3 +257,74 @@ def test_bound_effect_conditions_require_their_implied_mechanics_before_rng(
         evaluate_combat_initiative(
             request.model_copy(update={"ruleset_binding": incomplete.binding}), loader=incomplete
         )
+
+
+def test_bound_exhaustion_adjusts_total_before_ties_with_a_separate_modifier(base_request):
+    loader = get_default_ruleset()
+    request = roll_with_sheet(base_request, 0, [("a", 10), ("b", 1)])
+    plain = evaluate_combat_initiative(request, loader=loader)
+    condition = ConditionRecord(
+        condition="exhaustion",
+        source_entity_id="implied:event",
+        scope="session",
+        duration_rounds=None,
+        save_dc=None,
+        applied_round=0,
+        exhaustion_level=2,
+        source_effect_id=None,
+    )
+    snapshot = request.state_snapshot
+    first, second = snapshot.character_states
+    tired = first.model_copy(update={"conditions": [condition]})
+    snapshot = snapshot.model_copy(update={"character_states": (tired, second)})
+    request = request.model_copy(update={"state_snapshot": snapshot})
+
+    penalized = evaluate_combat_initiative(request, loader=loader)
+    result = penalized.rolls[0]
+    assert result.faces == plain.rolls[0].faces == (13,)
+    assert result.modifier == plain.rolls[0].modifier == 0
+    assert result.modifier_source == "dexterity"
+    assert result.exhaustion_penalty == -4
+    assert result.total == plain.rolls[0].total - 4 == penalized.rolls[1].total == 9
+    assert not plain.tie_groups
+    assert penalized.tie_groups[0].actor_ids == ("a", "b")
+    assert penalized.rng_transition != plain.rng_transition
+    penalized.verify_request(request, loader=loader)
+    with pytest.raises(ValueError, match="initiative modifier or sources"):
+        plain.verify_request(request, loader=loader)
+
+
+@pytest.mark.parametrize(
+    ("statuses", "changes", "error"),
+    [
+        ({"exhaustion"}, [], "Exhaustion requires a fixed positive level"),
+        (
+            set(),
+            [ActiveEffectChange(key="d20_test.penalty_per_level", mode="override", value=2)],
+            "unsupported numeric D20 penalty source",
+        ),
+    ],
+)
+def test_unresolved_numeric_sources_refuse_before_initiative_draw(
+    base_request, monkeypatch, statuses, changes, error
+):
+    loader = get_default_ruleset()
+    snapshot = base_request.state_snapshot
+    effect = effect_state(
+        ActiveEffect(
+            id="effect:unresolved-numeric-source",
+            name="Unresolved numeric source",
+            origin="source:fixture",
+            target_id=HERO,
+            statuses=statuses,
+            changes=changes,
+        )
+    )
+    request = base_request.model_copy(
+        update={"state_snapshot": snapshot.model_copy(update={"effect_states": (effect,)})}
+    )
+    monkeypatch.setattr(
+        RNGState, "restore", lambda _: pytest.fail("unresolved source restored RNG")
+    )
+    with pytest.raises(ValueError, match=error):
+        evaluate_combat_initiative(request, loader=loader)

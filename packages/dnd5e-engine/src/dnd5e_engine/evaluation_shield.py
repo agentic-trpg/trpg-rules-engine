@@ -174,6 +174,7 @@ def shield_support_failure(
     turn: bool = False,
     movement: bool = False,
     current_turn_start: bool = False,
+    reviewed_bound_turn_conditions: bool = False,
 ) -> str | None:
     """Return a reason for unsupported Shield dependencies."""
     spell = loader.get_spell("shield")
@@ -228,6 +229,7 @@ def shield_support_failure(
         turn_lifecycle=turn,
         movement=turn or movement,
         reviewed_reactions=bool(pending),
+        reviewed_bound_turn_conditions=reviewed_bound_turn_conditions,
     )
 
 

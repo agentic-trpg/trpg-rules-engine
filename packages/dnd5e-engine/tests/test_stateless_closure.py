@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 from pydantic_core import to_json
 
+from dnd5e_engine import evaluation_closure, outcome_rules
 from dnd5e_engine import evaluation_delta as delta
 from dnd5e_engine import orchestrator as orch
 from dnd5e_engine.evaluation_contracts import (
@@ -850,3 +851,67 @@ def test_resources_and_zero_xp_are_informational_balances():
     committed, xp = consume(request.state_snapshot, result)
     assert committed.combat_state.expended_resources == {HERO: {"1": 2}}
     assert xp == 10
+
+
+@pytest.mark.parametrize(
+    ("reason", "defeat"), [("victory", False), ("defeat_tpk", True), ("forced", False)]
+)
+def test_host_resolved_closure_projects_consequences_without_reclassifying(
+    monkeypatch, reason, defeat
+):
+    request, _, _ = terminal_request(defeat=defeat)
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    if reason == "forced":
+        proof = ConfiguredCloseFact(
+            condition_id="host:objective-met",
+            combat_id=state.combat_id,
+            world_version=snapshot.world_version,
+            satisfied=True,
+        )
+        request = request.model_copy(update={"configured_close": proof})
+    before = deepcopy(request)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("host-resolved closure attempted to classify or evaluate another TurnEnd")
+
+    monkeypatch.setattr(evaluation_closure, "derive_ended_reason", forbidden)
+    monkeypatch.setattr(outcome_rules, "derive_ended_reason", forbidden)
+    monkeypatch.setattr(evaluation_closure, "evaluate_closing_turn", forbidden)
+    result = evaluation_closure.evaluate_closure(
+        request, synthetic_loader(), resolved_reason=reason
+    )
+    assert result["status"] == "accepted", result["error"]
+    (close,) = result["state_delta"].operations
+    assert type(close) is delta.CombatClose
+    assert close.reason == reason
+    assert close.condition_id == ("host:objective-met" if reason == "forced" else None)
+    assert close.xp_increments == ({HERO: 50} if reason == "victory" else {})
+    assert result["proposed_events"] == (
+        CombatEnded(reason=reason, condition_id=close.condition_id),
+    )
+    assert result["rng_transition"].next_state == request.rng_context.state
+    assert request == before
+
+
+def test_host_forced_closure_requires_proof_of_this_fixed_snapshot():
+    request, _, _ = terminal_request()
+    loader = synthetic_loader()
+    refused = evaluation_closure.evaluate_closure(request, loader, resolved_reason="forced")
+    assert refused["status"] == "rejected"
+    assert refused["state_delta"] is refused["rng_transition"] is None
+    assert refused["proposed_events"] == ()
+
+    snapshot = request.state_snapshot
+    wrong = ConfiguredCloseFact(
+        condition_id="host:objective-met",
+        combat_id=snapshot.combat_state.combat_id,
+        world_version=snapshot.world_version + 1,
+        satisfied=True,
+    )
+    with pytest.raises(ValidationError, match="configured close must match"):
+        evaluation_closure.evaluate_closure(
+            request.model_copy(update={"configured_close": wrong}),
+            loader,
+            resolved_reason="forced",
+        )

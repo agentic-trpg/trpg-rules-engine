@@ -1,0 +1,366 @@
+"""Roll an independently admitted roster's initiative with a fixed ruleset and RNG."""
+
+from __future__ import annotations
+
+import copy
+from collections import defaultdict
+from collections.abc import Sequence
+from typing import Annotated, Self
+
+from dnd5e_srd_data.loader import AssetLoader
+from pydantic import Field, model_validator
+
+from dnd5e_engine.activities.d20 import AdvantageSources, resolve_mode, roll_d20_test
+from dnd5e_engine.evaluation_base import EvaluationModel
+from dnd5e_engine.evaluation_contracts import EvaluationVersion
+from dnd5e_engine.evaluation_effects import EffectState
+from dnd5e_engine.evaluation_rng import RNGContext, RNGTransition
+from dnd5e_engine.evaluation_ruleset import RulesetBinding, verify_ruleset
+from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot, NPCStatBlockBinding
+from dnd5e_engine.events import AdvantageMode, AdvantageSource
+from dnd5e_engine.rules.conditions import active_condition_names
+from dnd5e_engine.rules.dice import ability_modifier
+from dnd5e_engine.rules.effects import (
+    effective_effects,
+    project_condition_effects,
+    projected_boolean_flag,
+)
+
+Identity = Annotated[str, Field(min_length=1)]
+D20Face = Annotated[int, Field(ge=1, le=20)]
+
+
+class CombatInitiativeRequest(EvaluationModel):
+    """Fix the participating actors, active mechanics and template associations for one roll.
+
+    The snapshot contains exactly the admitted participants and their applicable
+    conditions/effects. The host supplies current Dexterity, and an explicit
+    association for each participant using a monster template. The bound template
+    owns any listed Initiative modifier. An empty association list means no
+    participant uses a template; lookup errors for supplied associations fail closed.
+    """
+
+    schema_version: EvaluationVersion
+    session_id: Identity
+    command_id: Identity
+    state_snapshot: NonCombatSnapshot
+    npc_stat_blocks: tuple[NPCStatBlockBinding, ...]
+    ruleset_binding: RulesetBinding
+    rng_context: RNGContext
+
+    @model_validator(mode="after")
+    def validate_roster(self) -> Self:
+        """Require a participant-only closure without a legacy setup or duplicate bindings."""
+        snapshot = self.state_snapshot
+        if self.session_id != snapshot.session_id:
+            raise ValueError("initiative snapshot does not match its session")
+        actors = {actor.entity_id: actor for actor in snapshot.character_states}
+        if not actors or snapshot.combat_setup is not None:
+            raise ValueError("initiative requires participants without legacy combat setup")
+        bound_ids = {binding.actor_id for binding in self.npc_stat_blocks}
+        if len(bound_ids) != len(self.npc_stat_blocks) or any(
+            key not in actors or actors[key].entity_type not in {"NPC", "Monster"}
+            for key in bound_ids
+        ):
+            raise ValueError(
+                "initiative template bindings require unique participating NPCs/monsters"
+            )
+        return self
+
+
+class InitiativeRoll(EvaluationModel):
+    """Record one participant's modifier authority, raw dice and adopted result."""
+
+    actor_id: Identity
+    modifier: int
+    modifier_source: Identity
+    total: int
+    faces: Annotated[tuple[D20Face, ...], Field(min_length=1, max_length=2)]
+    kept_index: Annotated[int, Field(ge=0, le=1)]
+    mode: AdvantageMode
+    advantage_sources: tuple[AdvantageSource, ...]
+    disadvantage_sources: tuple[AdvantageSource, ...]
+
+    @model_validator(mode="after")
+    def validate_dice(self) -> Self:
+        """Check die count, kept die and total against the recorded sources."""
+        mode = resolve_mode(AdvantageSources(self.advantage_sources, self.disadvantage_sources))
+        if self.mode != mode or len(self.faces) != (1 if mode == "normal" else 2):
+            raise ValueError("initiative dice do not match the recorded mode")
+        kept = min(self.faces) if mode == "disadvantage" else max(self.faces)
+        if self.kept_index != self.faces.index(kept) or self.total != kept + self.modifier:
+            raise ValueError("initiative kept die or total differs from its evidence")
+        return self
+
+
+class InitiativeTieGroup(EvaluationModel):
+    """Record selection indices into the shrinking list of equally scored actors."""
+
+    total: int
+    actor_ids: Annotated[tuple[Identity, ...], Field(min_length=2)]
+    ordered_ids: Annotated[tuple[Identity, ...], Field(min_length=2)]
+    selection_indices: tuple[Annotated[int, Field(ge=0)], ...]
+
+    @model_validator(mode="after")
+    def validate_order(self) -> Self:
+        """Require the sampled indices to reproduce the complete tied order."""
+        remaining = list(self.actor_ids)
+        if self.actor_ids != tuple(sorted(set(remaining))) or len(self.selection_indices) != (
+            len(remaining) - 1
+        ):
+            raise ValueError(
+                "initiative tie requires a stable unique roster and one draw per choice"
+            )
+        sampled = []
+        for index in self.selection_indices:
+            if index >= len(remaining):
+                raise ValueError("initiative tie selection exceeds the remaining group")
+            sampled.append(remaining.pop(index))
+        if self.ordered_ids != (*sampled, *remaining):
+            raise ValueError("initiative tie order differs from its selection evidence")
+        return self
+
+
+class CombatInitiativeResult(EvaluationModel):
+    """Return uncommitted initiative evidence and RNG tied to the fixed request."""
+
+    schema_version: EvaluationVersion
+    session_id: Identity
+    command_id: Identity
+    world_version: Annotated[int, Field(ge=0)]
+    ruleset_binding: RulesetBinding
+    initiative_ids: tuple[Identity, ...]
+    rolls: Annotated[tuple[InitiativeRoll, ...], Field(min_length=1)]
+    tie_groups: tuple[InitiativeTieGroup, ...]
+    rng_transition: RNGTransition
+
+    @model_validator(mode="after")
+    def validate_order(self) -> Self:
+        """Require the complete ranked roster and exact evidence for each tied total."""
+        if not self.rng_transition.state_changed:
+            raise ValueError("initiative rolls require an advanced RNG state")
+        roll_ids = tuple(roll.actor_id for roll in self.rolls)
+        if roll_ids != tuple(sorted(set(roll_ids))):
+            raise ValueError("initiative rolls require unique actors in stable draw order")
+        groups = _by_total(self.rolls)
+        tied_totals = tuple(
+            total for total in sorted(groups, reverse=True) if len(groups[total]) > 1
+        )
+        if tuple(tie.total for tie in self.tie_groups) != tied_totals:
+            raise ValueError("initiative tie evidence does not match the tied totals")
+        for tie in self.tie_groups:
+            if tie.actor_ids != tuple(groups[tie.total]):
+                raise ValueError("initiative tie evidence does not match the tied actors")
+            groups[tie.total] = list(tie.ordered_ids)
+        if self.initiative_ids != tuple(
+            actor_id for total in sorted(groups, reverse=True) for actor_id in groups[total]
+        ):
+            raise ValueError("initiative order differs from the recorded rolls and ties")
+        return self
+
+    def verify_request(self, request: CombatInitiativeRequest, *, loader: AssetLoader) -> None:
+        """Check input identity, RNG lineage and recorded modifier/source facts without rolling."""
+        request = CombatInitiativeRequest.model_validate(request)
+        self._verify_input(request)
+        verify_ruleset(request.ruleset_binding, loader)
+        for roll, (actor_id, modifier, source, sources) in zip(
+            self.rolls, _initiative_facts(request, loader), strict=True
+        ):
+            if (
+                roll.actor_id,
+                roll.modifier,
+                roll.modifier_source,
+                roll.advantage_sources,
+                roll.disadvantage_sources,
+            ) != (actor_id, modifier, source, sources.advantage, sources.disadvantage):
+                raise ValueError("initiative modifier or sources differ from the fixed request")
+
+    def _verify_input(self, request: CombatInitiativeRequest) -> None:
+        """Check the participant and request identity fences before adoption."""
+        if (
+            self.schema_version,
+            self.session_id,
+            self.command_id,
+            self.world_version,
+            self.ruleset_binding,
+            set(self.initiative_ids),
+        ) != (
+            request.schema_version,
+            request.session_id,
+            request.command_id,
+            request.state_snapshot.world_version,
+            request.ruleset_binding,
+            {actor.entity_id for actor in request.state_snapshot.character_states},
+        ):
+            raise ValueError("initiative result does not match the fixed request")
+        self.rng_transition.verify_input(request.rng_context)
+
+
+def _by_total(rolls: Sequence[InitiativeRoll]) -> dict[int, list[str]]:
+    """Group actors by total while preserving their stable draw order within each group."""
+    groups: dict[int, list[str]] = defaultdict(list)
+    for roll in rolls:
+        groups[roll.total].append(roll.actor_id)
+    return groups
+
+
+def _modifier(
+    actor: CharacterStateV2,
+    binding: NPCStatBlockBinding | None,
+    data_revision: str,
+    loader: AssetLoader,
+) -> tuple[int, str]:
+    """Read the bound template modifier, or calculate one from current Dexterity."""
+    if binding is not None:
+        if binding.data_revision != data_revision:
+            raise ValueError(
+                f"initiative template for {actor.entity_id} has a different ruleset revision"
+            )
+        monster = loader.get_monster(binding.monster_slug)
+        if monster is None or monster.slug != binding.monster_slug:
+            raise ValueError(f"initiative template {binding.monster_slug} is unavailable")
+        if monster.initiative_modifier is not None:
+            return monster.initiative_modifier, f"monster:{monster.slug}"
+    return ability_modifier(actor.dexterity), "dexterity"
+
+
+def _sources(
+    actor: CharacterStateV2, effects: Sequence[EffectState], loader: AssetLoader
+) -> AdvantageSources:
+    """Collect Initiative flags from bound condition clauses and active effect changes."""
+    actor_conditions = {name.lower(): None for name in active_condition_names(actor.conditions)}
+    condition_names = list(actor_conditions)
+    condition_set = set(condition_names)
+    immunities = {name.lower() for name in actor.condition_immunities}
+    for effect in effects:
+        for name in sorted(effect.statuses):
+            slug = name.lower()
+            if slug not in condition_set and slug not in immunities:
+                condition_names.append(slug)
+                condition_set.add(slug)
+
+    changes = []
+    required_conditions = set(actor_conditions)
+    unavailable = set()
+    for name in condition_names:
+        definition = loader.get_condition(name)
+        if definition is None:
+            # Active effects may carry non-condition status tags.
+            unavailable.add(name)
+            continue
+        if definition.slug != name:
+            raise ValueError(f"initiative condition {name} has a mismatched identity")
+        changes.extend(project_condition_effects(definition.effects))
+        for implied in definition.implies:
+            required_conditions.add(implied)
+            if implied not in condition_set:
+                condition_names.append(implied)
+                condition_set.add(implied)
+    if missing := unavailable & required_conditions:
+        raise ValueError(f"initiative condition {min(missing)} is unavailable")
+
+    def flags(key: str) -> tuple[AdvantageSource, ...]:
+        """Report each applicable category in stable order for the shared d20 primitive."""
+        sources: list[AdvantageSource] = []
+        if projected_boolean_flag(changes, key):
+            sources.append("condition:attacker")
+        if any(projected_boolean_flag(effect.changes, key) for effect in effects):
+            sources.append("effect")
+        return tuple(sources)
+
+    return AdvantageSources(
+        advantage=flags("flags.advantage.initiative"),
+        disadvantage=flags("flags.disadvantage.initiative"),
+    )
+
+
+def _initiative_facts(
+    request: CombatInitiativeRequest, loader: AssetLoader
+) -> list[tuple[str, int, str, AdvantageSources]]:
+    """Prepare each participant's complete supported mechanical inputs in draw order."""
+    snapshot = request.state_snapshot
+    templates = {binding.actor_id: binding for binding in request.npc_stat_blocks}
+    effects: dict[str, list[EffectState]] = defaultdict(list)
+    for effect in effective_effects(snapshot.effect_states):
+        if not effect.disabled:
+            effects[effect.target_id].append(effect)
+    facts = []
+    for actor in sorted(snapshot.character_states, key=lambda actor: actor.entity_id):
+        modifier, source = _modifier(
+            actor, templates.get(actor.entity_id), request.ruleset_binding.data_revision, loader
+        )
+        facts.append(
+            (actor.entity_id, modifier, source, _sources(actor, effects[actor.entity_id], loader))
+        )
+    return facts
+
+
+def evaluate_combat_initiative(
+    request: CombatInitiativeRequest, *, loader: AssetLoader
+) -> CombatInitiativeResult:
+    """Roll every admitted participant then sample only ties, using one isolated stream.
+
+    Validate fixed inputs and complete the supported modifier/source lookup before
+    restoring the RNG. Stable identities assign the dice to actors; each tied
+    total gets an independent random permutation from the same stream.
+    """
+    request = CombatInitiativeRequest.model_validate(copy.deepcopy(request))
+    verify_ruleset(request.ruleset_binding, loader)
+    facts = _initiative_facts(request, loader)
+    rng = request.rng_context.state.restore()
+    rolls = []
+    for actor_id, modifier, source, sources in facts:
+        roll = roll_d20_test(rng, modifier, sources)
+        rolls.append(
+            InitiativeRoll(
+                actor_id=actor_id,
+                modifier=modifier,
+                modifier_source=source,
+                total=roll.total,
+                faces=roll.faces,
+                kept_index=roll.kept_index,
+                mode=roll.mode,
+                advantage_sources=roll.advantage_sources,
+                disadvantage_sources=roll.disadvantage_sources,
+            )
+        )
+
+    initiative_ids = []
+    tie_groups = []
+    groups = _by_total(rolls)
+    for total in sorted(groups, reverse=True):
+        remaining = groups[total]
+        if len(remaining) == 1:
+            initiative_ids.extend(remaining)
+            continue
+        actor_ids = tuple(remaining)
+        selection_indices = []
+        selected = []
+        while len(remaining) > 1:
+            index = rng.randrange(len(remaining))
+            selection_indices.append(index)
+            selected.append(remaining.pop(index))
+        ordered_ids = (*selected, *remaining)
+        tie_groups.append(
+            InitiativeTieGroup(
+                total=total,
+                actor_ids=actor_ids,
+                ordered_ids=ordered_ids,
+                selection_indices=tuple(selection_indices),
+            )
+        )
+        initiative_ids.extend(ordered_ids)
+
+    result = CombatInitiativeResult(
+        schema_version=request.schema_version,
+        session_id=request.session_id,
+        command_id=request.command_id,
+        world_version=request.state_snapshot.world_version,
+        ruleset_binding=request.ruleset_binding,
+        initiative_ids=tuple(initiative_ids),
+        rolls=tuple(rolls),
+        tie_groups=tuple(tie_groups),
+        rng_transition=RNGTransition.between(request.rng_context, rng),
+    )
+    result._verify_input(request)
+    return result

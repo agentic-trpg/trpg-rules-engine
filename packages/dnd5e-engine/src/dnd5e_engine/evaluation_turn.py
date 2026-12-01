@@ -47,6 +47,7 @@ from dnd5e_engine.evaluation_stages import EventStageFacts
 from dnd5e_engine.evaluation_state import CombatSnapshot
 from dnd5e_engine.events import EffectExpired, IntentSubmitted
 from dnd5e_engine.outcome_rules import MechanicalOutcome, mechanical_outcome
+from dnd5e_engine.rules.conditions import active_condition_names, conditions_block_actions
 
 _EVALUATION_VERSIONS = get_args(EvaluationVersion)
 
@@ -81,7 +82,11 @@ class TurnEvaluation(TypedDict):
 
 @dataclass(frozen=True)
 class TurnPhaseEvaluation:
-    """The guarded turn proposal and its uncommitted encounter candidate."""
+    """The guarded proposal, detached candidate and mechanical facts of one phase.
+
+    In the SM-owned flow, a TurnStart includes names of the current conditions
+    whose rules restrict all actions. The host decides when to open its action window.
+    """
 
     evaluation: TurnEvaluation
     candidate_state: CombatSnapshot | None
@@ -90,6 +95,7 @@ class TurnPhaseEvaluation:
     mechanical_outcome: MechanicalOutcome | None = None
     actor_is_alive: bool | None = None
     progress: tuple[object, ...] | None = None
+    action_blocking_conditions: tuple[str, ...] | None = None
 
 
 def evaluate_combat_outcome(
@@ -128,13 +134,17 @@ def evaluate_turn_phase(
     rng_context: RNGContext,
     loader: AssetLoader,
     opening: bool = False,
+    flow_owner: Literal["legacy", "sm"] = "legacy",
 ) -> TurnPhaseEvaluation:
     """Resolve one host-selected actual boundary and return its detached proposal.
 
     The host supplies the cursor and the serial of its most recently started
     Turn. A start requires a new serial; an end requires the matching entered
-    serial even when the actor died during or after entry. Opening also emits
-    the first Round's existing start events for the supplied initial cursor.
+    serial even when the actor died during or after entry. With flow_owner="sm",
+    opening identifies the first actual Turn and the Round is already opened by
+    the host. Later starts may follow skipped positions or committed time work
+    and use the most recent actual Turn's serial. Only the legacy mode emits
+    the opening Round events and returns flow classifications.
     """
     snapshot = CombatSnapshot.model_validate(copy.deepcopy(snapshot))
     verify_ruleset(ruleset_binding, loader)
@@ -150,6 +160,8 @@ def evaluate_turn_phase(
         ruleset_binding=ruleset_binding,
         schema_version=schema_version,
     )
+    if flow_owner not in ("legacy", "sm"):
+        raise ValueError("unknown combat turn flow owner")
     if state.ended:
         refusal = _refuse("rejected", "combat_ended", "combat has ended")
     elif schema_version not in _EVALUATION_VERSIONS:
@@ -165,7 +177,7 @@ def evaluate_turn_phase(
                 "rejected", "turn.entry_actor", "turn entry requires a living participant"
             )
         elif opening and (
-            state.round_number != 1
+            (flow_owner == "legacy" and state.round_number != 1)
             or state.turn_serial != 1
             or started_turn_serial is not None
             or state.last_ended_turn is not None
@@ -193,7 +205,8 @@ def evaluate_turn_phase(
         loader,
         phase="start_only" if phase == "turn_start" else "end_only",
         boundary=boundary,
-        opening=opening,
+        opening=opening and flow_owner == "legacy",
+        flow_owner=flow_owner,
     )
     return (
         result
@@ -382,6 +395,7 @@ def _evaluate_turn_phases(
     phase: Literal["opening", "pass", "ending", "start_only", "end_only"] = "pass",
     boundary: ActualTurnBoundary | None = None,
     opening: bool = False,
+    flow_owner: Literal["legacy", "sm"] = "legacy",
 ) -> TurnEvaluation | TurnPhaseEvaluation:
     """Select the supported effect graph and fold actual phases into its candidate."""
     # Lazy import keeps the shared R15 Save core independent of turn dispatch.
@@ -456,6 +470,14 @@ def _evaluate_turn_phases(
                 restored.append(effect)
             restored.extend(positions[-1])
             candidate = candidate.model_copy(update={"effect_states": tuple(restored)})
+        action_blocking_conditions = None
+        if flow_owner == "sm" and phase == "start_only":
+            actor = computation.actors[actor_id]
+            action_blocking_conditions = tuple(
+                name
+                for name in dict.fromkeys(active_condition_names(actor.conditions))
+                if conditions_block_actions([name])
+            )
         return TurnPhaseEvaluation(
             TurnEvaluation(
                 status="accepted",
@@ -468,14 +490,23 @@ def _evaluate_turn_phases(
             ),
             candidate,
             boundary=boundary,
-            actor_can_act=(computation.actor_can_act(actor_id) if phase == "start_only" else None),
-            mechanical_outcome=_snapshot_outcome(candidate) if boundary is not None else None,
+            actor_can_act=(
+                computation.actor_can_act(actor_id)
+                if flow_owner == "legacy" and phase == "start_only"
+                else None
+            ),
+            mechanical_outcome=(
+                _snapshot_outcome(candidate)
+                if flow_owner == "legacy" and boundary is not None
+                else None
+            ),
             actor_is_alive=(
                 computation.actors[actor_id].is_alive if boundary is not None else None
             ),
             progress=(
                 computation.turn_boundary_progress(candidate) if boundary is not None else None
             ),
+            action_blocking_conditions=action_blocking_conditions,
         )
 
     haste_effect = has_haste_effects(snapshot)

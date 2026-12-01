@@ -1,5 +1,6 @@
-"""Evaluate the actual closing Turn and project the bounded combat outcome."""
+"""Project combat closure and support the legacy combined closing Turn."""
 
+import copy
 from typing import Literal, TypedDict
 
 from dnd5e_srd_data.loader import AssetLoader
@@ -7,20 +8,26 @@ from dnd5e_srd_data.loader import AssetLoader
 from dnd5e_engine.evaluation_actor import combatant
 from dnd5e_engine.evaluation_burning import burning_turn_input
 from dnd5e_engine.evaluation_class_dependencies import operation_dependencies
-from dnd5e_engine.evaluation_contracts import ProposedEvents, RuleError, RuleEvaluationRequest
+from dnd5e_engine.evaluation_contracts import (
+    CombatClosePayload,
+    ProposedEvents,
+    RuleError,
+    RuleEvaluationRequest,
+)
 from dnd5e_engine.evaluation_death import death_consistency
 from dnd5e_engine.evaluation_delta import CombatClose, HistoricalCombatOutcome, StateDelta
 from dnd5e_engine.evaluation_preflight import template_support_failure
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError
 from dnd5e_engine.evaluation_region_effect import supports_fixed_combat_regions
 from dnd5e_engine.evaluation_rng import RNGTransition
+from dnd5e_engine.evaluation_ruleset import verify_ruleset
 from dnd5e_engine.evaluation_speed_effects import speed_effect_support_failure, without_speed_effect
 from dnd5e_engine.evaluation_state import ClosureDeath, CombatSnapshot
 from dnd5e_engine.evaluation_turn import evaluate_closing_turn
 from dnd5e_engine.evaluation_world_effect import verify_duration_overlay_application
 from dnd5e_engine.events import CombatEnded, RoundEnded
 from dnd5e_engine.outcome import DeathRecord
-from dnd5e_engine.outcome_rules import derive_ended_reason, project_outcome
+from dnd5e_engine.outcome_rules import MechanicalOutcome, derive_ended_reason, project_outcome
 
 
 class ClosureEvaluation(TypedDict):
@@ -78,14 +85,28 @@ def _closure_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> s
     ) or template_support_failure(snapshot, loader)
 
 
-def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> ClosureEvaluation:
-    """Validate closure, settle an entered living Turn and project the final outcome.
+def evaluate_closure(
+    request: RuleEvaluationRequest,
+    loader: AssetLoader,
+    *,
+    resolved_reason: MechanicalOutcome | Literal["forced"] | None = None,
+) -> ClosureEvaluation:
+    """Validate and project final combat consequences from the fixed request.
 
-    Phase effects and their RNG transition belong to the same uncommitted proposal as
-    the outcome. Authoritative character, world and encounter records belong to the
-    host. Refusals expose no phase changes. Only recorded deaths count toward party
-    defeat, including when a living Character is at zero HP.
+    The legacy path settles an eligible closing Turn and includes the phase
+    effects and RNG in the uncommitted proposal. When the trusted host supplies
+    resolved_reason, the host owns TurnEnd and RoundEnd. RE projects the resolved
+    closure and its consequences using the supplied post-phase facts.
     """
+    if resolved_reason is not None:
+        request = RuleEvaluationRequest.model_validate(copy.deepcopy(request))
+        verify_ruleset(request.ruleset_binding, loader)
+        if request.operation_kind != "combat.close" or not isinstance(
+            request.payload, CombatClosePayload
+        ):
+            raise EvaluationInvariantError("resolved closure requires a close operation")
+        if resolved_reason not in ("victory", "defeat_tpk", "forced"):
+            raise ValueError("unknown resolved combat closure reason")
     snapshot = request.state_snapshot
     if not isinstance(snapshot, CombatSnapshot):
         raise EvaluationInvariantError("closure requires a combat snapshot")
@@ -118,7 +139,11 @@ def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> Clo
         state_changed=False,
     )
     active = state.initiative_ids[state.current_turn_index]
-    if active not in state.dead_ids and state.last_ended_turn != (state.round_number, active):
+    if (
+        resolved_reason is None
+        and active not in state.dead_ids
+        and state.last_ended_turn != (state.round_number, active)
+    ):
         turn = evaluate_closing_turn(
             snapshot,
             schema_version=request.schema_version,
@@ -143,7 +168,9 @@ def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> Clo
         turn_events = phase["proposed_events"]
         rng_transition = phase["rng_transition"]
     actors = [combatant(a) for a in snapshot.character_states]
-    reason = derive_ended_reason(actors, state.party_ids, state.encounter_ids, state.dead_ids)
+    reason = resolved_reason or derive_ended_reason(
+        actors, state.party_ids, state.encounter_ids, state.dead_ids
+    )
     configured = request.configured_close if reason == "forced" else None
     if reason == "flee" or (reason == "forced" and configured is None):
         return _refuse("rejected", "closure.nonterminal", "combat is not a victory or TPK")
@@ -159,6 +186,7 @@ def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> Clo
         xp_values=state.xp_value_by_entity,
         deaths=[DeathRecord.model_validate(d.model_dump()) for d in state.deaths_recorded],
         expended_resources=state.expended_resources,
+        resolved_reason=reason,
     )
     # Fail closed if the shared projector later gains another consequence.
     if set(type(outcome).model_fields) != {
@@ -175,7 +203,7 @@ def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> Clo
     if outcome.loot_drops:
         return _refuse("unsupported", "closure.loot", "loot requires an inventory delta")
     if outcome.ended_reason != reason:
-        raise EvaluationInvariantError("closure projector changed its derived reason")
+        raise EvaluationInvariantError("closure projector changed the resolved reason")
     closure = CombatClose(
         kind="combat.close",
         combat_id=state.combat_id,
@@ -197,7 +225,7 @@ def evaluate_closure(request: RuleEvaluationRequest, loader: AssetLoader) -> Clo
         state_delta=turn_delta.model_copy(update={"operations": (*turn_delta.operations, closure)}),
         proposed_events=(
             *turn_events,
-            RoundEnded(round_number=state.round_number),
+            *((RoundEnded(round_number=state.round_number),) if resolved_reason is None else ()),
             CombatEnded(
                 reason=reason,
                 condition_id=configured.condition_id if configured is not None else None,

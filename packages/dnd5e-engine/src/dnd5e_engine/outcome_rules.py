@@ -50,16 +50,20 @@ def project_outcome(
     xp_values: Mapping[str, int],
     deaths: Sequence[DeathRecord],
     expended_resources: Mapping[str, Mapping[str, int]],
+    resolved_reason: Literal["victory", "defeat_tpk", "flee", "forced"] | None = None,
 ) -> CombatOutcome:
-    """Project final HP, resources, deaths, loot and experience into a host handoff
-    outcome.
+    """Project final HP, resources, deaths and experience for the host.
+
+    Use an already-resolved outcome when one is supplied. Legacy callers
+    can still derive their outcome from the combat facts.
     """
     total_xp = sum(xp_values.get(eid, 0) for eid in dead_ids if eid in encounter_ids)
     survivors = [eid for eid in party_ids if eid not in dead_ids]
     per_pc = total_xp // len(survivors) if survivors and total_xp > 0 else 0
     return CombatOutcome(
         handle_id=combat_id,
-        ended_reason=derive_ended_reason(actors, party_ids, encounter_ids, dead_ids),
+        ended_reason=resolved_reason
+        or derive_ended_reason(actors, party_ids, encounter_ids, dead_ids),
         deaths=list(deaths),
         residual_hp={eid: value for eid, value in hp.items() if eid in party_ids},
         residual_temp_hp={

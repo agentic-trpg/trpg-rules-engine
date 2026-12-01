@@ -4,6 +4,8 @@ from copy import deepcopy
 
 import pytest
 
+from dnd5e_engine import evaluation_turn
+from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import RuleEvaluationResult
 from dnd5e_engine.evaluation_delta import CombatDurationClockUpdate
 from dnd5e_engine.evaluation_rng import RNGState
@@ -35,7 +37,16 @@ from tests.test_stateless_turn_burning import burning_case, with_burning
 
 
 def phase(
-    request, loader, actor_id, kind, started, *, snapshot=None, rng_context=None, opening=False
+    request,
+    loader,
+    actor_id,
+    kind,
+    started,
+    *,
+    snapshot=None,
+    rng_context=None,
+    opening=False,
+    flow_owner="legacy",
 ):
     return evaluate_turn_phase(
         snapshot or request.state_snapshot,
@@ -47,6 +58,7 @@ def phase(
         rng_context=rng_context or request.rng_context,
         loader=loader,
         opening=opening,
+        flow_owner=flow_owner,
     )
 
 
@@ -105,6 +117,7 @@ def test_host_supplies_next_actual_cursor_and_opening_is_single_boundary():
     assert next_turn.progress == initial.progress
 
 
+@pytest.mark.parametrize("flow_owner", ["legacy", "sm"])
 @pytest.mark.parametrize(
     ("kind", "actor", "serial", "opening", "expected"),
     [
@@ -116,11 +129,13 @@ def test_host_supplies_next_actual_cursor_and_opening_is_single_boundary():
     ],
 )
 def test_wrong_or_unentered_boundary_does_not_propose_changes(
-    kind, actor, serial, opening, expected
+    kind, actor, serial, opening, expected, flow_owner
 ):
     request, _, _ = turn_case()
     original = deepcopy(request)
-    result = phase(request, synthetic_loader(), actor, kind, serial, opening=opening)
+    result = phase(
+        request, synthetic_loader(), actor, kind, serial, opening=opening, flow_owner=flow_owner
+    )
     assert result.evaluation["status"] == "rejected"
     assert result.evaluation["error"].code == expected
     assert result.evaluation["state_delta"] is result.evaluation["rng_transition"] is None
@@ -129,8 +144,9 @@ def test_wrong_or_unentered_boundary_does_not_propose_changes(
     assert request == original
 
 
+@pytest.mark.parametrize("flow_owner", ["legacy", "sm"])
 @pytest.mark.parametrize("stable", [False, True])
-def test_zero_hp_start_rolls_only_an_eligible_death_save_before_burning(stable):
+def test_zero_hp_start_rolls_only_an_eligible_death_save_before_burning(stable, flow_owner):
     request, loader = burning_case(dying=True, hp=0, seed=0)
     snapshot = request.state_snapshot
     snapshot = snapshot.model_copy(
@@ -146,8 +162,24 @@ def test_zero_hp_start_rolls_only_an_eligible_death_save_before_burning(stable):
             ),
         }
     )
-    result = phase(request, loader, HERO, "turn_start", None, snapshot=snapshot, opening=True)
-    adopt(snapshot, result)
+    result = phase(
+        request,
+        loader,
+        HERO,
+        "turn_start",
+        None,
+        snapshot=snapshot,
+        opening=True,
+        flow_owner=flow_owner,
+    )
+    adopted = adopt(snapshot, result)
+    if flow_owner == "sm":
+        assert result.actor_can_act is result.mechanical_outcome is None
+        actor = next(actor for actor in adopted.character_states if actor.entity_id == HERO)
+        assert bool(result.action_blocking_conditions) == actor.is_alive
+        assert not any(
+            isinstance(event, RoundStarted) for event in result.evaluation["proposed_events"]
+        )
     events = result.evaluation["proposed_events"]
     assert [
         type(event) for event in events if isinstance(event, (DeathSaveRolled, DamageApplied))
@@ -286,3 +318,45 @@ def test_actual_death_ends_two_cross_target_clocks_before_later_start_and_close(
     assert not any(isinstance(event, EffectExpired) for event in end.evaluation["proposed_events"])
     duplicate = phase(request, loader, HERO, "turn_end", 1, snapshot=ended)
     assert duplicate.evaluation["error"].code == "turn.already_ended"
+
+
+def test_sm_owns_flow_even_when_first_actual_turn_skips_a_cursor_or_follows_time(monkeypatch):
+    request, _, _ = turn_case()
+    loader = synthetic_loader()
+    snapshot = request.state_snapshot
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("host-owned phase attempted to classify encounter flow")
+
+    monkeypatch.setattr(evaluation_turn, "_snapshot_outcome", forbidden)
+    monkeypatch.setattr(CombatComputation, "actor_can_act", forbidden)
+    monkeypatch.setattr(CombatComputation, "has_terminal_outcome", forbidden)
+    initial = snapshot.model_copy(
+        update={"combat_state": snapshot.combat_state.model_copy(update={"current_turn_index": 1})}
+    )
+    start = phase(
+        request, loader, FOE, "turn_start", None, snapshot=initial, opening=True, flow_owner="sm"
+    )
+    started = adopt(initial, start)
+    assert start.actor_is_alive is True
+    assert start.action_blocking_conditions == ()
+    assert [
+        (type(event), getattr(event, "actor_id", None))
+        for event in start.evaluation["proposed_events"]
+        if isinstance(event, (RoundStarted, RoundEnded, TurnStarted, TurnEnded))
+    ] == [(TurnStarted, FOE)]
+    end = phase(request, loader, FOE, "turn_end", 1, snapshot=started, flow_owner="sm")
+    ended = adopt(started, end)
+    after_time = ended.model_copy(
+        update={
+            "world_version": ended.world_version + 2,
+            "combat_state": ended.combat_state.model_copy(
+                update={"current_turn_index": 0, "turn_serial": 2, "round_number": 2}
+            ),
+        }
+    )
+    successor = phase(request, loader, HERO, "turn_start", 1, snapshot=after_time, flow_owner="sm")
+    adopt(after_time, successor)
+    assert successor.boundary.world_version == after_time.world_version
+    assert (successor.boundary.round_number, successor.boundary.turn_serial) == (2, 2)
+    assert successor.actor_can_act is successor.mechanical_outcome is None

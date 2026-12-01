@@ -47,7 +47,7 @@ from dnd5e_engine.evaluation_roll_bonus import (
 )
 from dnd5e_engine.evaluation_roll_bonus import project_save_bonus_dice as project_save_bonus_dice
 from dnd5e_engine.evaluation_ruleset import verify_ruleset
-from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot
+from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot, SnapshotBase
 from dnd5e_engine.evaluation_timed_spells import is_healing_neutral_elapsed_spell
 from dnd5e_engine.evaluation_turn import TurnEvaluation, _refuse
 from dnd5e_engine.evaluation_wearables import reviewed_protective_cloak
@@ -162,7 +162,7 @@ def reviewed_held_save_weapon(item: Weapon) -> bool:
 
 
 def _save_equipment(
-    state: CharacterStateV2, snapshot: NonCombatSnapshot, loader: AssetLoader
+    state: CharacterStateV2, snapshot: SnapshotBase, loader: AssetLoader
 ) -> tuple[tuple[tuple[str, int], ...], frozenset[str]]:
     """Admit exact held and worn source bonuses; stowed copies contribute zero."""
     allowed: set[str] = set()

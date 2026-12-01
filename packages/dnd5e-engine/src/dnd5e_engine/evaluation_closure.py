@@ -55,8 +55,8 @@ def _refuse(
     )
 
 
-def _closure_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
-    """Check the available closure profile, including any bound elapsed speed clocks."""
+def _legacy_closure_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:
+    """Check the legacy combined closing Turn's supported mechanics."""
     try:
         snapshot, _ = burning_turn_input(snapshot, loader)
         overlay_effects = tuple(
@@ -96,7 +96,8 @@ def evaluate_closure(
     The legacy path settles an eligible closing Turn and includes the phase
     effects and RNG in the uncommitted proposal. When the trusted host supplies
     resolved_reason, the host owns TurnEnd and RoundEnd. RE projects the resolved
-    closure and its consequences using the supplied post-phase facts.
+    outcome from the supplied post-phase death, HP, reward and resource facts.
+    Active effects stay with their owners and do not affect that projection.
     """
     if resolved_reason is not None:
         request = RuleEvaluationRequest.model_validate(copy.deepcopy(request))
@@ -115,8 +116,7 @@ def evaluate_closure(
         return _refuse("rejected", "actor_invalid", "closure actor is absent from the roster")
     if state.ended:
         return _refuse("rejected", "combat_ended", "combat has already ended")
-    failure = _closure_support_failure(snapshot, loader)
-    if failure:
+    if resolved_reason is None and (failure := _legacy_closure_support_failure(snapshot, loader)):
         return _refuse("unsupported", "closure.capability", failure)
     failure = death_consistency(snapshot, allow_dying=True)
     if failure:
@@ -167,7 +167,7 @@ def evaluate_closure(
         turn_delta = phase["state_delta"]
         turn_events = phase["proposed_events"]
         rng_transition = phase["rng_transition"]
-    actors = [combatant(a) for a in snapshot.character_states]
+    actors = [combatant(a) for a in snapshot.character_states] if resolved_reason is None else []
     reason = resolved_reason or derive_ended_reason(
         actors, state.party_ids, state.encounter_ids, state.dead_ids
     )

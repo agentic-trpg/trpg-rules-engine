@@ -195,6 +195,12 @@ def turn_lifecycle_support_failure(
                 return "condition expiry, provenance or save hooks are not migrated"
             if failure := _durable_turn_condition_failure(condition, durable_conditions_loader):
                 return failure
+    return turn_life_consistency(snapshot)
+
+
+def turn_life_consistency(snapshot: CombatSnapshot) -> str | None:
+    """Check death-save counters against living, stable and terminal actor facts."""
+    for actor in snapshot.character_states:
         if actor.entity_id in snapshot.combat_state.dead_ids:
             continue
         saves = actor.death_saves

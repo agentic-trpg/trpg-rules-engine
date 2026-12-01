@@ -856,10 +856,42 @@ def test_resources_and_zero_xp_are_informational_balances():
 @pytest.mark.parametrize(
     ("reason", "defeat"), [("victory", False), ("defeat_tpk", True), ("forced", False)]
 )
+@pytest.mark.parametrize("carry_elapsed_effect", [False, True])
 def test_host_resolved_closure_projects_consequences_without_reclassifying(
-    monkeypatch, reason, defeat
+    monkeypatch, reason, defeat, carry_elapsed_effect
 ):
+    from dnd5e_engine.evaluation_ruleset import get_default_ruleset
+    from dnd5e_engine.evaluation_world_effect import (
+        WorldEffectApplicationRequest,
+        plan_longstrider_application,
+    )
+
     request, _, _ = terminal_request(defeat=defeat)
+    loader = synthetic_loader()
+    if carry_elapsed_effect:
+        loader = get_default_ruleset()
+        surviving_actor = FOE if defeat else HERO
+        spell = plan_longstrider_application(
+            WorldEffectApplicationRequest(
+                schema_version="engine-world-effect/1",
+                session_id=request.session_id,
+                command_id="surviving-elapsed-longstrider",
+                source_id=surviving_actor,
+                target_id=surviving_actor,
+                ruleset_binding=loader.binding,
+            ),
+            loader=loader,
+        )
+        request = RuleEvaluationRequest.model_validate(
+            request.model_copy(
+                update={
+                    "ruleset_binding": loader.binding,
+                    "state_snapshot": request.state_snapshot.model_copy(
+                        update={"effect_states": (spell.effect,)}
+                    ),
+                }
+            )
+        )
     snapshot = request.state_snapshot
     state = snapshot.combat_state
     if reason == "forced":
@@ -878,9 +910,7 @@ def test_host_resolved_closure_projects_consequences_without_reclassifying(
     monkeypatch.setattr(evaluation_closure, "derive_ended_reason", forbidden)
     monkeypatch.setattr(outcome_rules, "derive_ended_reason", forbidden)
     monkeypatch.setattr(evaluation_closure, "evaluate_closing_turn", forbidden)
-    result = evaluation_closure.evaluate_closure(
-        request, synthetic_loader(), resolved_reason=reason
-    )
+    result = evaluation_closure.evaluate_closure(request, loader, resolved_reason=reason)
     assert result["status"] == "accepted", result["error"]
     (close,) = result["state_delta"].operations
     assert type(close) is delta.CombatClose
@@ -892,6 +922,21 @@ def test_host_resolved_closure_projects_consequences_without_reclassifying(
     )
     assert result["rng_transition"].next_state == request.rng_context.state
     assert request == before
+
+
+def test_host_resolved_closure_still_checks_authoritative_death_records(monkeypatch):
+    request, _, _ = terminal_request()
+    request.state_snapshot.combat_state.deaths_recorded.clear()
+    monkeypatch.setattr(RNGState, "restore", lambda self: pytest.fail("RNG restored"))
+
+    result = evaluation_closure.evaluate_closure(
+        request, synthetic_loader(), resolved_reason="victory"
+    )
+
+    assert result["status"] == "unsupported"
+    assert result["error"].code == "closure.death_state"
+    assert result["state_delta"] is result["rng_transition"] is None
+    assert not result["proposed_events"]
 
 
 def test_host_forced_closure_requires_proof_of_this_fixed_snapshot():

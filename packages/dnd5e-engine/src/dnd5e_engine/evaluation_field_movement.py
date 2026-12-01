@@ -8,7 +8,7 @@ from dnd5e_srd_data.schema.common import PassiveEffectChange
 from dnd5e_engine.activities.passive_stats import interpret_passive_stats
 from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_field_selection import selected_field_effects
-from dnd5e_engine.movement import EffectiveSpeeds, project_speeds
+from dnd5e_engine.movement import EffectiveSpeeds, SpeedModifier, project_speeds
 
 _MODES = ("climb", "swim", "fly", "burrow")
 _PREFIX = "system.attributes.movement."
@@ -39,6 +39,7 @@ def current_speeds(
     *,
     condition_names: Sequence[str] = (),
     exhaustion_level: int = 0,
+    modifiers: Sequence[SpeedModifier] = (),
 ) -> EffectiveSpeeds:
     """Use the shared interpreter and five-mode projector for one fixed target.
 
@@ -80,4 +81,5 @@ def current_speeds(
         stats.movement_modes,
         condition_names=condition_names,
         exhaustion_level=exhaustion_level,
+        modifiers=modifiers,
     )

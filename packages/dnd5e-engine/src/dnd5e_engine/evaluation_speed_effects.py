@@ -220,26 +220,30 @@ def _speed_with_reductions(
     walk_bonus: int,
 ) -> int:
     """Apply reductions to the current speed with any already-interpreted walk bonus."""
-    modifiers = [
-        SpeedModifier("reduce", int(change.value))
-        for effect in effects
-        if effect.target_id == actor.entity_id
-        if not effect.disabled
-        for change in effect.changes
-        if change.key == "speed.reduction"
-        and change.mode == "add"
-        and isinstance(change.value, (str, int))
-    ]
     return speed_for_mode(
         project_speeds(
             actor.base_speed + (walk_bonus if mode == "walk" else 0),
             actor.movement_modes,
             condition_names=active_condition_names(actor.conditions),
             exhaustion_level=exhaustion_level_of(actor.conditions),
-            modifiers=modifiers,
+            modifiers=speed_reductions(effects, actor.entity_id),
         ),
         mode,
     )
+
+
+def speed_reductions(effects: Iterable[EffectState], target_id: str) -> list[SpeedModifier]:
+    """Read active attack speed reductions for the exact target."""
+    return [
+        SpeedModifier("reduce", int(change.value))
+        for effect in effects
+        if effect.target_id == target_id
+        if not effect.disabled
+        for change in effect.changes
+        if change.key == "speed.reduction"
+        and change.mode == "add"
+        and isinstance(change.value, (str, int))
+    ]
 
 
 def speed_effect_support_failure(snapshot: CombatSnapshot, loader: AssetLoader) -> str | None:

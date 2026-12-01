@@ -4,18 +4,24 @@ from copy import deepcopy
 
 import pytest
 from dnd5e_srd_data import MemoryAssetLoader
+from dnd5e_srd_data.schema.common import PassiveEffect, SaveActivity
 
 from dnd5e_engine import evaluation_turn
+from dnd5e_engine.activities.effects import bind_effect_lifecycle, passive_effect_to_active_effect
+from dnd5e_engine.effect_lifecycle import conditions_after_effect_application, effect_identity
 from dnd5e_engine.evaluation_computation import CombatComputation
 from dnd5e_engine.evaluation_contracts import RuleEvaluationResult
-from dnd5e_engine.evaluation_delta import CombatDurationClockUpdate
+from dnd5e_engine.evaluation_delta import CombatDurationClockUpdate, EffectLifecycleUpdate
+from dnd5e_engine.evaluation_effects import effect_state
+from dnd5e_engine.evaluation_haste_delta import application_clock
+from dnd5e_engine.evaluation_region_effect import plan_region_effect_transition
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import (
     RulesetBindingError,
     get_default_ruleset,
     ruleset_binding,
 )
-from dnd5e_engine.evaluation_state import ConditionRecord, DeathSaveRecord
+from dnd5e_engine.evaluation_state import ConditionLink, ConditionRecord, DeathSaveRecord
 from dnd5e_engine.evaluation_turn import evaluate_combat_outcome, evaluate_turn_phase
 from dnd5e_engine.events import (
     DamageApplied,
@@ -35,6 +41,7 @@ from tests.test_stateless_elapsed_duration_clock import (
     adopt_duration,
     with_longstrider,
 )
+from tests.test_stateless_haste import haste_case, step
 from tests.test_stateless_hold_poison_turn import paired_case
 from tests.test_stateless_spell_speed_effect import cast_request
 from tests.test_stateless_turn import turn_case
@@ -220,11 +227,14 @@ def test_a_mismatched_binding_fails_without_changing_snapshot_or_random_input():
     assert request == original
 
 
-def test_turn_end_saves_keep_the_cursor_and_return_their_own_random_progress():
+@pytest.mark.parametrize("flow_owner", ["legacy", "sm"])
+def test_turn_end_saves_keep_the_cursor_and_return_their_own_random_progress(flow_owner):
     request, loader = paired_case(poison_first=True, seed=5)
     snapshot = request.state_snapshot
     state = snapshot.combat_state
-    result = phase(request, loader, request.actor_id, "turn_end", state.turn_serial)
+    result = phase(
+        request, loader, request.actor_id, "turn_end", state.turn_serial, flow_owner=flow_owner
+    )
     assert result.evaluation["status"] == "accepted", result.evaluation["error"]
     candidate = result.candidate_state
     events = result.evaluation["proposed_events"]
@@ -240,7 +250,8 @@ def test_turn_end_saves_keep_the_cursor_and_return_their_own_random_progress():
     assert result.evaluation["rng_transition"].next_state == RNGState.capture(rng)
 
 
-def test_actual_death_ends_two_cross_target_clocks_before_later_start_and_close():
+@pytest.mark.parametrize("flow_owner", ["legacy", "sm"])
+def test_actual_death_ends_two_cross_target_clocks_before_later_start_and_close(flow_owner):
     loader = _duration_ruleset("source", "turn_end")
     request = cast_request()
     snapshot, first = with_longstrider(
@@ -286,10 +297,12 @@ def test_actual_death_ends_two_cross_target_clocks_before_later_start_and_close(
         snapshot=snapshot,
         rng_context=dying.rng_context,
         opening=True,
+        flow_owner=flow_owner,
     )
     started = adopt(snapshot, result)
-    assert result.actor_is_alive is result.actor_can_act is False
-    assert result.mechanical_outcome == "defeat_tpk"
+    assert result.actor_is_alive is False
+    assert result.actor_can_act is (False if flow_owner == "legacy" else None)
+    assert result.mechanical_outcome == ("defeat_tpk" if flow_owner == "legacy" else None)
     events = result.evaluation["proposed_events"]
     relevant = [
         e for e in events if isinstance(e, (DeathSaveRolled, Death, EffectExpired, DamageApplied))
@@ -324,13 +337,22 @@ def test_actual_death_ends_two_cross_target_clocks_before_later_start_and_close(
             "state": result.evaluation["rng_transition"].next_state,
         }
     )
-    end = phase(request, loader, HERO, "turn_end", 1, snapshot=started, rng_context=following_rng)
+    end = phase(
+        request,
+        loader,
+        HERO,
+        "turn_end",
+        1,
+        snapshot=started,
+        rng_context=following_rng,
+        flow_owner=flow_owner,
+    )
     ended = adopt(started, end)
     assert end.actor_is_alive is False
     assert end.evaluation["rng_transition"].input_state == following_rng.state
     assert not end.evaluation["rng_transition"].state_changed
     assert not any(isinstance(event, EffectExpired) for event in end.evaluation["proposed_events"])
-    duplicate = phase(request, loader, HERO, "turn_end", 1, snapshot=ended)
+    duplicate = phase(request, loader, HERO, "turn_end", 1, snapshot=ended, flow_owner=flow_owner)
     assert duplicate.evaluation["error"].code == "turn.already_ended"
 
 
@@ -483,12 +505,10 @@ def test_sm_phases_carry_durable_bound_conditions_without_lifecycle_changes(
 @pytest.mark.parametrize(
     ("name", "updates", "error"),
     [
-        ("poisoned", {"duration_rounds": 2}, "condition expiry, provenance or save hooks"),
-        ("poisoned", {"save_dc": 12}, "condition expiry, provenance or save hooks"),
         (
             "poisoned",
             {"source_entity_id": "implied:effect"},
-            "condition expiry, provenance or save hooks",
+            "condition lacks its exact active effect lineage",
         ),
         ("exhaustion", {"exhaustion_level": 6}, "Exhaustion level contradicts"),
     ],
@@ -521,3 +541,239 @@ def test_sm_phase_refuses_unresolved_condition_lifecycle_or_life_facts(
     assert result.evaluation["status"] == "unsupported"
     assert error in result.evaluation["error"].reason
     assert result.evaluation["rng_transition"] is None
+
+
+@pytest.mark.parametrize("metadata", [{"duration_rounds": 2}, {"save_dc": 12}])
+def test_sm_phases_carry_condition_metadata_without_a_declared_boundary(metadata):
+    request, _, _ = turn_case()
+    loader = MemoryAssetLoader(
+        items=[synthetic_loader().get_item(WEAPON)],
+        conditions=[get_default_ruleset().get_condition("poisoned")],
+    )
+    request = request.model_copy(update={"ruleset_binding": ruleset_binding(loader)})
+    snapshot = request.state_snapshot
+    actor = next(a for a in snapshot.character_states if a.entity_id == HERO)
+    record = ConditionRecord(
+        condition="poisoned",
+        source_entity_id="npc:123456abcdef",
+        scope="session",
+        duration_rounds=None,
+        save_dc=None,
+        applied_round=0,
+        exhaustion_level=1,
+        source_effect_id=None,
+    ).model_copy(update=metadata)
+    actor.conditions.append(record)
+    start = phase(request, loader, HERO, "turn_start", None, opening=True, flow_owner="sm")
+    started = adopt(snapshot, start)
+    assert next(a for a in started.character_states if a.entity_id == HERO).conditions == [record]
+    assert not start.evaluation["rng_transition"].state_changed
+
+    fixed = deepcopy(started)
+    end = phase(request, loader, HERO, "turn_end", 1, snapshot=started, flow_owner="sm")
+    ended = adopt(started, end)
+    assert next(a for a in ended.character_states if a.entity_id == HERO).conditions == [record]
+    assert not end.evaluation["rng_transition"].state_changed
+    assert started == fixed
+
+
+def test_sm_phase_expires_cross_target_clock_with_active_haste():
+    request, cast_loader = haste_case(target=HERO)
+    request, _ = step(request, cast_loader)
+    loader = _duration_ruleset("source", "turn_end")
+    snapshot, clock = with_longstrider(
+        request.state_snapshot, loader, source=FOE, target=HERO, seconds=6
+    )
+    request = request.model_copy(
+        update={"state_snapshot": snapshot, "ruleset_binding": loader.binding}
+    )
+    original = deepcopy(snapshot)
+    state = snapshot.combat_state
+    actor_id = state.initiative_ids[state.current_turn_index]
+    assert actor_id == FOE
+    result = phase(request, loader, actor_id, "turn_end", state.turn_serial, flow_owner="sm")
+    assert result.evaluation["status"] == "accepted", result.evaluation["error"]
+    after = result.candidate_state
+    assert after is not None
+    assert after.combat_state.concentration_chain == state.concentration_chain
+    assert after.combat_state.concentration_rounds_remaining[FOE] == 9
+    assert after.effect_states == snapshot.effect_states[:-1]
+    assert after.duration_clocks == ()
+    [duration] = [
+        op
+        for op in result.evaluation["state_delta"].operations
+        if isinstance(op, CombatDurationClockUpdate)
+    ]
+    assert (duration.expected, duration.value) == (clock, None)
+    assert snapshot == original
+
+
+def test_sm_phase_resolves_a_bound_native_deadline_without_a_legacy_profile():
+    request, _, _ = turn_case()
+    loader = get_default_ruleset()
+    spell = loader.get_spell("sunbeam")
+    activity = next(activity for activity in spell.activities if isinstance(activity, SaveActivity))
+    reference = next(ref for ref in activity.effects if ref.lifecycle is not None)
+    template = next(item for item in spell.passive_effects if item.id == reference.id)
+    active = bind_effect_lifecycle(
+        passive_effect_to_active_effect(template, target_id=FOE, caster_id=HERO),
+        reference.lifecycle,
+        source_id=HERO,
+        source_kind="spell",
+        source_slug=spell.slug,
+        activity_id=activity.id,
+        save_ability="con",
+        save_dc=12,
+        is_magical=True,
+    )
+    effect = effect_state(active).model_copy(update={"effect_instance_id": "test:bound-sunbeam"})
+    clock = application_clock(effect, 1, 1)
+    snapshot = request.state_snapshot
+    before = snapshot.combat_state
+    state = before.model_copy(
+        update={
+            "turn_serial": 2,
+            "last_ended_turn": (1, FOE),
+            "effect_lifecycles": (clock,),
+            "conditions_by_effect": (
+                ConditionLink(identity=clock.identity, statuses=sorted(effect.statuses)),
+            ),
+        }
+    )
+    characters = tuple(
+        actor.model_copy(
+            update={
+                "conditions": [
+                    ConditionRecord.model_validate(c.model_dump())
+                    for c in conditions_after_effect_application([], effect.id, effect.statuses)[0]
+                ]
+            }
+        )
+        if actor.entity_id == FOE
+        else actor
+        for actor in snapshot.character_states
+    )
+    snapshot = snapshot.model_copy(
+        update={
+            "combat_state": state,
+            "character_states": characters,
+            "effect_states": (effect,),
+        }
+    )
+    request = request.model_copy(
+        update={"state_snapshot": snapshot, "ruleset_binding": loader.binding}
+    )
+    outgoing = snapshot.model_copy(
+        update={
+            "combat_state": state.model_copy(
+                update={
+                    "current_turn_index": state.initiative_ids.index(FOE),
+                    "turn_serial": 1,
+                    "last_ended_turn": None,
+                }
+            )
+        }
+    )
+    earlier = phase(request, loader, FOE, "turn_end", 1, snapshot=outgoing, flow_owner="sm")
+    assert earlier.evaluation["status"] == "accepted", earlier.evaluation["error"]
+    assert earlier.candidate_state.effect_states == outgoing.effect_states
+    assert not any(
+        isinstance(op, EffectLifecycleUpdate) for op in earlier.evaluation["state_delta"].operations
+    )
+    start = phase(request, loader, HERO, "turn_start", 1, flow_owner="sm")
+    after = start.candidate_state
+    assert start.evaluation["status"] == "accepted", start.evaluation["error"]
+    assert after is not None
+    assert after.effect_states == after.combat_state.effect_lifecycles == ()
+    assert not next(a for a in after.character_states if a.entity_id == FOE).conditions
+    [expired] = [e for e in start.evaluation["proposed_events"] if isinstance(e, EffectExpired)]
+    assert expired.effect_instance_id == effect.effect_instance_id
+    [removal] = [
+        op
+        for op in start.evaluation["state_delta"].operations
+        if isinstance(op, EffectLifecycleUpdate)
+    ]
+    assert (removal.identity, removal.expected_effect, removal.expected_lifecycle) == (
+        effect_identity(effect),
+        effect,
+        clock,
+    )
+
+
+def test_sm_repeat_saves_read_current_passive_bless_against_the_ordered_candidate():
+    request, paired_loader = paired_case(poison_first=True, seed=5)
+    snapshot = request.state_snapshot
+    target = request.actor_id
+    spell = get_default_ruleset().get_spell("bless")
+    loader = MemoryAssetLoader(
+        items=[paired_loader.get_item(slug) for slug in paired_loader.list_slugs("items")],
+        spells=[
+            spell,
+            *(paired_loader.get_spell(slug) for slug in paired_loader.list_slugs("spells")),
+        ],
+        features=[paired_loader.get_feature(slug) for slug in paired_loader.list_slugs("features")],
+        conditions=[
+            paired_loader.get_condition(slug) for slug in paired_loader.list_slugs("conditions")
+        ],
+    )
+    blessing = effect_state(
+        passive_effect_to_active_effect(
+            spell.passive_effects[0],
+            target_id=target,
+            caster_id=FOE,
+            concentration=True,
+        )
+    )
+    snapshot = snapshot.model_copy(update={"effect_states": (*snapshot.effect_states, blessing)})
+    request = request.model_copy(
+        update={"state_snapshot": snapshot, "ruleset_binding": ruleset_binding(loader)}
+    )
+    end = phase(
+        request, loader, target, "turn_end", snapshot.combat_state.turn_serial, flow_owner="sm"
+    )
+    assert end.evaluation["status"] == "accepted", end.evaluation["error"]
+    saves = [ev for ev in end.evaluation["proposed_events"] if isinstance(ev, SaveRolled)]
+    assert [save.ability for save in saves] == ["con", "wis"]
+    rng = request.rng_context.state.restore()
+    for save in saves:
+        assert save.natural == rng.randint(1, 20)
+        assert save.roll_total == save.natural + rng.randint(1, 4)
+    assert end.evaluation["rng_transition"].next_state == RNGState.capture(rng)
+    assert end.candidate_state.effect_states[-1] == blessing
+
+
+def test_sm_start_projects_movement_from_effect_with_armor_class_floor():
+    request, _, _ = turn_case()
+    loader = get_default_ruleset()
+    snapshot = request.state_snapshot
+    plan = plan_region_effect_transition(
+        scene_id=snapshot.scene_state.scene_id,
+        source_id="mixed-field",
+        target_id=HERO,
+        ruleset_binding=loader.binding,
+        loader=loader,
+        entering=True,
+        present=False,
+        condition_immunities=(),
+        rule=PassiveEffect.model_validate(
+            dict(
+                _id="mixed-field",
+                name="Mixed Field",
+                transfer=False,
+                changes=[
+                    {"key": "system.attributes.movement.walk", "mode": 2, "value": "10"},
+                    {"key": "system.attributes.ac.min", "mode": 4, "value": "16"},
+                ],
+            )
+        ),
+    )
+    assert plan.effect is not None
+    snapshot = snapshot.model_copy(update={"effect_states": (plan.effect,)})
+    request = request.model_copy(
+        update={"state_snapshot": snapshot, "ruleset_binding": loader.binding}
+    )
+    start = phase(request, loader, HERO, "turn_start", None, opening=True, flow_owner="sm")
+    after = adopt(snapshot, start)
+    hero = next(a for a in after.character_states if a.entity_id == HERO)
+    assert hero.movement_remaining == hero.base_speed + 10
+    assert after.effect_states == snapshot.effect_states

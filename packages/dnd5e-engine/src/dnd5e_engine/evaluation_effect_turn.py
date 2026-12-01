@@ -39,6 +39,7 @@ from dnd5e_engine.events import (
     ConditionRemoved,
     ConditionType,
     EffectExpired,
+    EffectExpiryReason,
     TurnPhase,
 )
 
@@ -374,7 +375,7 @@ class EffectTurnComputation(CombatComputation):
     def expire_effect(
         self,
         identity: EffectIdentity,
-        reason: Literal["duration", "save_succeeded", "source_dead"],
+        reason: EffectExpiryReason,
     ) -> None:
         """Remove one complete identity while retaining later candidate sources."""
         effect = next(e for e in self.effects if effect_identity(e) == identity)

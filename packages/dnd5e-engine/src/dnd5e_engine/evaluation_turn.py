@@ -207,16 +207,22 @@ def evaluate_turn_phase(
         except ValueError as exc:
             refusal = _refuse("unsupported", "turn.condition_binding", str(exc))
             return TurnPhaseEvaluation(refusal, None, boundary=boundary)
-    result = _evaluate_turn_phases(
-        snapshot,
-        actor_id,
-        schema_version,
-        rng_context,
-        loader,
-        phase="start_only" if phase == "turn_start" else "end_only",
-        boundary=boundary,
-        opening=opening and flow_owner == "legacy",
-        flow_owner=flow_owner,
+    phase_kind: Literal["start_only", "end_only"] = (
+        "start_only" if phase == "turn_start" else "end_only"
+    )
+    result = (
+        _evaluate_host_phase(snapshot, actor_id, rng_context, loader, boundary)
+        if flow_owner == "sm"
+        else _evaluate_turn_phases(
+            snapshot,
+            actor_id,
+            schema_version,
+            rng_context,
+            loader,
+            phase=phase_kind,
+            boundary=boundary,
+            opening=opening,
+        )
     )
     if not isinstance(result, TurnPhaseEvaluation):
         return TurnPhaseEvaluation(result, None, boundary=boundary)
@@ -236,6 +242,48 @@ def evaluate_turn_phase(
         refusal = _refuse("unsupported", "turn.condition_binding", str(exc))
         return TurnPhaseEvaluation(refusal, None, boundary=boundary)
     return replace(result, action_blocking_conditions=blockers)
+
+
+def _evaluate_host_phase(
+    snapshot: CombatSnapshot,
+    actor_id: str,
+    rng_context: RNGContext,
+    loader: AssetLoader,
+    boundary: ActualTurnBoundary,
+) -> TurnEvaluation | TurnPhaseEvaluation:
+    """Compute only the given SM-owned boundary and keep failures uncommitted."""
+    from dnd5e_engine.evaluation_actual_phase import (
+        ActualPhaseComputation,
+        actual_phase_life_failure,
+    )
+
+    if failure := actual_phase_life_failure(snapshot, actor_id, loader):
+        return _refuse("unsupported", "turn.life_state", failure)
+    try:
+        computation = ActualPhaseComputation(snapshot, rng_context.state.restore(), loader)
+        if boundary.phase == "turn_start":
+            computation.start_current_turn(actor_id)
+        else:
+            computation.end_current_turn(actor_id)
+        result = computation.result()
+        delta = computation.delta(result.candidate_state)
+    except ValueError as exc:
+        return _refuse("unsupported", "turn.capability", str(exc))
+    return TurnPhaseEvaluation(
+        TurnEvaluation(
+            status="accepted",
+            state_delta=delta,
+            proposed_events=result.proposed_events,
+            rng_transition=RNGTransition.between(rng_context, computation.rng),
+            choice=None,
+            error=None,
+            stage_facts=result.stage_facts,
+        ),
+        result.candidate_state,
+        boundary=boundary,
+        actor_is_alive=computation.actors[actor_id].is_alive,
+        progress=computation.turn_boundary_progress(result.candidate_state),
+    )
 
 
 def _refuse(status: Literal["rejected", "unsupported"], code: str, reason: str) -> TurnEvaluation:
@@ -418,9 +466,8 @@ def _evaluate_turn_phases(
     phase: Literal["opening", "pass", "ending", "start_only", "end_only"] = "pass",
     boundary: ActualTurnBoundary | None = None,
     opening: bool = False,
-    flow_owner: Literal["legacy", "sm"] = "legacy",
 ) -> TurnEvaluation | TurnPhaseEvaluation:
-    """Select the supported effect graph and fold actual phases into its candidate."""
+    """Fold the legacy operation's compatible graph and handoff into a candidate."""
     # Lazy import keeps the shared R15 Save core independent of turn dispatch.
     from dnd5e_engine.evaluation_concentration import concentration_delta
     from dnd5e_engine.evaluation_effect_turn import (
@@ -505,16 +552,8 @@ def _evaluate_turn_phases(
             ),
             candidate,
             boundary=boundary,
-            actor_can_act=(
-                computation.actor_can_act(actor_id)
-                if flow_owner == "legacy" and phase == "start_only"
-                else None
-            ),
-            mechanical_outcome=(
-                _snapshot_outcome(candidate)
-                if flow_owner == "legacy" and boundary is not None
-                else None
-            ),
+            actor_can_act=(computation.actor_can_act(actor_id) if phase == "start_only" else None),
+            mechanical_outcome=_snapshot_outcome(candidate) if boundary is not None else None,
             actor_is_alive=(
                 computation.actors[actor_id].is_alive if boundary is not None else None
             ),
@@ -532,7 +571,6 @@ def _evaluate_turn_phases(
             snapshot,
             loader,
             actual_boundary=boundary is not None,
-            reviewed_bound_turn_conditions=flow_owner == "sm",
         ):
             return _refuse("unsupported", "turn.haste", failure)
         rng = rng_context.state.restore()
@@ -571,7 +609,6 @@ def _evaluate_turn_phases(
             loader,
             turn=True,
             current_turn_start=phase == "start_only",
-            reviewed_bound_turn_conditions=flow_owner == "sm",
         ) or template_support_failure(snapshot, loader)
         if failure:
             return _refuse("unsupported", "turn.shield", failure)
@@ -624,7 +661,6 @@ def _evaluate_turn_phases(
             reviewed_sap=not bool(state.pending_reactions),
             reviewed_fear_presence=True,
             reviewed_turn_incapacity=True,
-            reviewed_bound_turn_conditions=flow_owner == "sm",
             allow_stowed_healing_potions=not (state.pending_reactions or state.sap_marks),
             reviewed_class_lifecycle=not (state.pending_reactions or state.sap_marks),
             reviewed_region_conditions=reviewed_regions,

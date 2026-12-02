@@ -1,4 +1,4 @@
-"""Convert a bound elapsed effect to a combat clock over actual Turn boundaries."""
+"""Convert a bound World Clock effect to a clock counting matching Turn boundaries."""
 
 from typing import Annotated, Self
 
@@ -10,7 +10,7 @@ from dnd5e_engine.evaluation_ruleset import FrozenRuleset, TurnClockPhase
 
 
 class CombatDurationClock(EvaluationModel):
-    """Track an elapsed effect while its world deadline is suspended.
+    """Track an elapsed effect while its World Clock deadline is suspended.
 
     The host retains the effect and its application facts. The single effective
     clock during combat advances only at the specified actor's actual boundary.
@@ -46,7 +46,7 @@ class CombatDurationClock(EvaluationModel):
         )
 
     def remaining_seconds(self, ruleset: FrozenRuleset) -> int:
-        """Calculate a fresh elapsed duration from the bound Round length."""
+        """Calculate a fresh elapsed duration from the bound Combat Round length."""
         return self.remaining_rounds * ruleset.round_duration_seconds
 
 

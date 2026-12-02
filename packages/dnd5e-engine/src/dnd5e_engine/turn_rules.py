@@ -1,4 +1,4 @@
-"""Pure turn budget and initiative rules shared by both execution entries."""
+"""Share Turn budget refresh and Initiative traversal across execution paths."""
 
 from collections.abc import Sequence, Set
 from typing import Any
@@ -10,7 +10,7 @@ ROUND_DURATION_SECONDS = 6
 
 
 def reset_turn_budget(c: Combatant, *, effective_speed: int, attacks: int) -> Combatant:
-    """Reset actor action counters for the beginning of a turn."""
+    """Refresh the actor's action, Reaction, movement and attack budgets at Turn Start."""
     return c.model_copy(
         update={
             "action_available": True,
@@ -60,14 +60,14 @@ def reset_turn_budget(c: Combatant, *, effective_speed: int, attacks: int) -> Co
 
 
 def fresh_turn_budget(c: Combatant, *, effective_speed: int) -> Combatant:
-    """Start the stateless ordinary turn with its supported single-attack budget."""
+    """Refresh the ordinary stateless Turn budget and clear the spent Sneak Attack flag."""
     return reset_turn_budget(c, effective_speed=effective_speed, attacks=1).model_copy(
         update={"sneak_attack_spent_this_turn": False}
     )
 
 
 def next_turn_index(ids: Sequence[str], dead: Set[str], start: int) -> tuple[int, bool] | None:
-    """Find the next living initiative entry and whether it starts a new round."""
+    """Find the next living Initiative entry and whether it opens a new Combat Round."""
     if not ids:
         return None
     index = start

@@ -14,7 +14,7 @@ from dnd5e_engine.types.conditions import ActiveCondition
 
 
 def death_consistency(snapshot: CombatSnapshot, *, allow_dying: bool = False) -> str | None:
-    """Check actor, death-save and combat death records for supported consistency."""
+    """Check actor, Death Saving Throw and Combat Encounter death records for consistency."""
     state = snapshot.combat_state
     actors = {actor.entity_id: actor for actor in snapshot.character_states}
     records = state.deaths_recorded
@@ -199,7 +199,7 @@ def turn_lifecycle_support_failure(
 
 
 def turn_life_consistency(snapshot: CombatSnapshot) -> str | None:
-    """Check death-save counters against living, stable and terminal actor facts."""
+    """Check Death Saving Throw counters against living, stable and terminal actor facts."""
     for actor in snapshot.character_states:
         if actor.entity_id in snapshot.combat_state.dead_ids:
             continue

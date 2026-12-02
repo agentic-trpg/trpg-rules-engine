@@ -147,6 +147,8 @@ The user and ChatGPT review the branch; the user decides whether and when to mer
 
 ## Source documentation maintenance (2026-10-27)
 
+- Use English standard terms from the [shared project glossary](../agentic-trpg/docs/TERMINOLOGY.md)
+  in source docstrings where they describe actual behavior. Resolve the glossary from the logical workspace root.
 - Follow [the shared source documentation standard](../agentic-trpg/docs/CODE_DOCUMENTATION.md).
   New modules/classes/functions need proportionate docstrings; changed responsibilities,
   inputs/outputs, side effects or constraints require synchronized explanations. Preserve

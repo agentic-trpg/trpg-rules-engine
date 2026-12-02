@@ -1,4 +1,4 @@
-"""Shared concentration anchors, duration, and saves over completed damage."""
+"""Share Concentration anchors, duration and Concentration Saving Throws."""
 
 from __future__ import annotations
 
@@ -18,10 +18,11 @@ if TYPE_CHECKING:
 def roll_damage_concentration(
     target_id: str, amount: int, constitution_save: Callable[[int], SaveRoll]
 ) -> tuple[ConcentrationCheck, int | None]:
-    """Roll once for a positive, completed damage packet and return evidence and LR usage.
+    """Roll one Concentration Saving Throw for a completed positive damage packet.
 
-    The caller supplies the admitted Constitution-save mechanics. The amount includes
-    damage absorbed by temporary HP and is measured after damage defenses.
+    The caller supplies the admitted Constitution saving throw mechanics. The
+    post-defense damage includes damage absorbed by temporary HP. Return
+    the resulting evidence and optional remaining Legendary Resistance.
     """
     dc = concentration_dc(amount)
     roll = constitution_save(dc)

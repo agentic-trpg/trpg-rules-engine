@@ -112,8 +112,9 @@ class EffectExpiryPolicy(EvaluationModel):
 class WorldEffectApplication(EvaluationModel):
     """Bind an effect's elapsed or Long Rest clock to its original invocation.
 
-    Concentration requests a replacement of the caster's current concentration at
-    cast adoption. The host owns the existing group's identity and World clock.
+    A Concentration application proposes replacing the caster's current
+    Concentration at cast adoption. The host owns the existing group's
+    identity and the World Clock.
     """
 
     session_id: str

@@ -1309,7 +1309,7 @@ def _attack_rider_plan(
     sources: AdvantageSources,
     advantage_mode: AdvantageMode,
 ) -> AttackResolutionContext:
-    """Prepare the requested attack rider choices for this resolution context."""
+    """Prepare attack rider facts, including Sneak Attack eligibility and spend status."""
     damage_types: list[str] = []
     if activity.damage.include_base and weapon is not None:
         parts = (
@@ -1375,7 +1375,7 @@ def _apply_on_hit_damage(
     advantage_mode: AdvantageMode,
     source_id_override: str | None = None,
 ) -> int:
-    """Roll base weapon damage + activity parts for one hit target and apply.
+    """Roll and apply damage for one hit, including an eligible Sneak Attack rider.
 
     ``source_id_override`` (C15 Task 7) replaces the default attribution below
     — the Cleave chain passes ``"mastery:cleave"`` so its ``DamageApplied``

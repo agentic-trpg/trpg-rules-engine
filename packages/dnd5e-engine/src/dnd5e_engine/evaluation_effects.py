@@ -100,7 +100,7 @@ class ActionPolicyState(ActionPolicy):
 
 
 class RepeatSaveState(RepeatSaveSpec):
-    """Represent captured repeat-save requirements with explicit wire fields."""
+    """Represent the captured Repeated Saving Throw requirements in the wire contract."""
 
     model_config = EvaluationModel.model_config
     phase: Literal["target_turn_end"] = Field(...)
@@ -181,7 +181,7 @@ class OngoingEffectLifecycleState(EvaluationModel):
 
 
 class EffectState(EvaluationModel):
-    """Describe a supplied active effect independently of authoritative host persistence."""
+    """Describe a supplied active effect and its optional host Effect Instance ID."""
 
     id: str
     name: str

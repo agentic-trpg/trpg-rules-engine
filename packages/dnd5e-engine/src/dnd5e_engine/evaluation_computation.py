@@ -377,14 +377,14 @@ class CombatComputation:
                 self.emit(ev)
 
     def death_save(self, actor_id: str) -> None:
-        """Resolve an eligible death save and capture its resulting stage."""
+        """Resolve an eligible Death Saving Throw and capture its resulting stage."""
         cursor = len(self.events)
         self._death_save(actor_id)
         if len(self.events) != cursor:
             self.sample_stage("death_save_completed", (actor_id,))
 
     def _death_save(self, actor_id: str) -> None:
-        """Resolve an eligible actor's death save with explicit RNG and fold its events."""
+        """Resolve a Death Saving Throw for an eligible actor with the supplied RNG."""
         actor = self.actors[actor_id]
         if (
             actor.entity_type != "Character"
@@ -449,7 +449,7 @@ class CombatComputation:
         start_effect: Callable[["CombatComputation", str], None] | None = None,
         opening: bool = False,
     ) -> None:
-        """Settle one entered Turn using the serial already assigned by its caller."""
+        """Settle Turn Start using the Turn serial already assigned by the caller."""
         if opening:
             self.emit(RoundStarted(round_number=self.state.round_number))
             self.emit(
@@ -510,12 +510,12 @@ class CombatComputation:
         )
 
     def has_terminal_outcome(self) -> bool:
-        """Check whether recorded deaths settle victory or party defeat in the candidate."""
+        """Check whether recorded deaths settle Combat Outcome in the candidate."""
         state = self.state
         return mechanical_outcome(state.party_ids, state.encounter_ids, state.dead_ids) is not None
 
     def _settle_turn_end(self, actor_id: str) -> None:
-        """Fold the actual TurnEnd phase and project its movement consequences."""
+        """Fold Turn End and project its movement consequences."""
         self.emit(
             TurnPhase(actor_id=actor_id, phase="turn_end", round_number=self.state.round_number)
         )
@@ -526,14 +526,18 @@ class CombatComputation:
             self.refresh_movement_remaining(key)
 
     def end_current_turn(self, actor_id: str) -> None:
-        """Settle the entered turn and mark it ended without moving initiative."""
+        """Settle Turn End and record the boundary without advancing Initiative."""
         self._settle_turn_end(actor_id)
         self.state = self.state.model_copy(
             update={"last_ended_turn": (self.state.round_number, actor_id)}
         )
 
     def _handoff(self, actor_id: str) -> str | None:
-        """Settle the outgoing end phase and select the next live initiative entry."""
+        """Settle Turn End and select the next living Initiative entry.
+
+        In the legacy handoff, wrapping Initiative records Combat Round Closure
+        before advancing the round number and emitting the next round's start.
+        """
         self._settle_turn_end(actor_id)
         next_turn = (
             None
@@ -572,7 +576,7 @@ class CombatComputation:
         *,
         initial: bool = False,
     ) -> None:
-        """Resolve entry life, start effects and fresh budgets in that order."""
+        """Run Turn Start in order: Death Saving Throw, start effects and budget refresh."""
         self.emit(TurnStarted(actor_id=next_actor))
         self.emit(
             TurnPhase(actor_id=next_actor, phase="turn_start", round_number=self.state.round_number)

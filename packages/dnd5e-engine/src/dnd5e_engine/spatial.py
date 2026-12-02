@@ -331,8 +331,10 @@ class GridTopology:
         return None if dist is None else dist * self._cell_size_ft
 
     def has_line_of_sight(self, a: str, b: str) -> bool:
-        """SRD 5.2 §Point of Origin — "To block a line, an obstruction must
-        provide Total Cover." Two obstruction sources share one walk:
+        """Test geometric Directed Line of Sight between the supplied cells.
+
+        SRD 5.2 §Point of Origin requires Total Cover to block a line.
+        This grid test uses two obstruction sources:
 
         * ``wall_segments`` — the straight segment between the two cells'
           CENTER points is tested against every wall edge (grid-corner
@@ -361,14 +363,14 @@ class GridTopology:
         return True
 
     def cover_between(self, a: str, b: str, occupied_cells: Iterable[str] = ()) -> CoverDegree:
-        """SRD 5.2 §Cover — the highest cover degree an obstruction on the
-        straight line between ``a`` and ``b`` grants (``none < half <
-        three_quarters < total``). Three sources, one Bresenham walk over the
-        cells strictly between the endpoints:
+        """Return the highest degree of cover from the origin to the target.
+
+        SRD 5.2 §Cover ranks none, Half Cover, Three-Quarters Cover and Total Cover.
+        This calculation visits the cells on the Bresenham ray and includes
+        the target cell for authored cover:
 
         * ``cover_cells`` — host-authored degree per cell. The TARGET's own
-          cell counts (an object in its space covers it); the ORIGIN cell
-          never does. Ruling shared with C22 Task 6 — keep at merge;
+          cell counts (an object in its space covers it). The origin cell is skipped.
         * ``blocked_cells`` — "an object that covers the whole target" ⇒ ``total``;
         * ``occupied_cells`` — "another creature … that covers at least half
           of the target" ⇒ ``half``. The caller passes the cells of every
@@ -376,7 +378,7 @@ class GridTopology:
           those are skipped here defensively as well). Ally or enemy makes no
           difference (rule card: creature cover ignores alignment).
 
-        Empty geometry and no occupants ⇒ ``"none"`` (unchanged behaviour).
+        Empty geometry and no occupants give ``"none"``.
         """
         if not self._in_bounds(a) or not self._in_bounds(b):
             return "none"

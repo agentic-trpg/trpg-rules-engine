@@ -223,28 +223,28 @@ IntentType = Literal[
 
 
 class RoundStarted(BaseModel):
-    """Describe the beginning of a numbered combat round."""
+    """Describe the beginning of a numbered Combat Round."""
 
     type: Literal["round_started"] = "round_started"
     round_number: int
 
 
 class RoundEnded(BaseModel):
-    """Describe the completion of a numbered combat round."""
+    """Mark Combat Round Closure for the given round number."""
 
     type: Literal["round_ended"] = "round_ended"
     round_number: int
 
 
 class TurnStarted(BaseModel):
-    """Identify the actor whose turn has begun."""
+    """Identify the actor at Turn Start."""
 
     type: Literal["turn_started"] = "turn_started"
     actor_id: str
 
 
 class TurnEnded(BaseModel):
-    """Identify the actor whose turn has ended."""
+    """Identify the actor at Turn End."""
 
     type: Literal["turn_ended"] = "turn_ended"
     actor_id: str
@@ -484,7 +484,10 @@ class RollDetail(BaseModel):
 
 
 class SaveRolled(BaseModel):
-    """Carry a saving throw outcome and, for an actual repeat, its effect instance."""
+    """Carry the saving throw outcome and optional Roll Evidence.
+
+    A Repeated Saving Throw can also identify its application by Effect Instance ID.
+    """
 
     type: Literal["save_rolled"] = "save_rolled"
     target_id: str
@@ -664,12 +667,12 @@ class ConditionRemoved(BaseModel):
 
 
 class ConcentrationCheck(BaseModel):
-    """SRD 5.2 §Concentration — the Constitution save a concentrating
-    creature makes when it takes damage (``DC = 10 or half the damage
-    taken, whichever is higher``). Emitted by the orchestrator's
-    concentration-on-damage block; it is the roll's only event (no
-    ``SaveRolled`` accompanies it), so a host counting saves counts both
-    types.
+    """Record a Concentration Saving Throw after positive damage.
+
+    The Constitution saving throw DC is the higher of 10 and half the
+    post-defense damage, rounded down and capped at 30. The shared rule
+    produces this event as the roll's evidence. Consumers counting saving
+    throws should include this event as well as ``SaveRolled``.
     """
 
     type: Literal["concentration_check"] = "concentration_check"

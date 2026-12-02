@@ -1,4 +1,4 @@
-"""Evaluate bounded combat phase transitions using supplied facts."""
+"""Evaluate Turn Start, Turn End and Combat Outcome from supplied facts."""
 
 import copy
 from collections.abc import Callable, Mapping
@@ -54,7 +54,7 @@ _EVALUATION_VERSIONS = get_args(EvaluationVersion)
 
 @dataclass(frozen=True)
 class ActualTurnBoundary:
-    """Identify the host-selected cursor and the fixed input of one phase proposal."""
+    """Identify the host-selected Turn Start or Turn End and its fixed inputs."""
 
     combat_id: str
     actor_id: str
@@ -68,7 +68,7 @@ class ActualTurnBoundary:
 
 
 class TurnEvaluation(TypedDict):
-    """Describe uncommitted fields shared by turn and other operation evaluators."""
+    """Describe uncommitted fields shared by Turn and other operation evaluators."""
 
     status: Literal["accepted", "rejected", "unsupported", "needs_choice"]
     state_delta: StateDelta | None
@@ -84,8 +84,8 @@ class TurnEvaluation(TypedDict):
 class TurnPhaseEvaluation:
     """The guarded proposal, detached candidate and mechanical facts of one phase.
 
-    In the SM-owned flow, a TurnStart includes names of the current conditions
-    whose rules restrict all actions. The host decides when to open its action window.
+    In the SM-owned flow, Turn Start includes current conditions whose rules
+    restrict all actions. The host decides when to open the Action Window.
     """
 
     evaluation: TurnEvaluation
@@ -101,10 +101,11 @@ class TurnPhaseEvaluation:
 def evaluate_combat_outcome(
     snapshot: CombatSnapshot, *, ruleset_binding: RulesetBinding, loader: AssetLoader
 ) -> MechanicalOutcome | None:
-    """Evaluate victory or total party defeat from fixed post-mechanics facts.
+    """Evaluate Combat Outcome from fixed post-mechanics facts.
 
-    Use the accepted candidate after the action or phase. Session policy, elapsed
-    time, and closure effects remain with their separate entry points.
+    Use the accepted candidate after the action or phase to determine victory
+    or total party defeat. Session policy, elapsed time and closure effects
+    remain with their separate entry points.
     """
     snapshot = CombatSnapshot.model_validate(copy.deepcopy(snapshot))
     verify_ruleset(ruleset_binding, loader)
@@ -114,7 +115,7 @@ def evaluate_combat_outcome(
 
 
 def _snapshot_outcome(snapshot: CombatSnapshot) -> MechanicalOutcome | None:
-    """Classify a validated encounter snapshot with the shared terminal rule."""
+    """Classify Combat Outcome from the validated Combat Encounter snapshot."""
     state = snapshot.combat_state
     return mechanical_outcome(
         state.party_ids,
@@ -137,21 +138,21 @@ def evaluate_turn_phase(
     flow_owner: Literal["legacy", "sm"] = "legacy",
     effect_instance_ids: Mapping[EffectIdentity, str] | None = None,
 ) -> TurnPhaseEvaluation:
-    """Resolve one host-selected actual boundary and return its detached proposal.
+    """Resolve one host-selected Turn Start or Turn End and return a detached proposal.
 
     The host supplies the cursor and the serial of its most recently started
-    Turn. A start requires a new serial; an end requires the matching entered
-    serial even when the actor died during or after entry. With flow_owner="sm",
-    opening identifies the first actual Turn and the Round is already opened by
-    the host. Later starts may follow skipped positions or committed time work
-    and use the most recent actual Turn's serial. Only the legacy mode emits
-    the opening Round events and returns flow classifications.
+    Turn. Turn Start requires a new serial. Turn End requires the matching
+    entered serial even when the actor died during or after entry. With
+    flow_owner="sm", opening identifies the first entered Turn, and the
+    host has already opened the Combat Round. Later starts may follow skipped
+    positions or committed time work and use the most recent entered Turn's serial.
+    The legacy mode emits opening Combat Round events and returns flow
+    classifications.
 
-    The SM-owned flow accepts persistent IDs keyed by the snapshot's projected
-    effect identities. When supplied, the map must cover every resolved repeat
-    save whose effect still uses a legacy triple. Exact snapshot IDs take
-    precedence. Omitting the map preserves callers with legacy snapshots that
-    lack persistent IDs.
+    The SM-owned flow accepts an Effect Instance ID map keyed by projected
+    effect identity. A supplied map must cover each Repeated Saving Throw
+    whose effect uses a legacy triple. Exact snapshot IDs take precedence.
+    Legacy callers may omit the map when their snapshots lack persistent IDs.
     """
     snapshot = CombatSnapshot.model_validate(copy.deepcopy(snapshot))
     verify_ruleset(ruleset_binding, loader)
@@ -261,7 +262,7 @@ def _evaluate_host_phase(
     boundary: ActualTurnBoundary,
     effect_instance_ids: Mapping[EffectIdentity, str] | None,
 ) -> TurnEvaluation | TurnPhaseEvaluation:
-    """Compute only the given SM-owned boundary and keep failures uncommitted."""
+    """Evaluate the SM-owned Turn Start or Turn End in isolation."""
     from dnd5e_engine.evaluation_actual_phase import (
         ActualPhaseComputation,
         actual_phase_life_failure,

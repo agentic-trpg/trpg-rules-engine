@@ -1,4 +1,4 @@
-"""One SM-authorized Shield declaration and its persistent scalar AC lifecycle."""
+"""Evaluate an SM-authorized Shield Reaction and the resulting Armor Class effect."""
 
 import random
 from collections import Counter
@@ -122,7 +122,7 @@ def plain_shield(snapshot: CombatSnapshot) -> CombatSnapshot:
 def shield_source_failure(
     snapshot: CombatSnapshot, owner_id: str, source_id: str | None, loader: AssetLoader
 ) -> str | None:
-    """Check source identity and dependencies for the Shield reaction."""
+    """Check source identity and dependencies for the Shield Reaction."""
     actor = next((a for a in snapshot.character_states if a.entity_id == owner_id), None)
     if actor is None:
         return "Shield owner is absent"
@@ -351,7 +351,12 @@ class ShieldComputation(CombatComputation):
         )
 
     def hit_reaction(self, attack: AttackHitContext) -> int:
-        """Resolve a supported hit-triggered reaction against the candidate attack."""
+        """Resolve an eligible Shield Reaction and return Armor Class for the provisional hit.
+
+        A matching declaration with available Reaction and spell slot contributes
+        payment and an effect to the isolated candidate. The attack uses the
+        updated Armor Class to decide its final outcome.
+        """
         from dnd5e_engine.evaluation_spells import spell_event
 
         if not self.state.pending_reactions:

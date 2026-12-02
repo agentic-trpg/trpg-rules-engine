@@ -1,4 +1,4 @@
-"""Roll an independently admitted roster's initiative with a fixed ruleset and RNG."""
+"""Evaluate Initiative for a Combat Encounter from fixed Encounter Membership, rules and RNG."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ D20Face = Annotated[int, Field(ge=1, le=20)]
 
 
 class CombatInitiativeRequest(EvaluationModel):
-    """Fix the participating actors, active mechanics and template associations for one roll.
+    """Supply fixed Encounter Membership, active mechanics and templates for Initiative.
 
     The snapshot contains exactly the admitted participants and their applicable
     conditions/effects. The host supplies current Dexterity, and an explicit
@@ -75,7 +75,7 @@ class CombatInitiativeRequest(EvaluationModel):
 
 
 class InitiativeRoll(EvaluationModel):
-    """Record one participant's modifier authority, raw dice and adopted result.
+    """Record Roll Evidence and modifier provenance for one participant's Initiative.
 
     The base modifier comes from Dexterity or a bound monster stat block.
     The separate signed penalty is contributed by the bound Exhaustion condition.
@@ -108,7 +108,7 @@ class InitiativeRoll(EvaluationModel):
 
 
 class InitiativeTieGroup(EvaluationModel):
-    """Record selection indices into the shrinking list of equally scored actors."""
+    """Record how an Initiative Tie was resolved by sampling the shrinking group."""
 
     total: int
     actor_ids: Annotated[tuple[Identity, ...], Field(min_length=2)]
@@ -136,7 +136,7 @@ class InitiativeTieGroup(EvaluationModel):
 
 
 class CombatInitiativeResult(EvaluationModel):
-    """Return uncommitted initiative evidence and RNG tied to the fixed request."""
+    """Return the uncommitted Initiative order, Roll Evidence, and RNG transition."""
 
     schema_version: EvaluationVersion
     session_id: Identity
@@ -150,7 +150,7 @@ class CombatInitiativeResult(EvaluationModel):
 
     @model_validator(mode="after")
     def validate_order(self) -> Self:
-        """Require the complete ranked roster and exact evidence for each tied total."""
+        """Require the complete ranked roster and the evidence for every Initiative Tie."""
         if not self.rng_transition.state_changed:
             raise ValueError("initiative rolls require an advanced RNG state")
         roll_ids = tuple(roll.actor_id for roll in self.rolls)
@@ -340,11 +340,12 @@ def _initiative_facts(
 def evaluate_combat_initiative(
     request: CombatInitiativeRequest, *, loader: AssetLoader
 ) -> CombatInitiativeResult:
-    """Roll every admitted participant then sample only ties, using one isolated stream.
+    """Roll Initiative for the admitted participants and resolve each Initiative Tie.
 
     Validate fixed inputs and complete the supported modifier/source lookup before
-    restoring the RNG. Stable identities assign the dice to actors; each tied
-    total gets an independent random permutation from the same stream.
+    restoring the RNG. Actor ID order assigns draws to participants. Each tied
+    total gets its own permutation using the same isolated stream. Return the
+    order, Roll Evidence and RNG transition for host adoption.
     """
     request = CombatInitiativeRequest.model_validate(copy.deepcopy(request))
     verify_ruleset(request.ruleset_binding, loader)

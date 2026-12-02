@@ -1,4 +1,4 @@
-"""Evaluate concentration consequences of completed damage from fixed inputs.
+"""Evaluate Concentration consequences of completed damage from fixed inputs.
 
 Combat folds existing supported effect groups through the completed instance hook.
 The separate concentration check returns a decision and RNG evidence to the host, which
@@ -92,7 +92,7 @@ class ConcentrationDamageCheckRequest(EvaluationModel):
 
 
 class ConcentrationDamageCheckResult(EvaluationModel):
-    """One uncommitted concentration decision and its optional Constitution-save evidence."""
+    """Carry an uncommitted Concentration decision and any Concentration Saving Throw evidence."""
 
     target_id: Annotated[str, Field(min_length=1)]
     damage_instance_id: Annotated[str, Field(min_length=1)]
@@ -177,7 +177,7 @@ def _snapshot_concentration_check(
 def evaluate_concentration_damage_check(
     request: ConcentrationDamageCheckRequest, *, loader: AssetLoader
 ) -> ConcentrationDamageCheckResult:
-    """Return an uncommitted check or automatic decision for a settled damage packet.
+    """Return the Concentration Saving Throw or automatic decision for settled damage.
 
     Invalid typed input and rule bindings raise. Unsupported save dependencies carry an
     error and no RNG or rules evidence. An active group and its removal belong to the host.

@@ -35,7 +35,7 @@ def zero_hp_damage(
     damage_after_temp: int,
     processed: frozenset[tuple[str, str]],
 ) -> ZeroHPResult:
-    """One completed damage instance: massive damage, unconsciousness, failures."""
+    """Settle massive damage, unconsciousness or Death Saving Throw failures."""
     hp_max = target.hp_max or target.hp_current
     remainder = damage_after_temp - hp_before if hp_before > 0 else damage_after_temp
     if remainder >= hp_max:
@@ -132,7 +132,7 @@ def healing_balance(current_hp: int, maximum_hp: int, amount: int) -> int:
 
 
 def concentration_dc(damage: int) -> int:
-    """Existing 2024 concentration damage DC, capped at 30."""
+    """Calculate the Concentration Saving Throw DC for damage, capped at 30."""
     if damage <= 0:
         raise ValueError("concentration damage must be positive")
     return min(30, max(10, damage // 2))

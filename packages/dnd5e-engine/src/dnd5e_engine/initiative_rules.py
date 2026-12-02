@@ -8,7 +8,7 @@ from dnd5e_engine.activities.d20 import AdvantageSources, roll_d20_test
 def resolve_initiative_value(
     fixed: int | None, modifier: int, sources: AdvantageSources, surprised: bool, rng: random.Random
 ) -> int:
-    """Use explicit initiative or roll with modifier, advantage sources and surprise."""
+    """Use explicit Initiative or roll with the modifier, advantage sources and surprise."""
     if fixed is not None:
         return fixed
     effective = AdvantageSources(
@@ -19,5 +19,5 @@ def resolve_initiative_value(
 
 
 def initiative_order_key(initiative: int, dexterity: int, entity_id: str) -> tuple[int, int, str]:
-    """Sort by descending initiative, then Dexterity, then stable entity identity."""
+    """Sort by Initiative and break legacy ties by descending Dexterity, then entity ID."""
     return -initiative, -dexterity, entity_id

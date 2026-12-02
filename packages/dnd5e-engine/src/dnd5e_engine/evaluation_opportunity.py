@@ -1,4 +1,4 @@
-"""Bounded authorized weapon OA; draw-free admission and shared resolution."""
+"""Admit an authorized weapon Opportunity Attack before rolling and resolve it with shared rules."""
 
 from dataclasses import dataclass, replace
 
@@ -34,7 +34,7 @@ from dnd5e_engine.types.combat import Combatant
 
 @dataclass(frozen=True)
 class OpportunityPlan:
-    """Retain an admitted opportunity attack and its triggering movement context."""
+    """Retain an admitted Opportunity Attack and its triggering movement context."""
 
     declaration: OpportunityAttackState | OpportunityDeclineState | StatBlockOpportunityAttackState
     weapon: Weapon | None
@@ -237,7 +237,7 @@ def step_reactors(
 def resolve_opportunity(
     computation: CombatComputation, plan: OpportunityPlan, mover_id: str
 ) -> None:
-    """Pay only Reaction; use the original Attack/Damage Activity Resolver."""
+    """Spend Reaction and resolve the Opportunity Attack through the shared Activity Resolver."""
     assert not isinstance(plan.declaration, OpportunityDeclineState)
     assert plan.activity is not None
     owner_id = plan.declaration.owner_id

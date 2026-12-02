@@ -1,4 +1,4 @@
-"""Death-save loop helper for the combat orchestrator.
+"""Resolve Death Saving Throws and track failures from damage at zero HP.
 
 SRD 5.2 §Dying — when a PC drops to 0 HP, at the start of each of their turns
 they roll a d20 with the projected Exhaustion penalty:
@@ -45,7 +45,7 @@ from dnd5e_engine.types.effects import ActiveEffect
 
 @dataclass
 class DeathSaveState:
-    """Mutable state machine for D&D 5e death saving throws.
+    """Track accumulated D&D 5e Death Saving Throw successes and failures.
 
     Designed for host persistence via to_dict / from_dict.
     """
@@ -59,7 +59,7 @@ class DeathSaveState:
     # ------------------------------------------------------------------
 
     def apply_save(self, success: bool, is_critical: bool) -> str:
-        """Apply a death saving throw result.
+        """Apply a Death Saving Throw result.
 
         Returns one of: "critical_success" | "stabilized" | "dead" | "ongoing".
 
@@ -84,7 +84,7 @@ class DeathSaveState:
         return self._check_outcome()
 
     def apply_damage_while_unconscious(self, is_critical: bool) -> str:
-        """Apply death save failures from damage while unconscious.
+        """Apply Death Saving Throw failures from damage while unconscious.
 
         SRD 5.2 "Damage at 0 Hit Points": taking any damage while at 0 HP is
         one Death Saving Throw failure; a Critical Hit is two. (The parameter
@@ -145,7 +145,7 @@ DeathSaveOutcome = str  # "ongoing" | "stabilized" | "dead" | "critical_success"
 
 @dataclass(frozen=True)
 class DeathSaveResult:
-    """Output of a single death-save roll.
+    """Outcome and evidence of one Death Saving Throw.
 
     - ``events``: ordered ``CombatEvent`` list ready to push onto the
       orchestrator queue. ``DeathSaveStarted`` is emitted only on the first
@@ -168,7 +168,7 @@ def _roll_d20(
     effect_advantage: bool = False,
     next_save_disadvantage: bool = False,
 ) -> D20Result:
-    """The death save's D20 Test through the shared primitive (F2c).
+    """Roll the Death Saving Throw's D20 Test through the shared primitive.
 
     SRD §Dying — without a one-use effect, a death saving throw draws one d20.
     A consumed next-save disadvantage clause draws two and keeps the lower.
@@ -193,7 +193,7 @@ def roll_death_save(
     consume_next_save_modifier: Callable[[str], bool] | None = None,
     active_effects: Sequence[ActiveEffect] = (),
 ) -> DeathSaveResult:
-    """Roll a single death save for ``combatant`` and return the resulting
+    """Roll one Death Saving Throw for ``combatant`` and return the resulting
     events + updated combatant state.
 
     The caller supplies any active effects using the shared death-save flag.

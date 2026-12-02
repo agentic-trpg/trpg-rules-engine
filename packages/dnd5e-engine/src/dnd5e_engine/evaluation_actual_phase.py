@@ -1,4 +1,4 @@
-"""Fold the rules of one host-owned actual Turn into a detached candidate."""
+"""Fold one host-selected Turn Start or Turn End into a detached candidate."""
 
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -435,15 +435,15 @@ class ActualPhaseComputation(EffectTurnComputation):
     def resolve_turn_start_effects(
         self, actor_id: str, start_effect: Callable[[CombatComputation, str], None] | None
     ) -> None:
-        """Visit the start only after the entry death save is complete."""
+        """Settle Turn Start effects after any entry Death Saving Throw."""
         self._settle_boundary(actor_id, "turn_start")
 
     def effect_boundary(self, actor_id: str) -> None:
-        """Visit the end for the single Turn selected by the host."""
+        """Settle Turn End for the Turn selected by the host."""
         self._settle_boundary(actor_id, "turn_end")
 
     def _settle_boundary(self, actor_id: str, phase: TurnClockPhase) -> None:
-        """Fold the ordered active entries, including cross-target anchors."""
+        """Settle eligible Turn Start or Turn End effects in their supplied order."""
         if actor_id in self.state.dead_ids:
             return
         burning: dict[str, BurningApplication] = {}
@@ -503,7 +503,12 @@ class ActualPhaseComputation(EffectTurnComputation):
     def _settle_native(
         self, effect: EffectState, key: EffectIdentity, actor_id: str, phase: TurnClockPhase
     ) -> None:
-        """Resolve a due repeat first, then that instance's still-applicable expiry."""
+        """Resolve a due Repeated Saving Throw before the effect's duration expiry.
+
+        Attach the Effect Instance ID when supplied and record the Turn serial
+        so that the same instance cannot roll twice at this boundary. A success
+        expires the instance immediately. A failure can still expire by duration.
+        """
         record = self._native_by_identity[key]
         clock = record.state
         serial = self.state.turn_serial
@@ -835,7 +840,7 @@ class ActualPhaseComputation(EffectTurnComputation):
         )
 
     def damage_completed(self, damage: DamageInstanceContext) -> None:
-        """Test only concentration still maintained after completing this damage."""
+        """Resolve a Concentration Saving Throw for damage once automatic endings are settled."""
         super().damage_completed(damage)
         source = damage.target_id
         if damage.amount <= 0 or source not in self.state.concentration_chain:
@@ -866,7 +871,7 @@ class ActualPhaseComputation(EffectTurnComputation):
         )
 
     def _handoff_progress(self) -> tuple[object, ...]:
-        """Recognize real clock progress across rounds without using the serial alone."""
+        """Detect mechanical handoff progress across Combat Rounds using more than the serial."""
         return (
             *super()._handoff_progress(),
             tuple((clock.identity, clock.remaining_rounds) for clock in self.clocks.values()),

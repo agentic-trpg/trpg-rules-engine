@@ -67,6 +67,7 @@ def phase(
     rng_context=None,
     opening=False,
     flow_owner="legacy",
+    effect_instance_ids=None,
 ):
     return evaluate_turn_phase(
         snapshot or request.state_snapshot,
@@ -79,6 +80,7 @@ def phase(
         loader=loader,
         opening=opening,
         flow_owner=flow_owner,
+        effect_instance_ids=effect_instance_ids,
     )
 
 
@@ -755,6 +757,102 @@ def test_sm_repeat_saves_read_current_passive_bless_against_the_ordered_candidat
         assert save.roll_total == save.natural + rng.randint(1, 4)
     assert end.evaluation["rng_transition"].next_state == RNGState.capture(rng)
     assert end.candidate_state.effect_states[-1] == blessing
+
+
+def test_sm_repeat_saves_attribute_two_instances_of_the_same_application():
+    request, _, _, loader = effect_case(seed=0, dc=30)
+    snapshot = request.state_snapshot
+    state = snapshot.combat_state
+    [effect] = snapshot.effect_states
+    [clock] = state.effect_lifecycles
+    [link] = state.conditions_by_effect
+    instance_ids = ("opaque-second", "opaque-first")
+    effects = tuple(effect.model_copy(update={"effect_instance_id": id_}) for id_ in instance_ids)
+    clocks = tuple(
+        application_clock(e, clock.state.applied_turn_serial, clock.state.applied_round)
+        for e in effects
+    )
+    snapshot = snapshot.model_copy(
+        update={
+            "effect_states": effects,
+            "combat_state": state.model_copy(
+                update={
+                    "effect_lifecycles": clocks,
+                    "conditions_by_effect": tuple(
+                        link.model_copy(update={"identity": c.identity}) for c in clocks
+                    ),
+                }
+            ),
+        }
+    )
+    result = phase(
+        request,
+        loader,
+        request.actor_id,
+        "turn_end",
+        state.turn_serial,
+        snapshot=snapshot,
+        flow_owner="sm",
+        effect_instance_ids={},
+    )
+    assert result.evaluation["status"] == "accepted", result.evaluation["error"]
+    saves = [e for e in result.evaluation["proposed_events"] if isinstance(e, SaveRolled)]
+    assert tuple(save.effect_instance_id for save in saves) == instance_ids
+    rng = request.rng_context.state.restore()
+    for save, id_ in zip(saves, instance_ids, strict=True):
+        assert (save.ability, save.dc, save.succeeded) == ("con", 30, False)
+        assert save.roll_detail.d20.faces == [rng.randint(1, 20)]
+        assert SaveRolled.model_validate_json(save.model_dump_json()).effect_instance_id == id_
+    assert result.evaluation["rng_transition"].next_state == RNGState.capture(rng)
+    assert result.candidate_state.effect_states == effects
+
+
+def test_sm_repeat_saves_bind_legacy_ids_without_changing_candidate_or_rng():
+    request, loader = paired_case(poison_first=True, seed=5)
+    snapshot = request.state_snapshot
+    target = request.actor_id
+    serial = snapshot.combat_state.turn_serial
+    keys = [effect_identity(e) for e in snapshot.effect_states if e.target_id == target]
+    assert len(keys) == 2
+    assert all(len(key) == 3 for key in keys)
+    ids = {keys[1]: "hold-occurrence", keys[0]: "poison-occurrence"}
+    original = phase(request, loader, target, "turn_end", serial, flow_owner="sm")
+    attributed = phase(
+        request, loader, target, "turn_end", serial, flow_owner="sm", effect_instance_ids=ids
+    )
+    assert original.evaluation["status"] == attributed.evaluation["status"] == "accepted"
+    assert attributed.candidate_state == original.candidate_state
+    assert attributed.evaluation["state_delta"] == original.evaluation["state_delta"]
+    assert attributed.evaluation["rng_transition"] == original.evaluation["rng_transition"]
+    original_saves = [
+        e for e in original.evaluation["proposed_events"] if isinstance(e, SaveRolled)
+    ]
+    saves = [e for e in attributed.evaluation["proposed_events"] if isinstance(e, SaveRolled)]
+    assert [e.effect_instance_id for e in saves] == ["poison-occurrence", "hold-occurrence"]
+    assert [e.model_dump(exclude={"effect_instance_id"}) for e in saves] == [
+        e.model_dump() for e in original_saves
+    ]
+
+    for invalid in (
+        {},
+        {keys[0]: "poison-occurrence"},
+        dict.fromkeys(keys, "same-occurrence"),
+        {**ids, (target, "other-effect", "other-source"): "unknown-occurrence"},
+        {**ids, keys[0]: ""},
+    ):
+        refused = phase(
+            request,
+            loader,
+            target,
+            "turn_end",
+            serial,
+            flow_owner="sm",
+            effect_instance_ids=invalid,
+        )
+        assert refused.evaluation["status"] == "unsupported"
+        assert refused.candidate_state is None
+        assert refused.evaluation["state_delta"] is refused.evaluation["rng_transition"] is None
+        assert refused.evaluation["proposed_events"] == ()
 
 
 def test_sm_start_projects_movement_from_effect_with_armor_class_floor():

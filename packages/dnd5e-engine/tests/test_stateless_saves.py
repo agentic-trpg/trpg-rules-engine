@@ -552,6 +552,7 @@ def test_save_failure_is_accepted_and_no_attack_natural_override(seed, dc, natur
     (event,) = result.proposed_events
     assert event.natural == natural
     assert event.succeeded is success
+    assert "effect_instance_id" not in event.model_dump(mode="json")
     assert event.model_dump(exclude={"roll_detail"}) == old.model_dump(exclude={"roll_detail"})
     assert result.rng_transition.next_state == state
 

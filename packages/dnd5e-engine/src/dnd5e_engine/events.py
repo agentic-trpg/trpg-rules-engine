@@ -484,7 +484,7 @@ class RollDetail(BaseModel):
 
 
 class SaveRolled(BaseModel):
-    """Carry the saving throw outcome and directional roll causes."""
+    """Carry a saving throw outcome and, for an actual repeat, its effect instance."""
 
     type: Literal["save_rolled"] = "save_rolled"
     target_id: str
@@ -501,6 +501,9 @@ class SaveRolled(BaseModel):
     advantage_sources: list[AdvantageSource] = Field(default_factory=list)
     disadvantage_sources: list[AdvantageSource] = Field(default_factory=list)
     roll_detail: RollDetail | None = Field(default=None, exclude_if=lambda v: v is None)
+    effect_instance_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda v: v is None
+    )
 
 
 class CheckRolled(BaseModel):

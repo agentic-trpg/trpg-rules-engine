@@ -34,7 +34,7 @@ from dnd5e_engine.evaluation_contracts import (
     RuleEvaluationResult,
 )
 from dnd5e_engine.evaluation_delta import ResourceUpdate, StateDelta, StateDeltaOperation
-from dnd5e_engine.evaluation_effects import EffectState, effect_state
+from dnd5e_engine.evaluation_effects import EffectState
 from dnd5e_engine.evaluation_environmental_contracts import (
     EnvironmentalCreatureTarget,
     EnvironmentalItemTarget,
@@ -70,7 +70,6 @@ from dnd5e_engine.evaluation_spell_saves import (
 from dnd5e_engine.evaluation_spell_termination import WorldSpellEnd, reviewed_invisibility
 from dnd5e_engine.evaluation_state import CharacterStateV2, NonCombatSnapshot
 from dnd5e_engine.evaluation_timed_spells import (
-    _passive_profile,
     exploration_source_failure,
     exploration_spell_reaches,
 )
@@ -86,7 +85,12 @@ from dnd5e_engine.events import (
     IntentSubmitted,
     SpellCast,
 )
-from dnd5e_engine.rules.conditions import conditions_block_actions
+from dnd5e_engine.rules.conditions import (
+    bound_condition_definitions,
+    condition_matches_compiled,
+    conditions_block_actions,
+    project_passive_save_modifiers,
+)
 from dnd5e_engine.spatial import GridTopology
 from dnd5e_engine.specs import GridScene
 from dnd5e_engine.spellcasting import derive_pact_slots, spell_component_metadata
@@ -527,20 +531,35 @@ def _dispel_check(
 
 
 def _is_faerie_save_inert(effect: EffectState, loader: AssetLoader) -> bool:
-    """Keep the reviewed Invisibility overlap whose status adds no save modifier."""
+    """Check the reviewed Invisibility clauses that leave a Faerie Fire save unmodified."""
     prefix = "cast:invisibility:"
     if (
         effect.disabled
         or effect.id != "effect:invisibility"
         or not effect.origin.startswith(prefix)
+        or not effect.origin.removeprefix(prefix).strip()
+        or effect.transfer
+        or effect.changes
+        or effect.action_policy is not None
+        or effect.lifecycle is not None
+        or effect.end_effects
+        or effect.flags.keys() != {"concentration"}
+        or effect.flags["concentration"] is not True
     ):
         return False
-    caster_id = effect.origin.removeprefix(prefix)
     spell = loader.get_spell("invisibility")
-    if not caster_id.strip() or spell is None or not reviewed_invisibility(spell):
+    if (
+        spell is None
+        or not reviewed_invisibility(spell)
+        or len(spell.passive_effects) != 1
+        or effect.statuses != set(spell.passive_effects[0].statuses)
+    ):
         return False
-    _, expected, _ = _passive_profile(spell, target_id=effect.target_id, caster_id=caster_id)
-    return effect.flags.get("concentration") is True and effect == effect_state(expected)
+    statuses = sorted(effect.statuses)
+    definitions = bound_condition_definitions(statuses, loader)
+    return all(condition_matches_compiled(definition) for definition in definitions.values()) and (
+        not any(project_passive_save_modifiers(statuses).values())
+    )
 
 
 def _faerie_plan(

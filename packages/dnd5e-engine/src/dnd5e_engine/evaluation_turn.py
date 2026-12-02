@@ -1,14 +1,14 @@
 """Evaluate bounded combat phase transitions using supplied facts."""
 
 import copy
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import Literal, NotRequired, TypedDict, get_args
 
 from dnd5e_srd_data.loader import AssetLoader
 
-from dnd5e_engine.effect_identity import effect_identity
+from dnd5e_engine.effect_identity import EffectIdentity, effect_identity
 from dnd5e_engine.evaluation_burning import (
     BURNING_EFFECT_ID,
     apply_burning_turn_start,
@@ -135,6 +135,7 @@ def evaluate_turn_phase(
     loader: AssetLoader,
     opening: bool = False,
     flow_owner: Literal["legacy", "sm"] = "legacy",
+    effect_instance_ids: Mapping[EffectIdentity, str] | None = None,
 ) -> TurnPhaseEvaluation:
     """Resolve one host-selected actual boundary and return its detached proposal.
 
@@ -145,6 +146,12 @@ def evaluate_turn_phase(
     the host. Later starts may follow skipped positions or committed time work
     and use the most recent actual Turn's serial. Only the legacy mode emits
     the opening Round events and returns flow classifications.
+
+    The SM-owned flow accepts persistent IDs keyed by the snapshot's projected
+    effect identities. When supplied, the map must cover every resolved repeat
+    save whose effect still uses a legacy triple. Exact snapshot IDs take
+    precedence. Omitting the map preserves callers with legacy snapshots that
+    lack persistent IDs.
     """
     snapshot = CombatSnapshot.model_validate(copy.deepcopy(snapshot))
     verify_ruleset(ruleset_binding, loader)
@@ -162,6 +169,8 @@ def evaluate_turn_phase(
     )
     if flow_owner not in ("legacy", "sm"):
         raise ValueError("unknown combat turn flow owner")
+    if flow_owner == "legacy" and effect_instance_ids is not None:
+        raise ValueError("effect instance IDs require SM-owned turn flow")
     if state.ended:
         refusal = _refuse("rejected", "combat_ended", "combat has ended")
     elif schema_version not in _EVALUATION_VERSIONS:
@@ -211,7 +220,7 @@ def evaluate_turn_phase(
         "start_only" if phase == "turn_start" else "end_only"
     )
     result = (
-        _evaluate_host_phase(snapshot, actor_id, rng_context, loader, boundary)
+        _evaluate_host_phase(snapshot, actor_id, rng_context, loader, boundary, effect_instance_ids)
         if flow_owner == "sm"
         else _evaluate_turn_phases(
             snapshot,
@@ -250,6 +259,7 @@ def _evaluate_host_phase(
     rng_context: RNGContext,
     loader: AssetLoader,
     boundary: ActualTurnBoundary,
+    effect_instance_ids: Mapping[EffectIdentity, str] | None,
 ) -> TurnEvaluation | TurnPhaseEvaluation:
     """Compute only the given SM-owned boundary and keep failures uncommitted."""
     from dnd5e_engine.evaluation_actual_phase import (
@@ -259,8 +269,14 @@ def _evaluate_host_phase(
 
     if failure := actual_phase_life_failure(snapshot, actor_id, loader):
         return _refuse("unsupported", "turn.life_state", failure)
+    if effect_instance_ids is not None and not isinstance(effect_instance_ids, Mapping):
+        return _refuse(
+            "unsupported", "turn.capability", "Effect instance IDs require a keyed mapping"
+        )
     try:
-        computation = ActualPhaseComputation(snapshot, rng_context.state.restore(), loader)
+        computation = ActualPhaseComputation(
+            snapshot, rng_context.state.restore(), loader, effect_instance_ids
+        )
         if boundary.phase == "turn_start":
             computation.start_current_turn(actor_id)
         else:

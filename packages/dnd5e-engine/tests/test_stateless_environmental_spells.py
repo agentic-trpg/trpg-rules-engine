@@ -408,7 +408,7 @@ def _attached_save_effect(slug, caster_id):
     ).model_dump(mode="json")
 
 
-def _faerie_save_loader(wire, *, include_bless=True, items=()):
+def _faerie_save_loader(wire, *, include_bless=True, items=(), additional_spells=()):
     """Bind the fixed cast and every reviewed asset for the supplied save sources."""
     canonical = BundledAssetLoader()
     spells = ["faerie-fire", "bane", "bless"] if include_bless else ["faerie-fire", "bane"]
@@ -427,7 +427,7 @@ def _faerie_save_loader(wire, *, include_bless=True, items=()):
     loader = freeze_ruleset(
         MemoryAssetLoader(
             items=[canonical.get_item("component-pouch"), *items],
-            spells=[canonical.get_spell(slug) for slug in spells],
+            spells=[canonical.get_spell(slug) for slug in (*spells, *additional_spells)],
             classes=[canonical.get_class("druid")],
             traits=[canonical.get_trait("magic-resistance")],
             conditions=[canonical.get_condition(name) for name in sorted(names)],
@@ -435,6 +435,51 @@ def _faerie_save_loader(wire, *, include_bless=True, items=()):
     )
     wire["ruleset_binding"] = ruleset_binding(loader).model_dump(mode="json")
     return loader
+
+
+@pytest.mark.parametrize("variant", ["as_cast", "metadata", "save_modifier"])
+def test_faerie_fire_checks_invisibility_rules_independently_of_instance_identity(
+    monkeypatch, variant
+):
+    """An applied Invisibility leaves the save unchanged unless its rules are altered."""
+    invisible_spell = BundledAssetLoader().get_spell("invisibility")
+    invisible_wire, invisible_loader = spell_wire(invisible_spell, caster_level=5)
+    invisible_result = execute(_request(invisible_wire), invisible_loader)
+    assert invisible_result.status == "accepted", invisible_result.error
+    effect = invisible_result.state_delta.operations[-1].value.effect.model_dump(mode="json")
+    assert effect["effect_instance_id"]
+
+    wire, _ = _faerie_wire()
+    snapshot = wire["state_snapshot"]
+    snapshot["character_states"][1]["conditions"] = [condition("invisible").model_dump(mode="json")]
+    loader = _faerie_save_loader(wire, additional_spells=("invisibility",))
+    baseline = execute(_request(wire), loader)
+    assert baseline.status == "accepted", baseline.error
+
+    snapshot["effect_states"] = [effect]
+    if variant == "metadata":
+        effect["name"] = "Revised display name"
+        effect["duration"]["seconds"] = 120
+    if variant == "save_modifier":
+        effect["changes"] = _attached_save_effect("bless", "save-caster")["changes"]
+        monkeypatch.setattr(RNGState, "restore", lambda *a: pytest.fail("preflight accessed RNG"))
+
+    request = _request(wire)
+    result = execute(request, loader)
+    if variant == "save_modifier":
+        assert (result.status, result.error.code) == ("unsupported", "spell.visual_targets")
+        assert "unsupported save effect modifiers" in result.error.reason
+        assert result.proposed_events == ()
+        assert result.rng_transition is None
+        assert result.state_delta is None
+    else:
+        assert result.status == "accepted", result.error
+        assert result.proposed_events == baseline.proposed_events
+        assert result.rng_transition == baseline.rng_transition
+        assert result.state_delta == baseline.state_delta
+        RuleEvaluationResult.model_validate_json(result.model_dump_json()).verify_request(
+            request, loader=loader
+        )
 
 
 @pytest.mark.parametrize("held", [False, True])

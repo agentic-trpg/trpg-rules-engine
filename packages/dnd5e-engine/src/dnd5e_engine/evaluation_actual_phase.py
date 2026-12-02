@@ -1,6 +1,6 @@
 """Fold the rules of one host-owned actual Turn into a detached candidate."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from random import Random
 from typing import cast
@@ -186,11 +186,18 @@ def _matches_bound_activity(effect: EffectState, loader: AssetLoader) -> bool:
 class ActualPhaseComputation(EffectTurnComputation):
     """Resolve the live effect list in authority order for one actual boundary."""
 
-    def __init__(self, snapshot: CombatSnapshot, rng: Random, loader: AssetLoader) -> None:
+    def __init__(
+        self,
+        snapshot: CombatSnapshot,
+        rng: Random,
+        loader: AssetLoader,
+        effect_instance_ids: Mapping[EffectIdentity, str] | None,
+    ) -> None:
         """Retain exact effect, clock and owner references in an isolated candidate."""
         super().__init__(snapshot, rng)
         self.loader = loader
         self._effects_by_identity = {effect_identity(effect): effect for effect in self.effects}
+        self._effect_instance_ids = self._bind_effect_instance_ids(effect_instance_ids)
         self._effects_by_target: dict[str, dict[EffectIdentity, EffectState]] = {}
         for identity, effect in self._effects_by_identity.items():
             self._effects_by_target.setdefault(effect.target_id, {})[identity] = effect
@@ -200,6 +207,28 @@ class ActualPhaseComputation(EffectTurnComputation):
         self.follow_ups: list[EffectFollowUpCreate] = []
         self.shield_edits: dict[EffectIdentity, ShieldStateTransition] = {}
         self._check_references()
+
+    def _bind_effect_instance_ids(
+        self, projected: Mapping[EffectIdentity, str] | None
+    ) -> dict[EffectIdentity, str] | None:
+        """Verify supplied IDs against the fixed projection and keep them out of mechanics."""
+        if projected is None:
+            return None
+        bindings = dict(projected)
+        owners: dict[str, EffectIdentity] = {
+            key[3]: key for key in self._effects_by_identity if len(key) == 4
+        }
+        for key, instance_id in bindings.items():
+            if (
+                key not in self._effects_by_identity
+                or not isinstance(instance_id, str)
+                or not instance_id
+                or (len(key) == 4 and key[3] != instance_id)
+                or owners.get(instance_id, key) != key
+            ):
+                raise ValueError("Effect instance ID differs from the fixed effect projection")
+            owners[instance_id] = key
+        return bindings
 
     def _check_references(self) -> None:
         """Verify scheduling and condition references independently of the due rule."""
@@ -489,7 +518,14 @@ class ActualPhaseComputation(EffectTurnComputation):
             app = clock.application
             assert app.save_ability is not None
             assert app.save_dc is not None
+            instance_id = effect.effect_instance_id
+            if instance_id is None and self._effect_instance_ids is not None:
+                instance_id = self._effect_instance_ids.get(key)
+                if instance_id is None:
+                    raise ValueError("Repeat save requires its persistent effect instance ID")
             event = self._save(actor_id, app.save_ability, app.save_dc, app.is_magical)
+            if instance_id is not None:
+                event = event.model_copy(update={"effect_instance_id": instance_id})
             updated = record.model_copy(update={"state": clock.repeated(serial)})
             self._native_by_identity[key] = updated
             self.state = self.state.model_copy(

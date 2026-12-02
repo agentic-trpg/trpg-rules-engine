@@ -9,6 +9,8 @@ Setups mirror ``tests/e2e/test_c05_spatial.py``'s idioms (single-cell
 
 from __future__ import annotations
 
+from dnd5e_srd_data import MemoryAssetLoader
+
 from dnd5e_engine import PlayerIntent
 from dnd5e_engine.events import (
     ActorMoved,
@@ -18,6 +20,7 @@ from dnd5e_engine.events import (
     MoveFailed,
     SaveRolled,
 )
+from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.orchestrator import _get_live, start_combat, submit_player_intent
 from dnd5e_engine.specs import EncounterMemberSpec, GridScene, PartyMemberSpec
 from tests.e2e.harness import cell, events_of, grid_scene, run_async
@@ -305,9 +308,6 @@ def test_c16_s04_creature_standing_between_attacker_and_target_grants_half_cover
     combatant occupancy, so an interposed creature grants zero cover
     today (same-seed A/B: identical roll, identical hit).
     """
-    from dnd5e_srd_data import MemoryAssetLoader
-
-    from dnd5e_engine.lib_loader import set_lib_loader_for_tests
     from tests.test_orchestrator_gating_typed import _ranged_weapon
 
     def _party():
@@ -336,9 +336,6 @@ def test_c16_s04_creature_standing_between_attacker_and_target_grants_half_cover
         )
 
     async def _run(encounter):
-        set_lib_loader_for_tests(
-            MemoryAssetLoader(items=[_ranged_weapon(slug="longbow", normal=30, long=120)])
-        )
         start = await start_combat(
             session_id="e2e-c16-s04",
             party=_party(),
@@ -354,7 +351,9 @@ def test_c16_s04_creature_standing_between_attacker_and_target_grants_half_cover
         )
         return live
 
-    live_a = run_async(_run([_foe()]))
+    loader = MemoryAssetLoader(items=[_ranged_weapon(slug="longbow", normal=30, long=120)])
+    with scoped_lib_loader(loader):
+        live_a = run_async(_run([_foe()]))
     rolled_a = next(e for e in events_of(live_a, AttackRolled) if e.target_id == "mon:foe")
 
     blocker = EncounterMemberSpec(
@@ -367,7 +366,8 @@ def test_c16_s04_creature_standing_between_attacker_and_target_grants_half_cover
         ac=10,
         zone_id=cell(1, 0),
     )
-    live_b = run_async(_run([_foe(), blocker]))
+    with scoped_lib_loader(loader):
+        live_b = run_async(_run([_foe(), blocker]))
     rolled_b = next(e for e in events_of(live_b, AttackRolled) if e.target_id == "mon:foe")
 
     assert rolled_a.roll_total == rolled_b.roll_total
@@ -387,16 +387,10 @@ def test_c16_s05_blocked_cell_blocks_los_and_wall_blocks_corner_cutting():
     ``blocked_cells``; ``_neighbors`` offers all 8 directions
     unconditionally with no corner-cutting guard.
     """
-    from dnd5e_srd_data import MemoryAssetLoader
-
-    from dnd5e_engine.lib_loader import set_lib_loader_for_tests
     from tests.test_orchestrator_gating_typed import _ranged_weapon
 
     # Part A — a blocked cell (no wall) should block line of sight.
     async def _run_a():
-        set_lib_loader_for_tests(
-            MemoryAssetLoader(items=[_ranged_weapon(slug="longbow", normal=30, long=120)])
-        )
         start = await start_combat(
             session_id="e2e-c16-s05-a",
             party=[
@@ -433,7 +427,9 @@ def test_c16_s05_blocked_cell_blocks_los_and_wall_blocks_corner_cutting():
         )
         return live
 
-    live_a = run_async(_run_a())
+    loader = MemoryAssetLoader(items=[_ranged_weapon(slug="longbow", normal=30, long=120)])
+    with scoped_lib_loader(loader):
+        live_a = run_async(_run_a())
     attack_failed_a = events_of(live_a, AttackFailed)
     assert attack_failed_a, "blocked cell should block LoS and reject the ranged attack"
     assert attack_failed_a[0].reason == "out_of_range"
@@ -441,7 +437,6 @@ def test_c16_s05_blocked_cell_blocks_los_and_wall_blocks_corner_cutting():
 
     # Part B — a diagonal step that would cut a wall's corner is rejected.
     async def _run_b():
-        set_lib_loader_for_tests(MemoryAssetLoader())
         start = await start_combat(
             session_id="e2e-c16-s05-b",
             party=[
@@ -482,7 +477,8 @@ def test_c16_s05_blocked_cell_blocks_los_and_wall_blocks_corner_cutting():
         )
         return live
 
-    live_b = run_async(_run_b())
+    with scoped_lib_loader(MemoryAssetLoader()):
+        live_b = run_async(_run_b())
     move_failed_b = events_of(live_b, MoveFailed)
     assert move_failed_b, "diagonal step cutting the wall's corner should be rejected"
     assert not events_of(live_b, ActorMoved)
@@ -503,9 +499,6 @@ def test_c16_s06_multicell_move_succeeds_with_terrain_cost_or_fails_unreachable_
     exist on ``MoveFailed.reason`` yet, and occupied-cell entry is
     unchecked entirely.
     """
-    from dnd5e_srd_data import MemoryAssetLoader
-
-    from dnd5e_engine.lib_loader import set_lib_loader_for_tests
 
     def _hero():
         return PartyMemberSpec(
@@ -531,7 +524,6 @@ def test_c16_s06_multicell_move_succeeds_with_terrain_cost_or_fails_unreachable_
         )
 
     async def _run(grid_scene_obj, encounter, target_zone_id):
-        set_lib_loader_for_tests(MemoryAssetLoader())
         start = await start_combat(
             session_id="e2e-c16-s06",
             party=[_hero()],
@@ -548,13 +540,15 @@ def test_c16_s06_multicell_move_succeeds_with_terrain_cost_or_fails_unreachable_
         return live
 
     # Run A — succeeds with a difficult-terrain leg, single intent to (3,0).
-    live_a = run_async(
-        _run(
-            GridScene(width=10, height=10, difficult_terrain_cells=[cell(2, 0)]),
-            [_occupant()],
-            cell(3, 0),
+    loader = MemoryAssetLoader()
+    with scoped_lib_loader(loader):
+        live_a = run_async(
+            _run(
+                GridScene(width=10, height=10, difficult_terrain_cells=[cell(2, 0)]),
+                [_occupant()],
+                cell(3, 0),
+            )
         )
-    )
     moved_a = events_of(live_a, ActorMoved)
     assert moved_a
     assert moved_a[-1].to_zone == cell(3, 0)
@@ -578,14 +572,16 @@ def test_c16_s06_multicell_move_succeeds_with_terrain_cost_or_fails_unreachable_
             {"x1": 3, "y1": -2, "x2": 3, "y2": 3},
         ],
     )
-    live_b = run_async(_run(boxed, [_occupant()], cell(9, 9)))
+    with scoped_lib_loader(loader):
+        live_b = run_async(_run(boxed, [_occupant()], cell(9, 9)))
     failed_b = events_of(live_b, MoveFailed)
     assert failed_b
     assert failed_b[0].reason == "unreachable"
     assert live_b.actor_zone["char:hero"] == cell(0, 0)
 
     # Run C — occupied destination (mon:occupant's own cell).
-    live_c = run_async(_run(GridScene(width=10, height=10), [_occupant()], cell(4, 0)))
+    with scoped_lib_loader(loader):
+        live_c = run_async(_run(GridScene(width=10, height=10), [_occupant()], cell(4, 0)))
     failed_c = events_of(live_c, MoveFailed)
     assert failed_c
     assert live_c.actor_zone["char:hero"] == cell(0, 0)
@@ -690,9 +686,6 @@ def test_c16_s08_target_in_darkness_without_darkvision_grants_attack_disadvantag
     single d20 and the dark run at Disadvantage. Before C16b the scene
     had geometry fields only and both runs resolved identically.
     """
-    from dnd5e_srd_data import MemoryAssetLoader
-
-    from dnd5e_engine.lib_loader import set_lib_loader_for_tests
     from tests.test_orchestrator_gating_typed import _ranged_weapon
 
     def _hero_kwargs() -> dict:
@@ -719,9 +712,6 @@ def test_c16_s08_target_in_darkness_without_darkvision_grants_attack_disadvantag
         )
 
     async def _run(grid_kwargs: dict):
-        set_lib_loader_for_tests(
-            MemoryAssetLoader(items=[_ranged_weapon(slug="longbow", normal=30, long=120)])
-        )
         start = await start_combat(
             session_id="e2e-c16-s08",
             party=[PartyMemberSpec(**_hero_kwargs())],
@@ -740,11 +730,14 @@ def test_c16_s08_target_in_darkness_without_darkvision_grants_attack_disadvantag
         )
         return live
 
-    live_a = run_async(_run(dict(width=10, height=10)))
+    loader = MemoryAssetLoader(items=[_ranged_weapon(slug="longbow", normal=30, long=120)])
+    with scoped_lib_loader(loader):
+        live_a = run_async(_run(dict(width=10, height=10)))
     rolled_a = next(e for e in events_of(live_a, AttackRolled) if e.target_id == "mon:foe")
 
     dark_kwargs = dict(width=10, height=10, lighting={cell(4, 0): "dark"})
-    live_b = run_async(_run(dark_kwargs))
+    with scoped_lib_loader(loader):
+        live_b = run_async(_run(dark_kwargs))
     rolled_b = next(e for e in events_of(live_b, AttackRolled) if e.target_id == "mon:foe")
 
     assert rolled_a.advantage == "normal"

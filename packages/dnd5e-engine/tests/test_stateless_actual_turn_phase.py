@@ -31,6 +31,7 @@ from dnd5e_engine.evaluation_state import (
 )
 from dnd5e_engine.evaluation_turn import evaluate_combat_outcome, evaluate_turn_phase
 from dnd5e_engine.events import (
+    ConditionRemoved,
     DamageApplied,
     Death,
     DeathSaveRolled,
@@ -807,15 +808,21 @@ def test_sm_repeat_saves_attribute_two_instances_of_the_same_application():
     assert result.candidate_state.effect_states == effects
 
 
-def test_sm_repeat_saves_bind_legacy_ids_without_changing_candidate_or_rng():
-    request, loader = paired_case(poison_first=True, seed=5)
+@pytest.mark.parametrize("poison_first", [False, True])
+def test_sm_repeat_saves_bind_legacy_ids_without_changing_candidate_or_rng(poison_first):
+    request, loader = paired_case(poison_first=poison_first, seed=5)
     snapshot = request.state_snapshot
     target = request.actor_id
     serial = snapshot.combat_state.turn_serial
     keys = [effect_identity(e) for e in snapshot.effect_states if e.target_id == target]
     assert len(keys) == 2
     assert all(len(key) == 3 for key in keys)
-    ids = {keys[1]: "hold-occurrence", keys[0]: "poison-occurrence"}
+    first_id, second_id = (
+        ("poison-occurrence", "hold-occurrence")
+        if poison_first
+        else ("hold-occurrence", "poison-occurrence")
+    )
+    ids = dict(zip(keys, (first_id, second_id), strict=True))
     original = phase(request, loader, target, "turn_end", serial, flow_owner="sm")
     attributed = phase(
         request, loader, target, "turn_end", serial, flow_owner="sm", effect_instance_ids=ids
@@ -827,15 +834,33 @@ def test_sm_repeat_saves_bind_legacy_ids_without_changing_candidate_or_rng():
     original_saves = [
         e for e in original.evaluation["proposed_events"] if isinstance(e, SaveRolled)
     ]
-    saves = [e for e in attributed.evaluation["proposed_events"] if isinstance(e, SaveRolled)]
-    assert [e.effect_instance_id for e in saves] == ["poison-occurrence", "hold-occurrence"]
+    entries = [
+        event
+        for event in attributed.evaluation["proposed_events"]
+        if isinstance(event, (SaveRolled, EffectExpired, ConditionRemoved))
+    ]
+    first_save, expiry, removal, second_save = entries
+    assert isinstance(first_save, SaveRolled)
+    assert isinstance(second_save, SaveRolled)
+    assert isinstance(expiry, EffectExpired)
+    assert expiry.identity == keys[0]
+    assert expiry.reason == "save_succeeded"
+    assert isinstance(removal, ConditionRemoved)
+    assert (removal.target_id, removal.condition) == (
+        target,
+        "poisoned" if poison_first else "paralyzed",
+    )
+    saves = [first_save, second_save]
+    assert [e.effect_instance_id for e in saves] == [first_id, second_id]
+    assert [e.natural for e in saves] == [20, 9]
+    assert [e.succeeded for e in saves] == [True, False]
     assert [e.model_dump(exclude={"effect_instance_id"}) for e in saves] == [
         e.model_dump() for e in original_saves
     ]
 
     for invalid in (
         {},
-        {keys[0]: "poison-occurrence"},
+        {keys[0]: first_id},
         dict.fromkeys(keys, "same-occurrence"),
         {**ids, (target, "other-effect", "other-source"): "unknown-occurrence"},
         {**ids, keys[0]: ""},

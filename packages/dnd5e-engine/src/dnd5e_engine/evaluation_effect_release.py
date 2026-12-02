@@ -7,7 +7,7 @@ from dnd5e_srd_data.loader import AssetLoader
 
 from dnd5e_engine.activities.passive_stats import CombatantMovementModes
 from dnd5e_engine.concentration_rules import concentration_anchor, concentration_max_rounds
-from dnd5e_engine.effect_lifecycle import EffectIdentity
+from dnd5e_engine.effect_identity import EffectIdentity, effect_identity
 from dnd5e_engine.evaluation_concentration import hold_person_member_failure
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload, RuleEvaluationRequest
 from dnd5e_engine.evaluation_delta import (
@@ -19,7 +19,7 @@ from dnd5e_engine.evaluation_delta import (
     StateDelta,
     StateDeltaOperation,
 )
-from dnd5e_engine.evaluation_effects import effect_state
+from dnd5e_engine.evaluation_effects import EffectState, effect_state
 from dnd5e_engine.evaluation_projection import EvaluationInvariantError
 from dnd5e_engine.evaluation_rng import RNGTransition
 from dnd5e_engine.evaluation_ruleset import get_default_ruleset
@@ -61,6 +61,7 @@ def _selected_effects(
     chain: tuple[EffectIdentity, ...],
     rounds: int,
     loader: AssetLoader,
+    supplied: dict[EffectIdentity, EffectState],
 ) -> tuple[EffectLifecycleUpdate, ...] | str:
     """Validate the complete selected source graph and build guarded removals."""
     state = snapshot.combat_state
@@ -86,7 +87,6 @@ def _selected_effects(
         return "selected concentration has an unsupported dependent reference"
 
     anchor = effect_state(concentration_anchor(spell, source))
-    supplied = {(e.target_id, e.id, e.origin): e for e in snapshot.effect_states}
     owned = {
         identity
         for identity, effect in supplied.items()
@@ -202,9 +202,9 @@ def _condition_changes(
 def evaluate_effect_release(request: RuleEvaluationRequest, loader: AssetLoader) -> TurnEvaluation:
     """Propose the acting caster's release with no resource spend, turn step or RNG draw.
 
-    A closed group and its condition attachments are required. Retained providers
-    are kept in the supplied snapshot, including another origin for the same status.
-    Returned Delta and event evidence remain uncommitted.
+    A closed group and its condition attachments are required. Match each effect
+    and attachment by full identity. Retained effects can continue providing the
+    same projected condition. Returned Delta and event evidence remain uncommitted.
     """
     snapshot, intent = request.state_snapshot, request.payload
     if not isinstance(snapshot, CombatSnapshot) or not isinstance(intent, CombatIntentPayload):
@@ -269,18 +269,17 @@ def evaluate_effect_release(request: RuleEvaluationRequest, loader: AssetLoader)
             error=None,
         )
 
-    member_removals = _selected_effects(snapshot, caster, tuple(chain), rounds, loader)
+    supplied = {effect_identity(effect): effect for effect in snapshot.effect_states}
+    member_removals = _selected_effects(snapshot, caster, tuple(chain), rounds, loader, supplied)
     if isinstance(member_removals, str):
         return _refuse("unsupported", "concentration.graph", member_removals)
 
     selected = set(chain)
-    supplied = {(e.target_id, e.id, e.origin): e for e in snapshot.effect_states}
     affected_keys = {r.identity[:2] for r in member_removals if r.expected_lineage.statuses}
     retained: dict[tuple[str, str], set[str]] = {}
     retained_identities: set[EffectIdentity] = set()
     for link in state.conditions_by_effect:
-        target_id, effect_id, _ = link.identity
-        key = target_id, effect_id
+        key = link.identity[:2]
         if link.identity in selected or key not in affected_keys:
             continue
         effect = supplied.get(link.identity)
@@ -297,7 +296,8 @@ def evaluate_effect_release(request: RuleEvaluationRequest, loader: AssetLoader)
     conditions: list[StateDeltaOperation] = []
     events: list[CombatEvent] = [IntentSubmitted(actor_id=source, intent_type="drop_concentration")]
     for removal in member_removals:
-        target_id, effect_id, origin = removal.identity
+        effect = removal.expected_effect
+        target_id, effect_id = effect.target_id, effect.id
         statuses = removal.expected_lineage.statuses
         events.extend(
             (
@@ -305,8 +305,9 @@ def evaluate_effect_release(request: RuleEvaluationRequest, loader: AssetLoader)
                 EffectExpired(
                     target_id=target_id,
                     effect_id=effect_id,
-                    origin=origin,
+                    origin=effect.origin,
                     reason="concentration_drop",
+                    effect_instance_id=effect.effect_instance_id,
                 ),
             )
         )

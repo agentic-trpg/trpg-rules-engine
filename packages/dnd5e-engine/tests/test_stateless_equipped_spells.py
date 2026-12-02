@@ -12,6 +12,7 @@ from dnd5e_srd_data.schema.spell import SpellComponent
 from dnd5e_engine import evaluation_spells
 from dnd5e_engine import orchestrator as orch
 from dnd5e_engine.evaluation_contracts import CombatIntentPayload
+from dnd5e_engine.evaluation_healing_execution import PreparedHealing
 from dnd5e_engine.evaluation_rng import RNGState
 from dnd5e_engine.evaluation_ruleset import ruleset_binding
 from dnd5e_engine.evaluation_snapshot import capture_combat_snapshot
@@ -23,7 +24,7 @@ from tests.test_stateless_attack import execute, pass_after_attack
 from tests.test_stateless_damage_spell import CLERIC_KNOWN
 from tests.test_stateless_equipped_class_attack import equipped_case
 from tests.test_stateless_item_closure_core import isolate
-from tests.test_stateless_spell_feature import apply_healing
+from tests.test_stateless_spell_feature import apply_healing, legacy_healing_evidence
 from tests.turn_event_oracle import with_round_ends
 
 
@@ -122,7 +123,7 @@ def test_equipped_spell_complete_legacy_and_independent(spell, npc, seed, weapon
         == request.state_snapshot.combat_state.movement_ledgers
     )
     passed, legacy_events = pass_after_attack(request, result, spell_after, loader)
-    assert legacy_events == with_round_ends(live.event_log)
+    assert legacy_healing_evidence(legacy_events) == with_round_ends(live.event_log)
     assert result.rng_transition.next_state == RNGState.capture(live.rng)
     after = apply_healing(spell_after, passed)
     assert after == capture_combat_snapshot(
@@ -141,10 +142,11 @@ def test_equipped_spell_complete_legacy_and_independent(spell, npc, seed, weapon
     assert not cast.material_consumed
     assert cast.material_cost_gp == 0
     if spell == "cure-wounds":
-        amount = independent.randint(1, 8) + independent.randint(1, 8) + 3
-        assert next(
-            e.amount for e in result.proposed_events if isinstance(e, HealingApplied)
-        ) == min(20, amount)
+        dice = [independent.randint(1, 8) for _ in range(2)]
+        healing = next(e for e in result.proposed_events if isinstance(e, HealingApplied))
+        assert healing.amount == min(20, sum(dice) + 3)
+        assert healing.roll_detail is not None
+        assert [die.face for die in healing.roll_detail.dice] == dice
         assert after.character_states[0].spell_slots == {1: 1}
     else:
         damage = independent.randint(1, 8)  # Original resolver rolls damage before the Save.
@@ -227,7 +229,7 @@ def test_equipped_spell_pass_reset_same_weapon_attack(spell, npc, monkeypatch):
         resource_state=snapshot.resource_state,
         casting_state=snapshot.casting_state,
     )
-    assert tuple(events) == with_round_ends(live.event_log)
+    assert legacy_healing_evidence(events) == with_round_ends(live.event_log)
     assert rng.state == RNGState.capture(live.rng)
 
 
@@ -395,13 +397,18 @@ def test_equipped_cast_replay_and_actual_resolver_fault(spell, cancel, monkeypat
         apply_healing(after, result)
     with pytest.raises(AssertionError):
         apply_healing(request.state_snapshot, result, world_version=8)
-    real = evaluation_spells.resolve_activity
+    owner, method = (
+        (PreparedHealing, "execute")
+        if spell == "cure-wounds"
+        else (evaluation_spells, "resolve_activity")
+    )
+    real = getattr(owner, method)
 
-    def fault(activity, context):
-        real(activity, context)
+    def fault(*args, **kwargs):
+        real(*args, **kwargs)
         raise asyncio.CancelledError() if cancel else RuntimeError("after actual spell")
 
-    monkeypatch.setattr(evaluation_spells, "resolve_activity", fault)
+    monkeypatch.setattr(owner, method, fault)
     with pytest.raises(asyncio.CancelledError if cancel else RuntimeError):
         execute(request, loader)
     assert request == before

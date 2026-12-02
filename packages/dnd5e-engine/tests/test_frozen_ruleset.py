@@ -120,7 +120,7 @@ def test_default_identity_matches_reviewed_canonical_digest():
     fixed = rules.get_default_ruleset()
     assert fixed.binding == rules.ruleset_binding(BundledAssetLoader())
     assert fixed.binding.data_revision == (
-        "sha256:b9a0819bc570b681ecefb0924781d5074d72a86f7c277254d2b7a6d105004aa6"
+        "sha256:332acdd355bab6f21b5045ff42ad0c18e57db7e12764f00d9a940e9040da3ccd"
     )
 
 
@@ -158,9 +158,9 @@ def test_default_uuid_collision_does_not_publish_and_retry_after_correction_succ
     original_compute = rules._compute_binding
     computed = []
 
-    def compute(loader):
+    def compute(loader, *args, **kwargs):
         computed.append(loader)
-        return original_compute(loader)
+        return original_compute(loader, *args, **kwargs)
 
     monkeypatch.setattr(rules, "_compute_binding", compute)
     for _ in range(2):

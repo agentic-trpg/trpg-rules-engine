@@ -510,7 +510,9 @@ def test_legacy_stateless_complete_delta_events_and_rng(seed, ac, hp, temp_hp, d
     assert result == execute(request)
     assert request == before
     assert registered == orch._REGISTRY
-    assert RuleEvaluationResult.model_validate_json(result.model_dump_json()) == result
+    restored = RuleEvaluationResult.model_validate_json(result.model_dump_json())
+    assert restored.candidate_state is None
+    assert restored == result.model_copy(update={"candidate_state": None})
     assert result.read_set[0].version == 7
     assert any(isinstance(e, AttackRolled) for e in result.proposed_events)
 

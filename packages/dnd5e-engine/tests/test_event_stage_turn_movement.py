@@ -21,13 +21,14 @@ from tests.test_stateless_turn import turn_case
 
 
 def capture(monkeypatch, request, loader=None):
-    name = "evaluate_turn" if request.payload.intent_type == "pass" else "evaluate_movement"
+    is_pass = request.payload.intent_type == "pass"
+    name = "evaluate_turn_candidate" if is_pass else "evaluate_movement"
     original = getattr(evaluation, name)
     captured = []
 
     def run(*args, **kwargs):
         outcome = original(*args, **kwargs)
-        captured.append(outcome)
+        captured.append(outcome.evaluation if is_pass else outcome)
         return outcome
 
     monkeypatch.setattr(evaluation, name, run)

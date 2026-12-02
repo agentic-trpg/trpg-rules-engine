@@ -300,6 +300,7 @@ def test_exported_schema_requires_stages_and_advertises_versioned_protocols(mode
         "engine-evaluation/47",
         "engine-evaluation/48",
         "engine-evaluation/49",
+        "engine-evaluation/50",
     ]
     assert (
         schema["$defs"]["EventStageFacts"]["properties"]["schema_version"]["const"]

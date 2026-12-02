@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 
+from dnd5e_srd_data.loader import BundledAssetLoader
 from dnd5e_srd_data.schema.monster import MonsterTraitMechanic
 
+from dnd5e_engine.lib_loader import scoped_lib_loader
 from dnd5e_engine.orchestrator import _get_live, start_combat
 from dnd5e_engine.spatial import cell_id
 from dnd5e_engine.specs import EncounterMemberSpec, GridScene, PartyMemberSpec
@@ -42,7 +44,8 @@ def _start(slug: str | None):
         )
         return _get_live(start.handle)
 
-    return asyncio.run(_run())
+    with scoped_lib_loader(BundledAssetLoader()):
+        return asyncio.run(_run())
 
 
 def test_pit_fiend_hydrates_magic_and_legendary_resistance():

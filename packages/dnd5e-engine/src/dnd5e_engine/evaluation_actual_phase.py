@@ -127,13 +127,13 @@ def actual_phase_life_failure(
 
 def _matches_bound_activity(effect: EffectState, loader: AssetLoader) -> bool:
     """Match an ordinary due application to the bound activity and exact passive template."""
-    app = effect.lifecycle
-    assert app is not None
+    application = effect.lifecycle
+    assert application is not None
     asset: Spell | Item | None
-    if app.source_kind == "spell":
-        asset = loader.get_spell(app.source_slug)
-    elif app.source_kind == "item":
-        asset = loader.get_item(app.source_slug)
+    if application.source_kind == "spell":
+        asset = loader.get_spell(application.source_slug)
+    elif application.source_kind == "item":
+        asset = loader.get_item(application.source_slug)
     else:
         return False
     if asset is None:
@@ -141,39 +141,39 @@ def _matches_bound_activity(effect: EffectState, loader: AssetLoader) -> bool:
     activities = [
         activity
         for activity in asset.activities
-        if isinstance(activity, _ActivityBaseWithEffects) and activity.id == app.activity_id
+        if isinstance(activity, _ActivityBaseWithEffects) and activity.id == application.activity_id
     ]
     if len(activities) != 1:
         return False
     (activity,) = activities
-    if app.spec.repeat_save is not None and (
+    if application.spec.repeat_save is not None and (
         not isinstance(activity, SaveActivity)
-        or app.save_ability not in activity.save.ability
-        or (app.source_kind == "spell" and not app.is_magical)
+        or application.save_ability not in activity.save.ability
+        or (application.source_kind == "spell" and not application.is_magical)
     ):
         return False
     passive = {definition.id: definition for definition in asset.passive_effects}
-    spec = EffectLifecycleSpec.model_validate(app.spec.model_dump())
+    spec = EffectLifecycleSpec.model_validate(application.spec.model_dump())
     for reference in activity.effects:
         if reference.lifecycle != spec or reference.id not in passive:
             continue
         active = passive_effect_to_active_effect(
             passive[reference.id],
             target_id=effect.target_id,
-            caster_id=app.source_id,
+            caster_id=application.source_id,
         )
         active = bind_effect_lifecycle(
             active,
             spec,
-            source_id=app.source_id,
-            source_kind=app.source_kind,
-            source_slug=app.source_slug,
-            activity_id=app.activity_id,
-            save_ability=app.save_ability,
-            save_dc=app.save_dc,
-            is_magical=app.is_magical,
+            source_id=application.source_id,
+            source_kind=application.source_kind,
+            source_slug=application.source_slug,
+            activity_id=application.activity_id,
+            save_ability=application.save_ability,
+            save_dc=application.save_dc,
+            is_magical=application.is_magical,
         )
-        if any(child.effect_id not in passive for child in app.spec.on_end):
+        if any(child.effect_id not in passive for child in application.spec.on_end):
             return False
         active = capture_end_effects(active, passive)
         if effect == effect_state(active).model_copy(

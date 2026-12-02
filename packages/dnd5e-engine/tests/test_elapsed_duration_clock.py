@@ -47,13 +47,14 @@ def test_omitting_conversion_preserves_existing_data_revisions():
     default = get_default_ruleset()
     existing = freeze_ruleset(default, overlay=overlay)
 
+    # These revisions include the bundled Cure Wounds execution recipe.
     assert (
         default.binding.data_revision
-        == "sha256:b9a0819bc570b681ecefb0924781d5074d72a86f7c277254d2b7a6d105004aa6"
+        == "sha256:332acdd355bab6f21b5045ff42ad0c18e57db7e12764f00d9a940e9040da3ccd"
     )
     assert (
         existing.binding.data_revision
-        == "sha256:79ab6f320fcf8d6a9a96ff580e6a02e3f03d8aa2ed4280512733d0af9b6ea09c"
+        == "sha256:1fd1b4150ab17b6b83737f5dd5717eef0997ff0f84b7b99779c34cf94c58bae6"
     )
     assert "spell_turn_clocks" not in overlay.model_dump()
     for ruleset in (default, existing):

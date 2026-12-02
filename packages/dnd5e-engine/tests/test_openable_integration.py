@@ -332,9 +332,9 @@ def test_frozen_openable_counts_construction_separately_from_sequential_runtime(
         counts["fixed_enumerations"] += 1
         return enumerate_fixed(loader, category)
 
-    def counted_compute(loader):
+    def counted_compute(loader, *args, **kwargs):
         counts["corpus_digests"] += 1
-        return compute(loader)
+        return compute(loader, *args, **kwargs)
 
     def counted_validate(cls, obj, *args, **kwargs):
         if cls.__module__.startswith("dnd5e_srd_data.schema."):
